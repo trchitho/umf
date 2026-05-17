@@ -1,0 +1,14 @@
+FROM scratch
+FIRMWARE uefi
+BOOTLOADER systemd-boot
+ROOTFS debian:bookworm
+KERNEL linux:v7.0
+INITRD auto
+ENTRYPOINT systemd
+
+LABEL org.imagilux.umf.author=test
+
+EXPOSE 80/tcp
+EXPOSE 443/tcp
+HOSTNAME webserver
+TIMEZONE Europe/Paris

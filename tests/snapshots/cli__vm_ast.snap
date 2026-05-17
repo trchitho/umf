@@ -1,0 +1,166 @@
+---
+source: tests/cli.rs
+expression: text
+---
+{
+  "stages": [
+    {
+      "from": {
+        "source": "Scratch",
+        "span": {
+          "start": 0,
+          "end": 12
+        }
+      },
+      "name": null,
+      "directives": [
+        {
+          "Firmware": {
+            "kind": "Uefi",
+            "span": {
+              "start": 13,
+              "end": 26
+            }
+          }
+        },
+        {
+          "Bootloader": {
+            "kind": "SystemdBoot",
+            "span": {
+              "start": 27,
+              "end": 50
+            }
+          }
+        },
+        {
+          "Rootfs": {
+            "source": {
+              "Reference": {
+                "value": "debian:bookworm",
+                "span": {
+                  "start": 58,
+                  "end": 73
+                }
+              }
+            },
+            "span": {
+              "start": 51,
+              "end": 73
+            }
+          }
+        },
+        {
+          "Kernel": {
+            "source": {
+              "Reference": {
+                "value": "linux:v7.0",
+                "span": {
+                  "start": 81,
+                  "end": 91
+                }
+              }
+            },
+            "span": {
+              "start": 74,
+              "end": 91
+            }
+          }
+        },
+        {
+          "Initrd": {
+            "generator": "Auto",
+            "span": {
+              "start": 92,
+              "end": 103
+            }
+          }
+        },
+        {
+          "Entrypoint": {
+            "init": "Systemd",
+            "span": {
+              "start": 104,
+              "end": 122
+            }
+          }
+        },
+        {
+          "Label": {
+            "key": {
+              "value": "org.imagilux.umf.author",
+              "span": {
+                "start": 130,
+                "end": 153
+              }
+            },
+            "value": {
+              "value": "test",
+              "span": {
+                "start": 154,
+                "end": 158
+              }
+            },
+            "span": {
+              "start": 124,
+              "end": 158
+            }
+          }
+        },
+        {
+          "Expose": {
+            "port": 80,
+            "protocol": "Tcp",
+            "span": {
+              "start": 160,
+              "end": 173
+            }
+          }
+        },
+        {
+          "Expose": {
+            "port": 443,
+            "protocol": "Tcp",
+            "span": {
+              "start": 174,
+              "end": 188
+            }
+          }
+        },
+        {
+          "Hostname": {
+            "hostname": {
+              "value": "webserver",
+              "span": {
+                "start": 198,
+                "end": 207
+              }
+            },
+            "span": {
+              "start": 189,
+              "end": 207
+            }
+          }
+        },
+        {
+          "Timezone": {
+            "timezone": {
+              "value": "Europe/Paris",
+              "span": {
+                "start": 217,
+                "end": 229
+              }
+            },
+            "span": {
+              "start": 208,
+              "end": 229
+            }
+          }
+        }
+      ],
+      "span": {
+        "start": 0,
+        "end": 230
+      }
+    }
+  ]
+}

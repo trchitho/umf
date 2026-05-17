@@ -1,0 +1,109 @@
+---
+source: tests/cli.rs
+expression: text
+---
+{
+  "stages": [
+    {
+      "from": {
+        "source": {
+          "Reference": {
+            "value": "alpine:3.21",
+            "span": {
+              "start": 5,
+              "end": 16
+            }
+          }
+        },
+        "span": {
+          "start": 0,
+          "end": 16
+        }
+      },
+      "name": null,
+      "directives": [
+        {
+          "Rootfs": {
+            "source": {
+              "Reference": {
+                "value": "alpine:3.21",
+                "span": {
+                  "start": 24,
+                  "end": 35
+                }
+              }
+            },
+            "span": {
+              "start": 17,
+              "end": 35
+            }
+          }
+        },
+        {
+          "Entrypoint": {
+            "init": "None",
+            "span": {
+              "start": 36,
+              "end": 51
+            }
+          }
+        },
+        {
+          "Run": {
+            "command": {
+              "Shell": {
+                "value": "apk add --no-cache nginx",
+                "span": {
+                  "start": 56,
+                  "end": 80
+                }
+              }
+            },
+            "mounts": [],
+            "span": {
+              "start": 52,
+              "end": 80
+            }
+          }
+        },
+        {
+          "Add": {
+            "source": {
+              "value": "nginx.conf",
+              "span": {
+                "start": 85,
+                "end": 95
+              }
+            },
+            "destination": {
+              "value": "/etc/nginx/nginx.conf",
+              "span": {
+                "start": 96,
+                "end": 117
+              }
+            },
+            "from": null,
+            "span": {
+              "start": 81,
+              "end": 117
+            }
+          }
+        },
+        {
+          "Expose": {
+            "port": 80,
+            "protocol": "Tcp",
+            "span": {
+              "start": 118,
+              "end": 131
+            }
+          }
+        }
+      ],
+      "span": {
+        "start": 0,
+        "end": 132
+      }
+    }
+  ]
+}
