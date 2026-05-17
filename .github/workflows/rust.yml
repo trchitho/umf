@@ -1,29 +1,19 @@
 name: Rust CI
 
 # Runs the Rust workspace's format / lint / test checks on every PR and on
-# every push to main. The path filter keeps the workflow from firing on
-# docs-only changes (those are handled by deploy-docs.yml).
+# every push to main.
+#
+# No path filter. Earlier this workflow tried to skip docs-only PRs to save
+# CI minutes, but the path filter interacted badly with main's required
+# status check: a docs-only PR didn't trigger the workflow at all, the
+# required `fmt / clippy / test` check never appeared, and the merge was
+# blocked indefinitely. With cached deps the workflow runs in ~50s, which is
+# a cheap price for not having that footgun.
 
 on:
   pull_request:
-    paths:
-      - 'crates/**'
-      - 'src/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'rustfmt.toml'
-      - '.github/workflows/rust.yml'
   push:
     branches: [main]
-    paths:
-      - 'crates/**'
-      - 'src/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'rust-toolchain.toml'
-      - 'rustfmt.toml'
-      - '.github/workflows/rust.yml'
 
 env:
   CARGO_TERM_COLOR: always
