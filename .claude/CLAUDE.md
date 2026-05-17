@@ -160,7 +160,7 @@ cargo clippy --workspace --all-targets -- -D warnings       # lint (deny warning
 cargo run -- <args>                                         # run the CLI
 ```
 
-**Edition**: 2024. **Toolchain**: `stable` pinned via `rust-toolchain.toml` with `rustfmt` and `clippy` — rustup auto-installs on first invocation. **License**: Apache-2.0 OR MIT (Rust ecosystem convention). **Cargo.lock**: committed (this is a binary, not a published library — reproducibility wins).
+**Edition**: 2024. **Toolchain**: `stable` pinned via `rust-toolchain.toml` with `rustfmt` and `clippy` — rustup auto-installs on first invocation. **License**: Apache-2.0 (single license; the full text lives in `LICENSE` at the repo root with the standard appendix and a `Copyright 2026 Gaël THEROND / Imagilux` notice). **Cargo.lock**: committed (this is a binary, not a published library — reproducibility wins).
 
 **Shared dependency policy**: declare common deps once under `[workspace.dependencies]` in the root `Cargo.toml`, then opt-in per crate via `dep = { workspace = true }`. Same for `[workspace.lints]` — lint policy is workspace-wide. Don't pin a dep in two places.
 
