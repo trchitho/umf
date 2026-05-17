@@ -1,5 +1,9 @@
 # UMF — Universal Machine Format
 
+[![Rust CI](https://github.com/imagilux/umf/actions/workflows/rust.yml/badge.svg?branch=main)](https://github.com/imagilux/umf/actions/workflows/rust.yml)
+[![Docs](https://github.com/imagilux/umf/actions/workflows/deploy-docs.yml/badge.svg)](https://github.com/imagilux/umf/actions/workflows/deploy-docs.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
+
 A Dockerfile-inspired DSL for building universal bootable artifacts — VM disk images, bootc images, unikernels, and OCI containers — through a single declarative spec.
 
 **Status**: Draft spec v0.1; implementation at scaffolding stage.
