@@ -4,6 +4,7 @@
 ///
 /// At scaffolding stage this carries only [`Error::NotImplemented`]; subsystem-
 /// specific variants get added as their owning module gains real behavior.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     /// A code path is reachable but not yet implemented.

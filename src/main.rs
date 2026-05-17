@@ -1,13 +1,14 @@
 //! `umf` CLI — entrypoint for the Universal Machine Format reference implementation.
 //!
 //! Subcommands wire `umf-parser` (source → AST) and `umf-builder` (AST → OCI
-//! artifacts). `build` and `inspect` are still stubbed; `parse` now exercises
-//! the full lexer + grammar pipeline and renders diagnostics via ariadne.
+//! artifacts). `build` and `inspect` are still stubbed; `parse` exercises the
+//! full lexer + grammar + validation pipeline and renders diagnostics via
+//! ariadne. `parse --format=json` emits the AST as JSON for tooling.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use tracing_subscriber::EnvFilter;
 
 /// Universal Machine Format command-line interface.
@@ -24,6 +25,9 @@ enum Command {
     Parse {
         /// Path to a `.umf` source file.
         path: PathBuf,
+        /// Output format for the parsed AST.
+        #[arg(long, value_enum, default_value_t = ParseFormat::Pretty)]
+        format: ParseFormat,
     },
     /// Build a UMF source file into an OCI artifact.
     Build {
@@ -40,6 +44,15 @@ enum Command {
     },
 }
 
+/// AST output format for `umf parse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ParseFormat {
+    /// Pretty-printed Rust `Debug` representation (default; human-friendly).
+    Pretty,
+    /// JSON representation (machine-friendly; for tooling and IDEs).
+    Json,
+}
+
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -47,13 +60,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Parse { path } => run_parse(&path),
+        Command::Parse { path, format } => run_parse(&path, format),
         Command::Build { .. } => run_stub("build"),
         Command::Inspect { .. } => run_stub("inspect"),
     }
 }
 
-fn run_parse(path: &Path) -> ExitCode {
+fn run_parse(path: &Path, format: ParseFormat) -> ExitCode {
     let source = match std::fs::read_to_string(path) {
         Ok(s) => s,
         Err(io_err) => {
@@ -63,10 +76,22 @@ fn run_parse(path: &Path) -> ExitCode {
     };
     let source_name = path.display().to_string();
     match umf_parser::parse(&source) {
-        Ok(ast) => {
-            println!("{ast:#?}");
-            ExitCode::SUCCESS
-        }
+        Ok(ast) => match format {
+            ParseFormat::Pretty => {
+                println!("{ast:#?}");
+                ExitCode::SUCCESS
+            }
+            ParseFormat::Json => match serde_json::to_string_pretty(&ast) {
+                Ok(json) => {
+                    println!("{json}");
+                    ExitCode::SUCCESS
+                }
+                Err(json_err) => {
+                    eprintln!("error: cannot serialize AST as JSON: {json_err}");
+                    ExitCode::FAILURE
+                }
+            },
+        },
         Err(diagnostics) => {
             let mut stderr = std::io::stderr().lock();
             for diag in &diagnostics {

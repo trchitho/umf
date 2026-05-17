@@ -7,6 +7,7 @@ use super::{Directive, Span, Spanned};
 /// Holds one or more [`Stage`]s in declaration order. A non-multi-stage file
 /// has exactly one stage; multi-stage files have additional stages referenced
 /// from later stages via `ADD --from=<name>`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ast {
     /// Stages in source-declaration order.
@@ -17,6 +18,7 @@ pub struct Ast {
 ///
 /// A stage begins with a `FROM` directive (captured in [`Stage::from`]) and
 /// continues with the directives that operate on that L0.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Stage {
     /// The L0 reference — `FROM <ref>` or `FROM scratch`.
@@ -31,6 +33,7 @@ pub struct Stage {
 }
 
 /// The argument of a `FROM` directive — what serves as L0.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FromArg {
     /// Where L0 comes from.
@@ -40,6 +43,7 @@ pub struct FromArg {
 }
 
 /// Where L0 originates.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum FromSource {
     /// `FROM scratch` — blank L0, unlocks the full boot chain.

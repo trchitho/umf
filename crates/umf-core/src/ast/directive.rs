@@ -15,6 +15,7 @@ use super::{Span, Spanned};
 /// All v0.1 directives. Each variant carries its parsed arguments and source span.
 ///
 /// See the module-level documentation for the grouping.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Directive {
     /// `LABEL <key>=<value>`.
@@ -90,6 +91,7 @@ impl Directive {
 // === Metadata ===
 
 /// `LABEL <key>=<value>` — OCI manifest metadata; key/value; inheritable.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Label {
     /// Label key (left of `=`).
@@ -101,6 +103,7 @@ pub struct Label {
 }
 
 /// `ENV <key>=<value>` — runtime environment variable.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Env {
     /// Variable name.
@@ -112,6 +115,7 @@ pub struct Env {
 }
 
 /// `ARG <name>[=<default>]` — build-time-only variable; not kept in the image.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arg {
     /// Argument name.
@@ -125,6 +129,7 @@ pub struct Arg {
 // === Boot chain ===
 
 /// `FIRMWARE <kind>` — L0 boot partition selector. UEFI-only.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Firmware {
     /// Firmware kind.
@@ -134,6 +139,7 @@ pub struct Firmware {
 }
 
 /// Firmware variant.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FirmwareKind {
     /// `FIRMWARE uefi` — UEFI without Secure Boot.
@@ -143,6 +149,7 @@ pub enum FirmwareKind {
 }
 
 /// `BOOTLOADER <kind>` — installs the chosen bootloader onto the L0 boot partition.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bootloader {
     /// Bootloader kind.
@@ -152,6 +159,7 @@ pub struct Bootloader {
 }
 
 /// Bootloader variant.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BootloaderKind {
     /// `BOOTLOADER grub`.
@@ -163,6 +171,7 @@ pub enum BootloaderKind {
 }
 
 /// `ROOTFS <distribution>:<release>` or `ROOTFS none` — L1 base userland.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rootfs {
     /// Rootfs source.
@@ -172,6 +181,7 @@ pub struct Rootfs {
 }
 
 /// What ROOTFS resolves to.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RootfsSource {
     /// `ROOTFS <distribution>:<release>` or `ROOTFS <name>:<version>`.
@@ -185,6 +195,7 @@ pub enum RootfsSource {
 /// The mode (producer vs consumer) is determined by L0 introspection at
 /// build time, not by this AST node — see `docs/specification.md`
 /// (L0 Introspection).
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Kernel {
     /// Kernel source.
@@ -194,6 +205,7 @@ pub struct Kernel {
 }
 
 /// What KERNEL resolves to.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KernelSource {
     /// `KERNEL linux:<release>` or `KERNEL <name>:<release>`.
@@ -203,6 +215,7 @@ pub enum KernelSource {
 }
 
 /// `INITRD <generator>` — initramfs generation. Always L3 (after KERNEL + ROOTFS).
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Initrd {
     /// Initramfs generator.
@@ -212,6 +225,7 @@ pub struct Initrd {
 }
 
 /// Initramfs generator.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InitrdGenerator {
     /// `INITRD auto` — pick a generator based on the ROOTFS distribution.
@@ -227,6 +241,7 @@ pub enum InitrdGenerator {
 // === Build steps ===
 
 /// `SHELL <kind>` — selects which shell runs subsequent RUN directives.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shell {
     /// Shell kind.
@@ -236,6 +251,7 @@ pub struct Shell {
 }
 
 /// Shell variant.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ShellKind {
     /// `SHELL bash`.
@@ -249,6 +265,7 @@ pub enum ShellKind {
 }
 
 /// `USER <username>` — switch execution context.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     /// Username to switch to.
@@ -258,6 +275,7 @@ pub struct User {
 }
 
 /// `WORKDIR <path>` — set the working directory for subsequent steps.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workdir {
     /// Working directory path.
@@ -270,6 +288,7 @@ pub struct Workdir {
 ///
 /// In VM mode the environment is a micro-VM booted from the current layer
 /// state; in container-target mode it's a container.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
     /// The command to execute.
@@ -281,6 +300,7 @@ pub struct Run {
 }
 
 /// Form of a RUN command.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunCommand {
     /// Shell form: `RUN <command-string>`.
@@ -290,6 +310,7 @@ pub enum RunCommand {
 }
 
 /// A `--mount=...` option on a `RUN` directive.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunMount {
     /// Mount kind.
@@ -299,6 +320,7 @@ pub struct RunMount {
 }
 
 /// Kind of `RUN --mount`.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunMountKind {
     /// `RUN --mount=type=secret,id=<id>,target=<path>` — secret mount,
@@ -317,6 +339,7 @@ pub enum RunMountKind {
 /// Merges Docker's COPY and ADD. Source may be a local path, URL, or archive
 /// (auto-extracted). `--from=<stage>` pulls from a prior stage in a multi-stage
 /// build.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Add {
     /// Source path / URL / stage-relative path.
@@ -332,6 +355,7 @@ pub struct Add {
 // === Runtime config ===
 
 /// `ENTRYPOINT <init>` — selects PID 1 / init system.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entrypoint {
     /// Init system selector.
@@ -341,6 +365,7 @@ pub struct Entrypoint {
 }
 
 /// Init system selector.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum EntrypointInit {
     /// `ENTRYPOINT systemd` — full systemd init.
@@ -357,6 +382,7 @@ pub enum EntrypointInit {
 ///
 /// Default policy is **block all** — only explicitly exposed ports are
 /// reachable. This is *not* Docker's metadata-only EXPOSE.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expose {
     /// Port number.
@@ -368,6 +394,7 @@ pub struct Expose {
 }
 
 /// Transport protocol for an EXPOSE directive.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ExposeProtocol {
     /// TCP.
@@ -377,6 +404,7 @@ pub enum ExposeProtocol {
 }
 
 /// `ENABLE <service>` — enable an init system unit at boot.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enable {
     /// Service unit name.
@@ -386,6 +414,7 @@ pub struct Enable {
 }
 
 /// `DISABLE <service>` — disable an init system unit at boot.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Disable {
     /// Service unit name.
@@ -395,6 +424,7 @@ pub struct Disable {
 }
 
 /// `HOSTNAME <hostname>` — set the system hostname.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hostname {
     /// Hostname value.
@@ -404,6 +434,7 @@ pub struct Hostname {
 }
 
 /// `LOCALE <locale>` — set the system locale.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Locale {
     /// Locale value (e.g. `en_US.UTF-8`).
@@ -413,6 +444,7 @@ pub struct Locale {
 }
 
 /// `TIMEZONE <timezone>` — set the system timezone.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Timezone {
     /// Timezone (e.g. `Europe/Paris`).
