@@ -1,0 +1,62 @@
+[package]
+name = "umf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Universal Machine Format reference CLI"
+readme = "README.md"
+
+[[bin]]
+name = "umf"
+path = "src/main.rs"
+
+[dependencies]
+umf-core = { workspace = true }
+umf-parser = { workspace = true }
+umf-builder = { workspace = true }
+clap = { workspace = true, features = ["derive"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[lints]
+workspace = true
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0 OR MIT"
+authors = ["Gaël THEROND <gael.therond@gmail.com>"]
+homepage = "https://umf.imagilux.org/"
+repository = "https://github.com/imagilux/umf"
+
+[workspace.dependencies]
+umf-core = { path = "crates/umf-core", version = "0.1.0" }
+umf-parser = { path = "crates/umf-parser", version = "0.1.0" }
+umf-builder = { path = "crates/umf-builder", version = "0.1.0" }
+thiserror = "2"
+clap = "4"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
