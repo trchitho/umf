@@ -1,16 +1,14 @@
 //! `umf` CLI — entrypoint for the Universal Machine Format reference implementation.
 //!
 //! Subcommands wire `umf-parser` (source → AST) and `umf-builder` (AST → OCI
-//! artifacts). At scaffolding stage `build` and `inspect` return a not-yet-
-//! implemented error; `parse` exercises the (empty) grammar end-to-end against
-//! a real file.
+//! artifacts). `build` and `inspect` are still stubbed; `parse` now exercises
+//! the full lexer + grammar pipeline and renders diagnostics via ariadne.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
-use umf_core::Error;
 
 /// Universal Machine Format command-line interface.
 #[derive(Debug, Parser)]
@@ -48,25 +46,38 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
 
-    let result: Result<(), Error> = match cli.command {
-        Command::Parse { path } => match std::fs::read_to_string(&path) {
-            Ok(source) => umf_parser::parse(&source).map(|ast| {
-                println!("{ast:#?}");
-            }),
-            Err(io_err) => {
-                eprintln!("error: cannot read {}: {io_err}", path.display());
-                return ExitCode::FAILURE;
-            }
-        },
-        Command::Build { .. } => Err(Error::NotImplemented("build subcommand")),
-        Command::Inspect { .. } => Err(Error::NotImplemented("inspect subcommand")),
-    };
+    match cli.command {
+        Command::Parse { path } => run_parse(&path),
+        Command::Build { .. } => run_stub("build"),
+        Command::Inspect { .. } => run_stub("inspect"),
+    }
+}
 
-    match result {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(e) => {
-            eprintln!("error: {e}");
+fn run_parse(path: &Path) -> ExitCode {
+    let source = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(io_err) => {
+            eprintln!("error: cannot read {}: {io_err}", path.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let source_name = path.display().to_string();
+    match umf_parser::parse(&source) {
+        Ok(ast) => {
+            println!("{ast:#?}");
+            ExitCode::SUCCESS
+        }
+        Err(diagnostics) => {
+            let mut stderr = std::io::stderr().lock();
+            for diag in &diagnostics {
+                let _ = umf_parser::diagnostics::report(diag, &mut stderr, &source_name, &source);
+            }
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_stub(name: &str) -> ExitCode {
+    eprintln!("error: `{name}` subcommand not yet implemented");
+    ExitCode::FAILURE
 }

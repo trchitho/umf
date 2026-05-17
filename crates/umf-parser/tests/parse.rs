@@ -1,0 +1,211 @@
+//! End-to-end parser tests: source string → [`umf_core::ast::Ast`].
+//!
+//! These exercise the full lexer + grammar pipeline through
+//! [`umf_parser::parse`], with the documented examples as fixtures.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use umf_core::ast::{
+    BootloaderKind, Directive, EntrypointInit, ExposeProtocol, FirmwareKind, FromSource,
+    InitrdGenerator,
+};
+use umf_parser::parse;
+
+#[test]
+fn minimal_scratch_stage() {
+    let src = "FROM scratch\n";
+    let ast = parse(src).expect("parse should succeed");
+    assert_eq!(ast.stages.len(), 1);
+    assert!(matches!(ast.stages[0].from.source, FromSource::Scratch));
+    assert!(ast.stages[0].name.is_none());
+    assert!(ast.stages[0].directives.is_empty());
+}
+
+#[test]
+fn from_image_reference() {
+    let src = "FROM debian:bookworm\n";
+    let ast = parse(src).expect("parse should succeed");
+    match &ast.stages[0].from.source {
+        FromSource::Reference(r) => assert_eq!(r.value, "debian:bookworm"),
+        FromSource::Scratch => panic!("expected reference"),
+    }
+}
+
+#[test]
+fn from_with_as_stage_name() {
+    let src = "FROM debian:bookworm AS builder\n";
+    let ast = parse(src).expect("parse should succeed");
+    let name = ast.stages[0].name.as_ref().expect("AS should be parsed");
+    assert_eq!(name.value, "builder");
+}
+
+#[test]
+fn simple_container_build() {
+    let src = "\
+FROM alpine:3.21
+ROOTFS alpine:3.21
+ENTRYPOINT none
+RUN apk add --no-cache nginx
+ADD nginx.conf /etc/nginx/nginx.conf
+EXPOSE 80/tcp
+";
+    let ast = parse(src).expect("parse should succeed");
+    assert_eq!(ast.stages.len(), 1);
+    assert_eq!(ast.stages[0].directives.len(), 5);
+}
+
+#[test]
+fn full_vm_build_with_all_directive_groups() {
+    let src = "\
+FROM scratch
+FIRMWARE uefi
+BOOTLOADER systemd-boot
+ROOTFS myorg-base:1.0
+KERNEL linux:v7.0
+INITRD auto
+
+LABEL org.imagilux.umf.author=test
+LABEL org.imagilux.umf.name=webserver
+
+RUN apt-get update && apt-get install -y nginx
+ADD nginx.conf /etc/nginx/nginx.conf
+EXPOSE 80/tcp
+EXPOSE 443/tcp
+ENABLE nginx.service
+
+HOSTNAME webserver
+TIMEZONE Europe/Paris
+";
+    let ast = parse(src).expect("parse should succeed");
+    assert_eq!(ast.stages.len(), 1);
+    let stage = &ast.stages[0];
+
+    let mut firmware_seen = false;
+    let mut bootloader_seen = false;
+    let mut kernel_seen = false;
+    let mut initrd_seen = false;
+    let mut expose_tcp_count = 0;
+    for d in &stage.directives {
+        match d {
+            Directive::Firmware(f) => {
+                assert_eq!(f.kind, FirmwareKind::Uefi);
+                firmware_seen = true;
+            }
+            Directive::Bootloader(b) => {
+                assert_eq!(b.kind, BootloaderKind::SystemdBoot);
+                bootloader_seen = true;
+            }
+            Directive::Kernel(_) => kernel_seen = true,
+            Directive::Initrd(i) => {
+                assert_eq!(i.generator, InitrdGenerator::Auto);
+                initrd_seen = true;
+            }
+            Directive::Expose(e) => {
+                if e.protocol == ExposeProtocol::Tcp {
+                    expose_tcp_count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(firmware_seen, "FIRMWARE should be parsed");
+    assert!(bootloader_seen, "BOOTLOADER should be parsed");
+    assert!(kernel_seen, "KERNEL should be parsed");
+    assert!(initrd_seen, "INITRD should be parsed");
+    assert_eq!(expose_tcp_count, 2, "two EXPOSE …/tcp expected");
+}
+
+#[test]
+fn unikernel_pattern() {
+    let src = "\
+FROM scratch
+FIRMWARE uefi
+BOOTLOADER none
+KERNEL linux:v7.0
+INITRD none
+ROOTFS none
+ENTRYPOINT binary
+
+ADD myapp /myapp
+";
+    let ast = parse(src).expect("parse should succeed");
+    let entrypoint_kind = ast.stages[0].directives.iter().find_map(|d| match d {
+        Directive::Entrypoint(e) => Some(e.init),
+        _ => None,
+    });
+    assert_eq!(entrypoint_kind, Some(EntrypointInit::Binary));
+}
+
+#[test]
+fn multi_stage_with_named_stage() {
+    let src = "\
+FROM debian:bookworm AS builder
+RUN make
+
+FROM scratch
+ROOTFS alpine:3.21
+ADD --from=builder /app /app
+";
+    let ast = parse(src).expect("parse should succeed");
+    assert_eq!(ast.stages.len(), 2);
+    assert_eq!(
+        ast.stages[0]
+            .name
+            .as_ref()
+            .expect("first stage named")
+            .value,
+        "builder"
+    );
+    assert!(ast.stages[1].name.is_none());
+}
+
+#[test]
+fn line_continuation_makes_one_directive() {
+    let src = "FROM debian:bookworm\nRUN apt-get update && \\\n    apt-get install -y nginx\n";
+    let ast = parse(src).expect("parse should succeed");
+    assert_eq!(ast.stages[0].directives.len(), 1);
+    let run = match &ast.stages[0].directives[0] {
+        Directive::Run(r) => r,
+        _ => panic!("expected RUN"),
+    };
+    match &run.command {
+        umf_core::ast::RunCommand::Shell(s) => assert!(s.value.contains("apt-get install")),
+        umf_core::ast::RunCommand::Exec(_) => panic!("expected shell form"),
+    }
+}
+
+#[test]
+fn comments_are_skipped() {
+    let src = "\
+# top-level comment
+FROM scratch
+# another comment between directives
+ENTRYPOINT systemd
+";
+    let ast = parse(src).expect("parse should succeed");
+    assert_eq!(ast.stages.len(), 1);
+    assert_eq!(ast.stages[0].directives.len(), 1);
+}
+
+#[test]
+fn unknown_directive_keyword_is_an_error() {
+    let src = "FROM scratch\nFOOBAR something\n";
+    let result = parse(src);
+    assert!(result.is_err(), "FOOBAR should not lex as a Keyword");
+    let diags = result.expect_err("expected errors");
+    assert!(!diags.is_empty());
+}
+
+#[test]
+fn invalid_firmware_value_is_an_error() {
+    let src = "FROM scratch\nFIRMWARE bios\n";
+    let result = parse(src);
+    assert!(result.is_err());
+}
+
+#[test]
+fn missing_from_is_an_error() {
+    let src = "RUN echo hi\n";
+    let result = parse(src);
+    assert!(result.is_err());
+}
