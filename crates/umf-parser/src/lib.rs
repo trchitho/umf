@@ -21,5 +21,5 @@ pub mod lexer;
 /// Never, at scaffolding stage. Once the grammar lands, returns
 /// [`umf_core::Error`] for malformed input.
 pub fn parse(_source: &str) -> Result<Ast> {
-    Ok(Ast)
+    Ok(Ast::default())
 }
