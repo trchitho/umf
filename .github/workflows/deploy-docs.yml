@@ -88,3 +88,49 @@ jobs:
           else
             uv run mike deploy --push "$VERSION"
           fi
+
+      - name: Post status to UMF - Release v1 project
+        # Records a "CI - Docs: passed/failed" entry on the GitHub Project so
+        # the roadmap board carries a per-release health log. Skips silently
+        # if PROJECT_PAT isn't set.
+        #
+        # Requires a repo secret PROJECT_PAT — a Personal Access Token (classic
+        # with `project` scope, or fine-grained with `Projects: read and write`
+        # on the imagilux org) so we can write to the org-scoped Projects v2
+        # board (GITHUB_TOKEN can't, by design).
+        if: always()
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.PROJECT_PAT }}
+          PROJECT_ID: PVT_kwDODchEp84BX-ap
+          PIPELINE_NAME: "CI - Docs"
+          JOB_STATUS: ${{ job.status }}
+          VERSION: ${{ steps.meta.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "PROJECT_PAT secret is not set; skipping project status update."
+            exit 0
+          fi
+          if [ "${JOB_STATUS}" = "success" ]; then
+            STATUS_ENUM=ON_TRACK
+            STATUS_LABEL=passed
+          else
+            STATUS_ENUM=AT_RISK
+            STATUS_LABEL=failed
+          fi
+          BODY=$(printf '**%s**: %s\n\nVersion: v%s\nWorkflow run: %s\n' \
+            "${PIPELINE_NAME}" "${STATUS_LABEL}" "${VERSION}" "${RUN_URL}")
+          gh api graphql \
+            -f projectId="${PROJECT_ID}" \
+            -f status="${STATUS_ENUM}" \
+            -f body="${BODY}" \
+            -f query='mutation($projectId: ID!, $body: String!, $status: ProjectV2StatusUpdateStatus!) {
+              createProjectV2StatusUpdate(input: {
+                projectId: $projectId
+                body: $body
+                status: $status
+              }) {
+                statusUpdate { id status }
+              }
+            }'
