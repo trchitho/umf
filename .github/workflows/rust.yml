@@ -54,3 +54,9 @@ jobs:
 
       - name: cargo test
         run: cargo test --workspace --no-fail-fast
+
+      - name: cargo deny check
+        # License allowlist + advisory check. Config lives in deny.toml.
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check
