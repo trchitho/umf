@@ -1,0 +1,210 @@
+//! Diagnostic framework — source-spanned errors / warnings / notes for the
+//! parser, the validator (issue #5), and downstream consumers.
+//!
+//! Wraps [`ariadne`] to give the parser and the semantic validator a uniform
+//! way to emit multi-line, color-aware, source-spanned diagnostics. Each
+//! diagnostic carries a primary span (the offending token / directive), any
+//! number of secondary spans (related code worth pointing at), and an optional
+//! fix hint.
+//!
+//! The choice of `ariadne` over `codespan-reporting`: `ariadne`'s default
+//! rendering reads cleanly without configuration, integrates well with
+//! `chumsky` (the parser library targeted for issue #3), and its arrow-style
+//! output makes multi-span diagnostics easier to scan than
+//! `codespan-reporting`'s more rigid layout.
+
+use std::io;
+use std::io::Write;
+
+use ariadne::{ColorGenerator, Label, Report, ReportKind, Source};
+use umf_core::ast::Span;
+
+/// Severity of a [`Diagnostic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Severity {
+    /// Hard error — the build cannot proceed.
+    Error,
+    /// Soft warning — the build can proceed but the user should look.
+    Warning,
+    /// Informational advice — neither an error nor a problem.
+    Advice,
+}
+
+impl Severity {
+    fn to_report_kind(self) -> ReportKind<'static> {
+        match self {
+            Self::Error => ReportKind::Error,
+            Self::Warning => ReportKind::Warning,
+            Self::Advice => ReportKind::Advice,
+        }
+    }
+}
+
+/// A source span with an attached short message — used both as a
+/// [`Diagnostic`]'s primary annotation and as any related notes attached to it.
+#[derive(Debug, Clone)]
+pub struct Annotation {
+    /// The span being annotated.
+    pub span: Span,
+    /// Short message describing what's at this span.
+    pub message: String,
+}
+
+impl Annotation {
+    /// Construct an annotation pairing a span with a message.
+    pub fn new(span: Span, message: impl Into<String>) -> Self {
+        Self {
+            span,
+            message: message.into(),
+        }
+    }
+}
+
+/// A diagnostic — severity + one-line summary + primary annotation + any
+/// related-span notes + an optional fix hint.
+///
+/// Build with [`Diagnostic::error`] / [`Diagnostic::warning`] / [`Diagnostic::advice`],
+/// then chain [`with_note`](Diagnostic::with_note) / [`with_hint`](Diagnostic::with_hint),
+/// and render with [`report`].
+#[derive(Debug, Clone)]
+pub struct Diagnostic {
+    /// Severity (`Error`, `Warning`, `Advice`).
+    pub severity: Severity,
+    /// One-line summary shown at the top of the rendered output.
+    pub message: String,
+    /// The primary span this diagnostic points at.
+    pub primary: Annotation,
+    /// Additional related-span notes (rendered alongside the primary).
+    pub notes: Vec<Annotation>,
+    /// Optional fix hint rendered as a `help:` line at the bottom.
+    pub hint: Option<String>,
+}
+
+impl Diagnostic {
+    /// Construct an error diagnostic with a primary span.
+    pub fn error(message: impl Into<String>, primary: Annotation) -> Self {
+        Self::new(Severity::Error, message, primary)
+    }
+
+    /// Construct a warning diagnostic with a primary span.
+    pub fn warning(message: impl Into<String>, primary: Annotation) -> Self {
+        Self::new(Severity::Warning, message, primary)
+    }
+
+    /// Construct an advice diagnostic with a primary span.
+    pub fn advice(message: impl Into<String>, primary: Annotation) -> Self {
+        Self::new(Severity::Advice, message, primary)
+    }
+
+    fn new(severity: Severity, message: impl Into<String>, primary: Annotation) -> Self {
+        Self {
+            severity,
+            message: message.into(),
+            primary,
+            notes: Vec::new(),
+            hint: None,
+        }
+    }
+
+    /// Attach a related-span note. Returns `self` for chaining.
+    #[must_use]
+    pub fn with_note(mut self, note: Annotation) -> Self {
+        self.notes.push(note);
+        self
+    }
+
+    /// Attach a fix hint. Returns `self` for chaining.
+    #[must_use]
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+}
+
+/// Render `diagnostic` to `writer`, using `source_name` (typically the file
+/// path) as the source label and `source` as the source text.
+///
+/// # Errors
+/// Returns the underlying [`io::Error`] if writing fails.
+pub fn report<W: Write>(
+    diagnostic: &Diagnostic,
+    writer: &mut W,
+    source_name: &str,
+    source: &str,
+) -> io::Result<()> {
+    let kind = diagnostic.severity.to_report_kind();
+    let primary_range = diagnostic.primary.span.start..diagnostic.primary.span.end;
+    let mut colors = ColorGenerator::new();
+    let primary_color = colors.next();
+
+    let mut builder = Report::build(kind, (source_name, primary_range.clone()))
+        .with_message(&diagnostic.message)
+        .with_label(
+            Label::new((source_name, primary_range))
+                .with_message(&diagnostic.primary.message)
+                .with_color(primary_color),
+        );
+
+    for note in &diagnostic.notes {
+        let note_color = colors.next();
+        builder = builder.with_label(
+            Label::new((source_name, note.span.start..note.span.end))
+                .with_message(&note.message)
+                .with_color(note_color),
+        );
+    }
+
+    if let Some(hint) = &diagnostic.hint {
+        builder = builder.with_help(hint);
+    }
+
+    builder
+        .finish()
+        .write((source_name, Source::from(source)), writer)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_diagnostic_renders_without_panic() {
+        let source = "FROM scratch\nKERNEL linux:v7.0\n";
+        let diag = Diagnostic::error(
+            "boot-chain directive in unsupported context",
+            Annotation::new(
+                Span::new(13, 30),
+                "this directive is not allowed in a container-shaped build",
+            ),
+        )
+        .with_note(Annotation::new(
+            Span::new(0, 12),
+            "container L0 is inferred from this FROM",
+        ))
+        .with_hint("either use `FROM scratch` and a full boot chain, or drop the KERNEL directive");
+
+        let mut out = Vec::new();
+        report(&diag, &mut out, "test.umf", source).expect("render should succeed");
+
+        let output = String::from_utf8_lossy(&out);
+        assert!(output.contains("boot-chain directive"));
+        assert!(output.contains("test.umf"));
+    }
+
+    #[test]
+    fn diagnostic_chaining_collects_notes_and_hint() {
+        let primary = Annotation::new(Span::new(0, 5), "primary");
+        let note1 = Annotation::new(Span::new(10, 15), "note 1");
+        let note2 = Annotation::new(Span::new(20, 25), "note 2");
+
+        let diag = Diagnostic::warning("test warning", primary)
+            .with_note(note1)
+            .with_note(note2)
+            .with_hint("try this");
+
+        assert_eq!(diag.severity, Severity::Warning);
+        assert_eq!(diag.notes.len(), 2);
+        assert_eq!(diag.hint.as_deref(), Some("try this"));
+    }
+}
