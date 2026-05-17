@@ -6,6 +6,7 @@ use std::ops::Deref;
 ///
 /// Half-open: `start` is inclusive, `end` is exclusive — same convention as
 /// Rust string slicing and most diagnostic crates.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Span {
     /// Byte offset of the first character (inclusive).
@@ -37,6 +38,7 @@ impl Span {
 /// diagnostic might want to highlight just the value rather than the entire
 /// enclosing directive. Composite AST nodes carry their span inline as a
 /// `span` field instead.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Spanned<T> {
     /// The wrapped value.

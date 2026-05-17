@@ -4,6 +4,7 @@
 //! This enum names the four possibilities for use in resolution and dispatch.
 
 /// One of UMF's four build targets.
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
     /// Bootable VM disk image (UEFI + GPT/ESP).
