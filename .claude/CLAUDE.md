@@ -2,9 +2,14 @@
 
 Dockerfile-inspired DSL that uses OCI image mechanics (layered, content-addressable, registry-distributed) to produce bootable artifacts: VM disk images, bootc images, unikernels — and OCI containers as the degenerate case.
 
-**This repository is documentation-only — by design, not by stage.** It hosts the UMF specification and the MkDocs site that publishes it. Nothing else lives here: no runtime, no parser, no builder, no reference implementation, no test fixtures, no example UMF source files outside the spec's illustrative snippets. Tooling and implementations live in separate repositories. Don't propose adding any of the above here, even as scaffolding.
+This repository hosts two things, tightly coupled:
 
-- **Status**: draft spec v0.1 — published via MkDocs Material. `docs/index.md` is the overview/pitch landing page; `docs/compatibility.md` holds the per-target directive matrix; `docs/specification.md` holds the normative reference (build order, artifact resolution, directives); `docs/examples.md` holds workflow-oriented examples (building a kernel, rootfs, composing a VM, target variations).
+1. The **UMF specification** — normative source under `docs/`, published via MkDocs Material at <https://umf.imagilux.org/>.
+2. The **UMF reference implementation** — Rust Cargo workspace: the `umf` CLI at the root (`src/main.rs`) and three library crates under `crates/` (`umf-core`, `umf-parser`, `umf-builder`).
+
+The spec is normative; the implementation is canonical. Both live in the same git history so that spec changes and the implementation that matches them ship together.
+
+- **Status**: draft spec v0.1; implementation at scaffolding stage.
 - **Author**: Gaël THEROND / Imagilux
 
 ## Naming
@@ -82,33 +87,52 @@ The spec's original "Open Questions" section was resolved and removed from the s
 
 ```
 umf/
-├── docs/
-│   ├── index.md           # overview / pitch — what UMF is, principles
-│   ├── compatibility.md   # per-target directive matrix + brief notes per target
-│   ├── specification.md   # normative reference — build order, artifact resolution, directives
-│   ├── examples.md        # workflow-oriented examples — kernel/rootfs/bootloader artifacts, VM composition, target variations
+├── docs/                        # MkDocs source — normative spec
+│   ├── index.md                 # overview / pitch
+│   ├── compatibility.md         # per-target directive matrix
+│   ├── specification.md         # normative reference — build order, resolution, directives
+│   ├── examples.md              # workflow recipes
 │   ├── assets/
-│   │   ├── logo-light.svg # Imagilux wordmark for light scheme (ink-black IMAGILU + amber X)
-│   │   └── logo-dark.svg  # Imagilux wordmark for dark scheme (white-smoke IMAGILU + amber X)
+│   │   ├── logo-light.svg
+│   │   └── logo-dark.svg
 │   └── stylesheets/
-│       └── imagilux.css   # Imagilux Design System overlay for mkdocs-material (tokens + Material variable bridge)
+│       └── imagilux.css         # IDS overlay for mkdocs-material
 ├── overrides/
 │   └── partials/
-│       └── logo.html      # mkdocs-material partial override — renders both logos, scheme-swapped via CSS
-├── mkdocs.yml             # MkDocs Material config
-├── pyproject.toml         # project metadata + Python deps (uv-managed)
-├── uv.lock                # uv lockfile, committed for reproducibility
-├── README.md              # repo-facing intro
+│       └── logo.html            # mkdocs-material partial override
+├── mkdocs.yml                   # MkDocs Material config
+├── pyproject.toml               # Python deps (uv-managed, MkDocs only)
+├── uv.lock
+├── src/                         # Rust — `umf` CLI binary
+│   └── main.rs                  # clap entrypoint
+├── crates/                      # Rust — library crates (umf- prefix: avoids std::core shadow + ready for crates.io publication)
+│   ├── umf-core/                # shared types, errors, AST, OCI label namespace
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   ├── umf-parser/              # UMF source → AST
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   └── umf-builder/             # AST → OCI artifacts
+│       ├── Cargo.toml
+│       └── src/
+├── Cargo.toml                   # workspace manifest + root binary package
+├── Cargo.lock                   # committed (this repo ships a binary)
+├── rust-toolchain.toml          # pins stable + rustfmt + clippy
+├── rustfmt.toml
+├── README.md
 ├── .gitignore
+├── .github/
+│   └── workflows/
+│       └── deploy-docs.yml      # tag-triggered MkDocs publish
 └── .claude/
-    └── CLAUDE.md          # this file
+    └── CLAUDE.md                # this file
 ```
 
-Docs-only repository (see scope statement at top). The Python deps in `pyproject.toml` exist solely to build the MkDocs site — they are not UMF runtime dependencies. Edit `docs/specification.md` for normative spec revisions; `docs/index.md` for pitch/explanation changes; `docs/compatibility.md` for matrix or per-target notes; `docs/examples.md` for workflow recipes.
+Edit `docs/specification.md` for normative spec revisions; `docs/index.md` for pitch/explanation changes; `docs/compatibility.md` for matrix or per-target notes; `docs/examples.md` for workflow recipes. The `crates/` libraries and `src/main.rs` hold the reference implementation — touch those for behavior, not spec wording.
 
-## Python tooling — uv-native
+## Python tooling — uv-native (for the spec site)
 
-This project uses **`uv`** for all Python work. Never reach for `pip`, `python -m venv`, `pip-tools`, `requirements.txt`, or `apt install python3-*` — uv covers venv creation, dependency resolution, locking, and command execution in one tool.
+The MkDocs site uses **`uv`** for all Python work. Never reach for `pip`, `python -m venv`, `pip-tools`, `requirements.txt`, or `apt install python3-*` — uv covers venv creation, dependency resolution, locking, and command execution in one tool.
 
 ```bash
 uv sync                # creates .venv if missing, installs from pyproject.toml + uv.lock
@@ -118,9 +142,38 @@ uv add <package>       # adds to pyproject.toml, updates uv.lock and .venv
 uv remove <package>    # inverse of uv add
 ```
 
-`pyproject.toml` is the single source of truth for declared dependencies. `uv.lock` is the resolved lockfile and **is committed**. `.venv/` and `site/` are gitignored.
+`pyproject.toml` is the single source of truth for declared Python dependencies. `uv.lock` is the resolved lockfile and **is committed**. `.venv/` and `site/` are gitignored.
 
 Don't pre-emptively check for system Python packages — assume Python and uv are present on the host.
+
+## Rust tooling — cargo-native (for the reference implementation)
+
+The implementation is a **Cargo workspace** in hybrid layout: the `umf` CLI sits at the repo root (`src/main.rs`) and the three library crates live under `crates/` as `umf-core`, `umf-parser`, `umf-builder`. Each library has its own dependency footprint and is consumed by the CLI through workspace deps.
+
+```bash
+cargo check --workspace                                     # quick type-check across all crates
+cargo build --workspace                                     # debug build
+cargo build --release                                       # optimized binary at target/release/umf
+cargo test --workspace                                      # all tests
+cargo fmt --all                                             # format
+cargo clippy --workspace --all-targets -- -D warnings       # lint (deny warnings)
+cargo run -- <args>                                         # run the CLI
+```
+
+**Edition**: 2024. **Toolchain**: `stable` pinned via `rust-toolchain.toml` with `rustfmt` and `clippy` — rustup auto-installs on first invocation. **License**: Apache-2.0 OR MIT (Rust ecosystem convention). **Cargo.lock**: committed (this is a binary, not a published library — reproducibility wins).
+
+**Shared dependency policy**: declare common deps once under `[workspace.dependencies]` in the root `Cargo.toml`, then opt-in per crate via `dep = { workspace = true }`. Same for `[workspace.lints]` — lint policy is workspace-wide. Don't pin a dep in two places.
+
+**Library boundaries** (the dependency graph is a strict tree — no cycles):
+
+- `umf-core` — shared types, errors, AST node definitions, the `org.imagilux.umf.*` label namespace constants. No external IO. Depended on by everything else; depends on nothing.
+- `umf-parser` — `&str` → AST. Lexer + grammar + diagnostics. Depends only on `umf-core`. Future LSP / linting tools depend on this without pulling in builder dependencies.
+- `umf-builder` — AST → artifacts. L0 introspection, FROM resolution, container/micro-VM execution, OCI registry interaction, sparse disk image emission, nftables rule generation, secrets handling. Depends on `umf-core` (consumes the AST type from there; deliberately does **not** depend on `umf-parser`).
+- `umf` (binary, in `src/main.rs`) — CLI wiring. Depends on `umf-core`, `umf-parser`, `umf-builder`.
+
+The AST lives in `umf-core`, not in `umf-parser`, deliberately: it keeps `umf-builder` free of any parser dependency and lets parser and builder evolve independently.
+
+**Naming**: workspace crates use the **`umf-`** prefix (`umf-core`, `umf-parser`, `umf-builder`). We initially tried unprefixed `core` / `parser` / `builder` — clap's `#[derive(Parser)]` broke on the first `cargo check` because the local `core` crate shadowed `std::core` in the macro's `core::env::*` paths. Beyond fixing that, the prefix is a precondition for publishing libraries independently under the `imagilux` umbrella on crates.io.
 
 ## Versioned docs — mike
 

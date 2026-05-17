@@ -2,15 +2,29 @@
 
 A Dockerfile-inspired DSL for building universal bootable artifacts — VM disk images, bootc images, unikernels, and OCI containers — through a single declarative spec.
 
-**Status**: Draft v0.1.
+**Status**: Draft spec v0.1; implementation at scaffolding stage.
 
-> **Scope**: this repository is documentation-only. It hosts the UMF specification and nothing else. Runtime, parser, and builder implementations live in separate repositories.
+This repository holds both the UMF **specification** (MkDocs site under `docs/`, published at <https://umf.imagilux.org/>) and the **reference implementation** (Rust workspace — `umf` CLI in `src/`, libraries in `crates/`).
 
-## Spec
+## Reference implementation
 
-The full specification lives in [`docs/index.md`](docs/index.md) and is published via [MkDocs Material](https://squidfunk.github.io/mkdocs-material/).
+A Cargo workspace in hybrid layout:
 
-## Local preview
+- `src/main.rs` — the `umf` CLI (clap).
+- `crates/umf-core` — shared types, errors, AST, OCI label namespace.
+- `crates/umf-parser` — UMF source → AST.
+- `crates/umf-builder` — AST → OCI artifacts (containers, VMs, bootc, unikernels).
+
+```bash
+cargo build --release    # produces target/release/umf
+cargo test --workspace
+cargo fmt --all
+cargo clippy --workspace --all-targets
+```
+
+Edition 2024, stable toolchain pinned in `rust-toolchain.toml`.
+
+## Spec — local preview
 
 ```bash
 uv sync
@@ -19,7 +33,7 @@ uv run mkdocs serve
 
 Then open <http://127.0.0.1:8000>.
 
-## Build static site
+## Spec — static build
 
 ```bash
 uv run mkdocs build
@@ -30,7 +44,8 @@ Output lands in `site/`.
 ## Adding dependencies
 
 ```bash
-uv add <package>     # adds to pyproject.toml + updates uv.lock
+uv add <package>     # Python (MkDocs site) — updates pyproject.toml + uv.lock
+cargo add <crate>    # Rust (run from inside a crate dir, or use -p <name>)
 ```
 
 ## Author
