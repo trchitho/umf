@@ -100,10 +100,8 @@ TIMEZONE Europe/Paris
                 assert_eq!(i.generator, InitrdGenerator::Auto);
                 initrd_seen = true;
             }
-            Directive::Expose(e) => {
-                if e.protocol == ExposeProtocol::Tcp {
-                    expose_tcp_count += 1;
-                }
+            Directive::Expose(e) if e.protocol == ExposeProtocol::Tcp => {
+                expose_tcp_count += 1;
             }
             _ => {}
         }
