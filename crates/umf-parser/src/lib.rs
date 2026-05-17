@@ -4,8 +4,9 @@
 //!
 //! 1. [`lexer::tokenize`] — byte stream → tokens
 //! 2. [`grammar::parse`] — tokens → [`umf_core::ast::Ast`]
+//! 3. [`validator::validate`] — structural / semantic checks over the AST
 //!
-//! Diagnostics from either stage are aggregated and returned together so
+//! Diagnostics from all three stages are aggregated and returned together so
 //! tooling (LSPs, linters) can report multiple problems from one pass.
 //!
 //! Depends only on `umf-core` so the parser can be pulled into future tools
@@ -16,29 +17,37 @@ use umf_core::ast::Ast;
 pub mod diagnostics;
 pub mod grammar;
 pub mod lexer;
+pub mod validator;
 
 use diagnostics::Diagnostic;
 
-/// Parse a UMF source string into an [`Ast`].
+/// Parse a UMF source string into an [`Ast`], running lex + grammar + semantic
+/// validation.
 ///
-/// On any lexical or grammatical error, returns the accumulated
-/// [`Diagnostic`]s rather than a single `Error`. Lex and parse errors are
-/// concatenated (lex errors first), so a caller can render all problems
-/// from a single pass.
+/// All three phases' diagnostics are concatenated (lex first, then parse, then
+/// validate). A successful return means the source is both syntactically *and*
+/// structurally sound; a failed return contains every problem found across all
+/// phases so a caller can render them all in one pass.
 ///
 /// # Errors
-/// Returns a non-empty `Vec<Diagnostic>` when the source contains any
-/// lexical or grammatical errors. Each diagnostic carries the source span
-/// of the offending tokens and a short summary; render with
+/// Returns a non-empty `Vec<Diagnostic>` when the source contains any lexical,
+/// grammatical, or semantic errors. Render each one with
 /// [`diagnostics::report`].
 pub fn parse(source: &str) -> Result<Ast, Vec<Diagnostic>> {
-    let (tokens, mut lex_errors) = lexer::tokenize(source);
+    let (tokens, mut diagnostics) = lexer::tokenize(source);
     match grammar::parse(source, tokens) {
-        Ok(ast) if lex_errors.is_empty() => Ok(ast),
-        Ok(_) => Err(lex_errors),
+        Ok(ast) => {
+            let mut val_errors = validator::validate(&ast);
+            diagnostics.append(&mut val_errors);
+            if diagnostics.is_empty() {
+                Ok(ast)
+            } else {
+                Err(diagnostics)
+            }
+        }
         Err(mut parse_errors) => {
-            lex_errors.append(&mut parse_errors);
-            Err(lex_errors)
+            diagnostics.append(&mut parse_errors);
+            Err(diagnostics)
         }
     }
 }
