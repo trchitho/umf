@@ -42,6 +42,7 @@ repository = "https://github.com/imagilux/umf"
 umf-core = { path = "crates/umf-core", version = "0.1.0" }
 umf-parser = { path = "crates/umf-parser", version = "0.1.0" }
 umf-builder = { path = "crates/umf-builder", version = "0.1.0" }
+ariadne = "0.5"
 thiserror = "2"
 clap = "4"
 tracing = "0.1"

@@ -5,11 +5,13 @@
 //! dependencies along for the ride.
 //!
 //! Scaffolding stage: [`parse`] returns an empty AST. The grammar lands
-//! incrementally — see [`lexer`] and [`grammar`].
+//! incrementally — see [`lexer`] and [`grammar`]. Diagnostics are already
+//! available via the [`diagnostics`] module.
 
 use umf_core::ast::Ast;
 use umf_core::error::Result;
 
+pub mod diagnostics;
 pub mod grammar;
 pub mod lexer;
 
