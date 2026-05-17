@@ -1,27 +1,44 @@
 //! UMF source → AST.
 //!
-//! Owns the lexer, grammar, and diagnostics. Depends only on `umf-core`;
-//! pulling the parser into a future LSP or linter does not drag builder
-//! dependencies along for the ride.
+//! Public entrypoint is [`parse`]. The pipeline is:
 //!
-//! Scaffolding stage: [`parse`] returns an empty AST. The grammar lands
-//! incrementally — see [`lexer`] and [`grammar`]. Diagnostics are already
-//! available via the [`diagnostics`] module.
+//! 1. [`lexer::tokenize`] — byte stream → tokens
+//! 2. [`grammar::parse`] — tokens → [`umf_core::ast::Ast`]
+//!
+//! Diagnostics from either stage are aggregated and returned together so
+//! tooling (LSPs, linters) can report multiple problems from one pass.
+//!
+//! Depends only on `umf-core` so the parser can be pulled into future tools
+//! without dragging builder-side dependencies along.
 
 use umf_core::ast::Ast;
-use umf_core::error::Result;
 
 pub mod diagnostics;
 pub mod grammar;
 pub mod lexer;
 
+use diagnostics::Diagnostic;
+
 /// Parse a UMF source string into an [`Ast`].
 ///
-/// Placeholder implementation — returns an empty AST regardless of input.
+/// On any lexical or grammatical error, returns the accumulated
+/// [`Diagnostic`]s rather than a single `Error`. Lex and parse errors are
+/// concatenated (lex errors first), so a caller can render all problems
+/// from a single pass.
 ///
 /// # Errors
-/// Never, at scaffolding stage. Once the grammar lands, returns
-/// [`umf_core::Error`] for malformed input.
-pub fn parse(_source: &str) -> Result<Ast> {
-    Ok(Ast::default())
+/// Returns a non-empty `Vec<Diagnostic>` when the source contains any
+/// lexical or grammatical errors. Each diagnostic carries the source span
+/// of the offending tokens and a short summary; render with
+/// [`diagnostics::report`].
+pub fn parse(source: &str) -> Result<Ast, Vec<Diagnostic>> {
+    let (tokens, mut lex_errors) = lexer::tokenize(source);
+    match grammar::parse(source, tokens) {
+        Ok(ast) if lex_errors.is_empty() => Ok(ast),
+        Ok(_) => Err(lex_errors),
+        Err(mut parse_errors) => {
+            lex_errors.append(&mut parse_errors);
+            Err(lex_errors)
+        }
+    }
 }

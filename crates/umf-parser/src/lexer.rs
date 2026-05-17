@@ -1,3 +1,520 @@
 //! Tokenizer for UMF source.
 //!
-//! Stub — concrete `Token` enum and a streaming lexer land in the next iteration.
+//! Byte-level scanner producing a [`Vec<Token>`]. Handles:
+//!
+//! - Directive keywords (FROM, RUN, ADD, …) — see [`Keyword`].
+//! - Identifiers / references — `linux:v7.0`, `myorg-ca.crt`, `/usr/local/bin`.
+//!   Word chars are alphanumeric plus `_ - . : / *`, so colon-separated refs
+//!   and slash-containing paths lex as a single token.
+//! - Quoted strings (`"..."` and `'...'`) with `\n \t \r \\ \" \'` escapes.
+//! - Unsigned integers.
+//! - Punctuation: `= , [ ]` — used by `LABEL key=value`, EXPOSE's port split,
+//!   and RUN's exec-form list.
+//! - Long options: `--name[=value]` — the value runs until the next whitespace.
+//! - Comments: `#` to end of line; skipped.
+//! - Line continuation: `\\\n` joins the next physical line into the current
+//!   logical line (no [`TokenKind::Newline`] emitted at the `\\`).
+//! - Newlines: emit [`TokenKind::Newline`]; the grammar uses these to know
+//!   when a directive ends.
+//!
+//! Lexical errors (unterminated string, unexpected character) are collected
+//! into [`Diagnostic`]s and returned alongside whatever tokens were successfully
+//! scanned, so downstream stages can still produce a best-effort parse for
+//! diagnostics-heavy IDEs.
+
+use umf_core::ast::Span;
+
+use crate::diagnostics::{Annotation, Diagnostic};
+
+/// A lexed token: kind + source span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    /// What kind of token this is.
+    pub kind: TokenKind,
+    /// Source span of the token in the original input.
+    pub span: Span,
+}
+
+/// All token kinds emitted by [`tokenize`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenKind {
+    /// A directive keyword (`FROM`, `RUN`, …) or `AS`.
+    Keyword(Keyword),
+    /// A bare identifier / reference (`linux:v7.0`, `tcp`, `/etc/foo`).
+    Ident(String),
+    /// A quoted string literal (the wrapped value has quotes stripped and
+    /// backslash escapes resolved).
+    String(String),
+    /// An unsigned integer literal.
+    Number(u64),
+    /// A single punctuation character.
+    Punct(Punct),
+    /// `--name[=value]` long option (used by `RUN --mount=…` and `ADD --from=…`).
+    LongOption {
+        /// The option name (everything between `--` and `=` or end-of-token).
+        name: String,
+        /// The optional value after `=`, run until next whitespace.
+        value: Option<String>,
+    },
+    /// End of a logical line. Emitted at each physical newline that isn't
+    /// preceded by a line-continuation `\\`.
+    Newline,
+}
+
+/// Punctuation tokens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Punct {
+    /// `=`
+    Equals,
+    /// `,`
+    Comma,
+    /// `[`
+    LBracket,
+    /// `]`
+    RBracket,
+}
+
+/// Directive-keyword tokens.
+///
+/// Recognized case-sensitively in uppercase (matching the spec's convention).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Keyword {
+    /// `FROM`
+    From,
+    /// `AS` (only valid inside a `FROM ... AS <name>` clause).
+    As,
+    /// `LABEL`
+    Label,
+    /// `ENV`
+    Env,
+    /// `ARG`
+    Arg,
+    /// `FIRMWARE`
+    Firmware,
+    /// `BOOTLOADER`
+    Bootloader,
+    /// `ROOTFS`
+    Rootfs,
+    /// `KERNEL`
+    Kernel,
+    /// `INITRD`
+    Initrd,
+    /// `SHELL`
+    Shell,
+    /// `USER`
+    User,
+    /// `WORKDIR`
+    Workdir,
+    /// `RUN`
+    Run,
+    /// `ADD`
+    Add,
+    /// `ENTRYPOINT`
+    Entrypoint,
+    /// `EXPOSE`
+    Expose,
+    /// `ENABLE`
+    Enable,
+    /// `DISABLE`
+    Disable,
+    /// `HOSTNAME`
+    Hostname,
+    /// `LOCALE`
+    Locale,
+    /// `TIMEZONE`
+    Timezone,
+}
+
+impl Keyword {
+    /// Look up an uppercase string as a keyword. Returns `None` for anything
+    /// not in the v0.1 keyword set. (Named `lookup` rather than `from_str` to
+    /// avoid shadowing [`std::str::FromStr`]; UMF's keyword set is closed and
+    /// finite, so a `FromStr` impl would be misleading.)
+    pub fn lookup(s: &str) -> Option<Self> {
+        Some(match s {
+            "FROM" => Self::From,
+            "AS" => Self::As,
+            "LABEL" => Self::Label,
+            "ENV" => Self::Env,
+            "ARG" => Self::Arg,
+            "FIRMWARE" => Self::Firmware,
+            "BOOTLOADER" => Self::Bootloader,
+            "ROOTFS" => Self::Rootfs,
+            "KERNEL" => Self::Kernel,
+            "INITRD" => Self::Initrd,
+            "SHELL" => Self::Shell,
+            "USER" => Self::User,
+            "WORKDIR" => Self::Workdir,
+            "RUN" => Self::Run,
+            "ADD" => Self::Add,
+            "ENTRYPOINT" => Self::Entrypoint,
+            "EXPOSE" => Self::Expose,
+            "ENABLE" => Self::Enable,
+            "DISABLE" => Self::Disable,
+            "HOSTNAME" => Self::Hostname,
+            "LOCALE" => Self::Locale,
+            "TIMEZONE" => Self::Timezone,
+            _ => return None,
+        })
+    }
+}
+
+/// Tokenize a UMF source string.
+///
+/// Always returns the [`Vec<Token>`] of whatever was successfully scanned plus a
+/// [`Vec<Diagnostic>`] of any lexical errors. Empty diagnostics ⇒ clean lex.
+pub fn tokenize(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    let mut lexer = Lexer::new(source);
+    lexer.run();
+    (lexer.tokens, lexer.errors)
+}
+
+struct Lexer<'a> {
+    source: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    tokens: Vec<Token>,
+    errors: Vec<Diagnostic>,
+}
+
+impl<'a> Lexer<'a> {
+    fn new(source: &'a str) -> Self {
+        Self {
+            source,
+            bytes: source.as_bytes(),
+            pos: 0,
+            tokens: Vec::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    fn run(&mut self) {
+        while self.pos < self.bytes.len() {
+            let c = self.bytes[self.pos];
+            match c {
+                b' ' | b'\t' | b'\r' => self.pos += 1,
+                b'\n' => self.emit(TokenKind::Newline, 1),
+                b'\\' if self.peek(1) == Some(b'\n') => {
+                    // Line continuation: drop the backslash AND the newline.
+                    self.pos += 2;
+                }
+                b'#' => self.skip_comment(),
+                b'"' | b'\'' => self.lex_string(c),
+                b'=' => self.emit(TokenKind::Punct(Punct::Equals), 1),
+                b',' => self.emit(TokenKind::Punct(Punct::Comma), 1),
+                b'[' => self.emit(TokenKind::Punct(Punct::LBracket), 1),
+                b']' => self.emit(TokenKind::Punct(Punct::RBracket), 1),
+                b'-' if self.peek(1) == Some(b'-') => self.lex_long_option(),
+                c if c.is_ascii_digit() => self.lex_number(),
+                c if is_word_start(c) => self.lex_word(),
+                _ => {
+                    let span = Span::new(self.pos, self.pos + 1);
+                    self.errors.push(
+                        Diagnostic::error(
+                            format!("unexpected character `{}`", c as char),
+                            Annotation::new(span, "not allowed here"),
+                        )
+                        .with_hint("UMF accepts printable ASCII; control characters and high-bit bytes outside quoted strings are rejected"),
+                    );
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
+    fn peek(&self, offset: usize) -> Option<u8> {
+        self.bytes.get(self.pos + offset).copied()
+    }
+
+    fn emit(&mut self, kind: TokenKind, len: usize) {
+        let span = Span::new(self.pos, self.pos + len);
+        self.tokens.push(Token { kind, span });
+        self.pos += len;
+    }
+
+    fn skip_comment(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+            self.pos += 1;
+        }
+        // The newline (if any) is emitted on the next iteration.
+    }
+
+    fn lex_string(&mut self, quote: u8) {
+        let start = self.pos;
+        self.pos += 1; // opening quote
+        let mut value = String::new();
+        while self.pos < self.bytes.len() {
+            let c = self.bytes[self.pos];
+            if c == quote {
+                self.pos += 1;
+                let span = Span::new(start, self.pos);
+                self.tokens.push(Token {
+                    kind: TokenKind::String(value),
+                    span,
+                });
+                return;
+            }
+            if c == b'\\' {
+                self.pos += 1;
+                match self.bytes.get(self.pos) {
+                    Some(b'n') => value.push('\n'),
+                    Some(b't') => value.push('\t'),
+                    Some(b'r') => value.push('\r'),
+                    Some(b'\\') => value.push('\\'),
+                    Some(b'"') => value.push('"'),
+                    Some(b'\'') => value.push('\''),
+                    Some(&other) => value.push(other as char),
+                    None => break,
+                }
+                self.pos += 1;
+                continue;
+            }
+            value.push(c as char);
+            self.pos += 1;
+        }
+        // Unterminated string.
+        let span = Span::new(start, self.pos);
+        self.errors.push(
+            Diagnostic::error(
+                "unterminated string literal",
+                Annotation::new(span, "string starts here but never closes"),
+            )
+            .with_hint(format!("add a closing {} to terminate", quote as char)),
+        );
+    }
+
+    fn lex_number(&mut self) {
+        let start = self.pos;
+        let mut n: u64 = 0;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
+            n = n
+                .saturating_mul(10)
+                .saturating_add(u64::from(self.bytes[self.pos] - b'0'));
+            self.pos += 1;
+        }
+        let span = Span::new(start, self.pos);
+        self.tokens.push(Token {
+            kind: TokenKind::Number(n),
+            span,
+        });
+    }
+
+    fn lex_word(&mut self) {
+        let start = self.pos;
+        while self.pos < self.bytes.len() && is_word_cont(self.bytes[self.pos]) {
+            self.pos += 1;
+        }
+        let text = &self.source[start..self.pos];
+        let span = Span::new(start, self.pos);
+        let kind = Keyword::lookup(text)
+            .map_or_else(|| TokenKind::Ident(text.to_string()), TokenKind::Keyword);
+        self.tokens.push(Token { kind, span });
+    }
+
+    fn lex_long_option(&mut self) {
+        let start = self.pos;
+        self.pos += 2; // skip `--`
+        let name_start = self.pos;
+        while self.pos < self.bytes.len() && is_word_cont(self.bytes[self.pos]) {
+            self.pos += 1;
+        }
+        let name = self.source[name_start..self.pos].to_string();
+        let value = if self.peek(0) == Some(b'=') {
+            self.pos += 1;
+            let value_start = self.pos;
+            while self.pos < self.bytes.len() {
+                let c = self.bytes[self.pos];
+                if c == b' ' || c == b'\t' || c == b'\n' || c == b'\r' {
+                    break;
+                }
+                self.pos += 1;
+            }
+            Some(self.source[value_start..self.pos].to_string())
+        } else {
+            None
+        };
+        let span = Span::new(start, self.pos);
+        self.tokens.push(Token {
+            kind: TokenKind::LongOption { name, value },
+            span,
+        });
+    }
+}
+
+/// Can this byte appear *inside* a word token?
+///
+/// Defined permissively as "any printable byte that isn't whitespace, a
+/// recognized punct (`= , [ ]`), a quote (`" '`), a comment marker (`#`), or
+/// the line-continuation backslash". Anything else is part of a word. This is
+/// what lets `RUN apt-get update && apt-get install -y nginx` and
+/// `RUN echo ${HOME}/bin/foo --flag=value` lex as a sequence of word tokens
+/// rather than failing on shell metacharacters — UMF ascribes no meaning to
+/// most of these characters; they're opaque payload to the runner.
+const fn is_word_cont(c: u8) -> bool {
+    !matches!(
+        c,
+        b' ' | b'\t' | b'\r' | b'\n' | b'=' | b',' | b'[' | b']' | b'"' | b'\'' | b'#' | b'\\'
+    ) && c >= 0x20
+}
+
+/// Can this byte start a word token? Same alphabet as [`is_word_cont`] minus
+/// ASCII digits — digit-leading runs go through [`Lexer::lex_number`] first.
+const fn is_word_start(c: u8) -> bool {
+    is_word_cont(c) && !c.is_ascii_digit()
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn kinds(source: &str) -> Vec<TokenKind> {
+        let (tokens, errors) = tokenize(source);
+        assert!(errors.is_empty(), "unexpected lex errors: {errors:?}");
+        tokens.into_iter().map(|t| t.kind).collect()
+    }
+
+    #[test]
+    fn keywords_recognized_uppercase_only() {
+        let ks = kinds("FROM scratch\n");
+        assert_eq!(
+            ks,
+            vec![
+                TokenKind::Keyword(Keyword::From),
+                TokenKind::Ident("scratch".to_string()),
+                TokenKind::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn references_with_colons_are_one_token() {
+        let ks = kinds("KERNEL linux:v7.0\n");
+        assert_eq!(
+            ks,
+            vec![
+                TokenKind::Keyword(Keyword::Kernel),
+                TokenKind::Ident("linux:v7.0".to_string()),
+                TokenKind::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn paths_with_slashes_are_one_token() {
+        let ks = kinds("ADD ./certs/myorg-ca.crt /usr/local/share/myorg-ca.crt\n");
+        assert_eq!(
+            ks,
+            vec![
+                TokenKind::Keyword(Keyword::Add),
+                TokenKind::Ident("./certs/myorg-ca.crt".to_string()),
+                TokenKind::Ident("/usr/local/share/myorg-ca.crt".to_string()),
+                TokenKind::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn expose_splits_port_from_protocol() {
+        let ks = kinds("EXPOSE 80/tcp\n");
+        // The lexer emits the protocol as `/tcp` (one ident); EXPOSE's grammar
+        // peels the leading `/` off.
+        assert_eq!(
+            ks,
+            vec![
+                TokenKind::Keyword(Keyword::Expose),
+                TokenKind::Number(80),
+                TokenKind::Ident("/tcp".to_string()),
+                TokenKind::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn label_with_equals_is_three_tokens() {
+        let ks = kinds("LABEL org.imagilux.umf.type=kernel\n");
+        assert_eq!(
+            ks,
+            vec![
+                TokenKind::Keyword(Keyword::Label),
+                TokenKind::Ident("org.imagilux.umf.type".to_string()),
+                TokenKind::Punct(Punct::Equals),
+                TokenKind::Ident("kernel".to_string()),
+                TokenKind::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn quoted_string_with_escapes() {
+        let ks = kinds(
+            r#"LABEL author="Jane \"J\" Doe"
+"#,
+        );
+        assert_eq!(
+            ks,
+            vec![
+                TokenKind::Keyword(Keyword::Label),
+                TokenKind::Ident("author".to_string()),
+                TokenKind::Punct(Punct::Equals),
+                TokenKind::String(r#"Jane "J" Doe"#.to_string()),
+                TokenKind::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn long_option_with_value() {
+        let ks = kinds("ADD --from=builder /app /target\n");
+        assert_eq!(
+            ks,
+            vec![
+                TokenKind::Keyword(Keyword::Add),
+                TokenKind::LongOption {
+                    name: "from".to_string(),
+                    value: Some("builder".to_string()),
+                },
+                TokenKind::Ident("/app".to_string()),
+                TokenKind::Ident("/target".to_string()),
+                TokenKind::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn line_continuation_joins_lines() {
+        let ks = kinds("RUN apt-get update && \\\n    apt-get install -y nginx\n");
+        // `\\\n` is consumed and produces no newline; we get one logical line.
+        let newlines = ks
+            .iter()
+            .filter(|k| matches!(k, TokenKind::Newline))
+            .count();
+        assert_eq!(
+            newlines, 1,
+            "line continuation should collapse to 1 newline"
+        );
+    }
+
+    #[test]
+    fn comments_are_skipped() {
+        let ks = kinds("# leading comment\nFROM scratch # trailing comment\n");
+        assert_eq!(
+            ks,
+            vec![
+                TokenKind::Newline, // the blank-after-comment newline
+                TokenKind::Keyword(Keyword::From),
+                TokenKind::Ident("scratch".to_string()),
+                TokenKind::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn unterminated_string_is_an_error() {
+        let (_, errors) = tokenize(
+            r#"LABEL author="unterminated
+"#,
+        );
+        assert_eq!(errors.len(), 1, "expected exactly one error");
+    }
+}
