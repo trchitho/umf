@@ -57,7 +57,7 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 # Registry client + runtime — used by umf-builder.
 oci-client = { version = "0.16", default-features = false, features = ["rustls-tls"] }
-tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync"] }
 bytes = "1"
 flate2 = "1"
 http = "1"
