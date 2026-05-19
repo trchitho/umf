@@ -2229,6 +2229,7 @@ dependencies = [
  "tokio",
  "tracing",
  "umf-core",
+ "umf-parser",
 ]
 
 [[package]]

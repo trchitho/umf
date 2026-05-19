@@ -480,9 +480,27 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_add(&mut self, start: usize) -> Option<Directive> {
-        // TODO: --from=<stage> is not yet wired through. Drop --* options on the floor.
-        while matches!(self.peek_kind(), Some(TokenKind::LongOption { .. })) {
-            self.advance();
+        // Long options: capture --from=<stage>; drop unrecognised options so
+        // forward-compatible parsing doesn't fail on future flags.
+        let mut from: Option<Spanned<String>> = None;
+        while let Some(TokenKind::LongOption { .. }) = self.peek_kind() {
+            let tok = self.advance()?.clone();
+            if let TokenKind::LongOption { name, value } = tok.kind
+                && name == "from"
+            {
+                if let Some(v) = value {
+                    from = Some(Spanned::new(v, tok.span));
+                } else {
+                    self.errors.push(
+                        Diagnostic::error(
+                            "ADD --from requires a value",
+                            Annotation::new(tok.span, "expected --from=<stage>"),
+                        )
+                        .with_hint("example: `ADD --from=builder /src /dst`"),
+                    );
+                    return None;
+                }
+            }
         }
         let src_tok = self.advance_or_err(
             "expected source after ADD",
@@ -521,7 +539,7 @@ impl<'a> Parser<'a> {
         Some(Directive::Add(Add {
             source,
             destination,
-            from: None,
+            from,
             span: Span::new(start, end),
         }))
     }
