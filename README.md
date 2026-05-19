@@ -6,7 +6,7 @@
 
 A Dockerfile-inspired DSL for building universal bootable artifacts — VM disk images, bootc images, unikernels, and OCI containers — through a single declarative spec.
 
-**Status**: Draft spec v0.1; implementation at scaffolding stage.
+**Status**: Spec v0.2 (draft); reference implementation under active development.
 
 This repository holds both the UMF **specification** (MkDocs site under `docs/`, published at <https://umf.imagilux.org/>) and the **reference implementation** (Rust workspace — `umf` CLI in `src/`, libraries in `crates/`).
 

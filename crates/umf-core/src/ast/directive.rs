@@ -1,6 +1,6 @@
 //! Per-directive AST nodes.
 //!
-//! All v0.1 directives, grouped:
+//! All current spec directives, grouped:
 //! - **Metadata** — [`Label`], [`Env`], [`Arg`]
 //! - **Boot chain** — [`Firmware`], [`Bootloader`], [`Rootfs`], [`Kernel`], [`Initrd`]
 //! - **Build steps** — [`Shell`], [`User`], [`Workdir`], [`Run`], [`Add`]
@@ -12,7 +12,7 @@
 
 use super::{Span, Spanned};
 
-/// All v0.1 directives. Each variant carries its parsed arguments and source span.
+/// All current spec directives. Each variant carries its parsed arguments and source span.
 ///
 /// See the module-level documentation for the grouping.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]

@@ -9,7 +9,7 @@ This repository hosts two things, tightly coupled:
 
 The spec is normative; the implementation is canonical. Both live in the same git history so that spec changes and the implementation that matches them ship together.
 
-- **Status**: draft spec v0.1; implementation at scaffolding stage.
+- **Status**: spec v0.2 (draft); reference implementation under active development.
 - **Author**: Gaël THEROND / Imagilux
 
 ## Naming
@@ -71,7 +71,7 @@ These are intentionally Docker-shaped — reach for Docker intuition first.
 
 ## Resolved design decisions
 
-The spec's original "Open Questions" section was resolved and removed from the spec — resolutions below are authoritative. They don't alter any directive's semantics, so v0.1 stands as the finalized first iteration; no version bump. Future spec revisions should not re-introduce these as open.
+The spec's original "Open Questions" section was resolved and removed from the spec — resolutions below are authoritative. They don't alter any directive's semantics. (The v0.1 → v0.2 bump was driven separately by the addition of the L0 Introspection section.) Future spec revisions should not re-introduce these as open.
 
 - **No DISK directive.** Builds emit sparse images; runtime tooling handles disk-side shaping. No build-time size declaration, no LABEL hint either.
 - **No PARTITION directive.** Flat ROOTFS for the system, additional volumes mounted at runtime for data. LVM and similar are intentionally out of scope — operators who need them get them via runtime provisioning, not the DSL.
@@ -177,14 +177,14 @@ The AST lives in `umf-core`, not in `umf-parser`, deliberately: it keeps `umf-bu
 
 ## Versioned docs — mike
 
-Versions are managed by **mike** and surfaced in the header via mkdocs-material's built-in version selector (`extra.version.provider: mike` in `mkdocs.yml`). Each published version lives in its own subdirectory of the `gh-pages` branch (`gh-pages/0.1/`, `gh-pages/latest/`, …), so they are independently browsable and frozen at publish time.
+Versions are managed by **mike** and surfaced in the header via mkdocs-material's built-in version selector (`extra.version.provider: mike` in `mkdocs.yml`). Each published version lives in its own subdirectory of the `gh-pages` branch (`gh-pages/0.2/`, `gh-pages/latest/`, …), so they are independently browsable and frozen at publish time.
 
 ```bash
 uv run mike serve                                    # local preview WITH version switcher
-uv run mike deploy --push --update-aliases 0.1 latest  # publish v0.1, alias /latest/ to it
+uv run mike deploy --push --update-aliases 0.2 latest  # publish v0.2, alias /latest/ to it
 uv run mike set-default --push latest                # make /latest/ the root redirect
 uv run mike list                                     # show published versions
-uv run mike delete 0.1                               # remove a published version
+uv run mike delete 0.2                               # remove a published version
 ```
 
 **Live site**: https://umf.imagilux.org/ (GitHub Pages, custom domain, HTTPS-enforced; serves the `gh-pages` branch of `imagilux/umf`).
