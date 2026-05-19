@@ -76,7 +76,7 @@ RUN --mount=type=secret,id=tkn,target=/run/secrets/tkn wc -c < /run/secrets/tkn 
             id: "tkn".to_string(),
             source: SecretSource::Inline(SECRET_VALUE.to_vec()),
         }],
-        platform: None,
+        ..BuilderOptions::default()
     };
 
     let entry = build_multi_stage(&runner, &layout, context_dir.path(), &ast, ref_name, &opts)
@@ -174,7 +174,7 @@ RUN --mount=type=secret,id=k,target=/secret cat /secret > /tmp/copy
             id: "k".to_string(),
             source: SecretSource::File(secret_path.clone()),
         }],
-        platform: None,
+        ..BuilderOptions::default()
     };
 
     build_multi_stage(

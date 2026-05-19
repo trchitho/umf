@@ -344,8 +344,8 @@ fn quote_dockerfile(value: &str) -> String {
 // ── Builder options (secrets, --platform) ───────────────────────────────────
 
 /// Optional inputs to a multi-stage build: BuildKit secrets to expose to
-/// `RUN --mount=type=secret` steps, and a target platform for cross-arch
-/// builds.
+/// `RUN --mount=type=secret` steps, a target platform for cross-arch builds,
+/// and whether to keep the runtime tag after the build.
 #[derive(Debug, Default, Clone)]
 pub struct BuilderOptions {
     /// Secrets to expose to the build. Each entry's `id` matches a
@@ -355,6 +355,11 @@ pub struct BuilderOptions {
     /// `"linux/arm64"`. Passed through as `--platform=<value>` to the
     /// runtime. `None` builds for the host platform.
     pub platform: Option<String>,
+    /// When `true`, the runtime image is tagged with `final_ref` directly and
+    /// kept after the build so `docker run <final_ref>` works without an
+    /// extra load step. When `false` (default), a temporary tag is used and
+    /// removed after the layout import completes.
+    pub keep_runtime_tag: bool,
 }
 
 /// One secret to expose during a build.
@@ -419,20 +424,26 @@ pub async fn build_multi_stage(
     // along with the Dockerfile once this function returns.
     let secret_args = materialise_secrets(&options.secrets, scratch.path())?;
 
-    let final_tag = format!("umf-build:{}", short_id());
+    let runtime_tag = if options.keep_runtime_tag {
+        final_ref.to_string()
+    } else {
+        format!("umf-build:{}", short_id())
+    };
     runtime_build(
         runner,
         context_dir,
         &dockerfile_path,
-        &final_tag,
+        &runtime_tag,
         &secret_args,
         options.platform.as_deref(),
     )
     .await?;
 
-    let entry = import_runtime_image_to_layout(runner, layout, &final_tag, final_ref).await?;
+    let entry = import_runtime_image_to_layout(runner, layout, &runtime_tag, final_ref).await?;
 
-    let _ = runtime_rmi(runner, &final_tag).await;
+    if !options.keep_runtime_tag {
+        let _ = runtime_rmi(runner, &runtime_tag).await;
+    }
 
     Ok(entry)
 }
