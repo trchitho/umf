@@ -1,0 +1,359 @@
+//! Async registry client.
+//!
+//! [`RegistryClient`] wraps [`oci_client::Client`] with two materialisation
+//! operations against an [`ImageLayout`]:
+//!
+//! * [`RegistryClient::pull`] — resolve a registry reference, write the
+//!   manifest and every referenced blob into the on-disk layout, and record
+//!   the `ref.name → manifest digest` association in `index.json`.
+//! * [`RegistryClient::push`] — read a manifest from `index.json` by ref name,
+//!   upload every referenced blob (config + layers, or each child manifest in
+//!   the index case), then upload the manifest itself preserving the original
+//!   byte representation.
+//!
+//! The byte-for-byte preservation matters: the manifest digest is content-
+//! addressed over the raw bytes, so any re-serialisation would change the
+//! digest and break round-trip equality.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use http::HeaderValue;
+use oci_client::Reference;
+use oci_client::client::ClientConfig;
+use oci_client::manifest::{
+    IMAGE_MANIFEST_LIST_MEDIA_TYPE, IMAGE_MANIFEST_MEDIA_TYPE, ImageIndexEntry,
+    OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE, OciDescriptor, OciImageIndex,
+    OciImageManifest, OciManifest,
+};
+use oci_client::secrets::RegistryAuth;
+use tracing::{debug, info};
+
+use crate::registry::error::RegistryError;
+use crate::registry::layout::{ImageLayout, REF_NAME_ANNOTATION, sha256_digest};
+
+/// Media types accepted when pulling a manifest by reference.
+///
+/// Covers OCI v1 image + index manifests and the legacy Docker v2 forms, so we
+/// can transparently consume images published in either flavour.
+pub const ACCEPTED_MANIFEST_MEDIA_TYPES: &[&str] = &[
+    OCI_IMAGE_MEDIA_TYPE,
+    OCI_IMAGE_INDEX_MEDIA_TYPE,
+    IMAGE_MANIFEST_MEDIA_TYPE,
+    IMAGE_MANIFEST_LIST_MEDIA_TYPE,
+];
+
+/// High-level OCI registry client.
+///
+/// Wraps [`oci_client::Client`] with UMF-shaped pull/push operations that
+/// integrate with the on-disk [`ImageLayout`] cache.
+#[derive(Clone, Default)]
+pub struct RegistryClient {
+    inner: oci_client::Client,
+}
+
+impl std::fmt::Debug for RegistryClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegistryClient").finish_non_exhaustive()
+    }
+}
+
+impl RegistryClient {
+    /// Construct a default client.
+    ///
+    /// Uses anonymous auth, rustls-tls, and system trust roots.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Construct a client with a custom [`ClientConfig`].
+    ///
+    /// Use this to plumb in custom CA roots, a non-default protocol (for plain-HTTP
+    /// local registries), or to pin a specific HTTP behaviour.
+    pub fn with_config(config: ClientConfig) -> Self {
+        Self {
+            inner: oci_client::Client::new(config),
+        }
+    }
+
+    /// Access the underlying [`oci_client::Client`] for advanced use cases.
+    pub fn inner(&self) -> &oci_client::Client {
+        &self.inner
+    }
+
+    /// Pull `reference` and materialise it into `layout`.
+    ///
+    /// On success the layout contains every blob transitively reachable from the
+    /// manifest, and `index.json` carries an entry annotated with the reference's
+    /// stringified form pointing at the manifest digest.
+    ///
+    /// Both single-image and image-index manifests are supported. When the
+    /// resolved manifest is an index, every child manifest and its transitively
+    /// referenced blobs are pulled as well — the caller can select a platform
+    /// later, against the cached layout, without further network access.
+    pub async fn pull(
+        &self,
+        reference: &Reference,
+        auth: &RegistryAuth,
+        layout: &ImageLayout,
+    ) -> Result<ImageIndexEntry, RegistryError> {
+        info!(reference = %reference, "pulling");
+        let entry = self.pull_manifest_tree(reference, auth, layout).await?;
+        let ref_name = reference.whole();
+        layout.upsert_ref(&ref_name, entry.clone())?;
+        Ok(entry)
+    }
+
+    /// Push the manifest for `ref_name` from `layout` to `reference`.
+    ///
+    /// Blobs are pushed before the manifest in accordance with the OCI
+    /// distribution spec. For image-index manifests, each child manifest's
+    /// blob tree is pushed first, then the child manifest itself, and finally
+    /// the index. The manifest is uploaded as its original on-disk bytes, so
+    /// its digest is preserved.
+    pub async fn push(
+        &self,
+        reference: &Reference,
+        ref_name: &str,
+        layout: &ImageLayout,
+        auth: &RegistryAuth,
+    ) -> Result<(), RegistryError> {
+        let entry = layout
+            .lookup_ref(ref_name)?
+            .ok_or_else(|| RegistryError::NotFound(ref_name.to_string()))?;
+        info!(reference = %reference, manifest = %entry.digest, "pushing");
+
+        // Establish auth context for both push and pull (chunked push setup may
+        // need a pull-scoped token first).
+        self.inner
+            .auth(reference, auth, oci_client::RegistryOperation::Push)
+            .await?;
+
+        self.push_manifest_tree(reference, layout, &entry).await
+    }
+
+    fn pull_manifest_tree<'a>(
+        &'a self,
+        reference: &'a Reference,
+        auth: &'a RegistryAuth,
+        layout: &'a ImageLayout,
+    ) -> Pin<Box<dyn Future<Output = Result<ImageIndexEntry, RegistryError>> + Send + 'a>> {
+        Box::pin(async move {
+            let (manifest_bytes, manifest_digest) = self
+                .inner
+                .pull_manifest_raw(reference, auth, ACCEPTED_MANIFEST_MEDIA_TYPES)
+                .await?;
+
+            let computed = sha256_digest(&manifest_bytes);
+            if computed != manifest_digest {
+                return Err(RegistryError::DigestMismatch {
+                    expected: manifest_digest,
+                    found: computed,
+                });
+            }
+
+            let manifest: OciManifest = serde_json::from_slice(&manifest_bytes)?;
+            layout.write_blob_with_digest(&manifest_bytes, &manifest_digest)?;
+
+            let manifest_media_type = match &manifest {
+                OciManifest::Image(m) => m
+                    .media_type
+                    .clone()
+                    .unwrap_or_else(|| OCI_IMAGE_MEDIA_TYPE.to_string()),
+                OciManifest::ImageIndex(i) => i
+                    .media_type
+                    .clone()
+                    .unwrap_or_else(|| OCI_IMAGE_INDEX_MEDIA_TYPE.to_string()),
+            };
+
+            match &manifest {
+                OciManifest::Image(image) => {
+                    self.pull_image_blobs(reference, auth, image, layout)
+                        .await?;
+                }
+                OciManifest::ImageIndex(index) => {
+                    self.pull_index_children(reference, auth, index, layout)
+                        .await?;
+                }
+            }
+
+            Ok(ImageIndexEntry {
+                media_type: manifest_media_type,
+                digest: manifest_digest,
+                size: manifest_bytes.len() as i64,
+                platform: None,
+                annotations: None,
+            })
+        })
+    }
+
+    async fn pull_image_blobs(
+        &self,
+        reference: &Reference,
+        auth: &RegistryAuth,
+        manifest: &OciImageManifest,
+        layout: &ImageLayout,
+    ) -> Result<(), RegistryError> {
+        self.pull_blob_to_layout(reference, auth, &manifest.config, layout)
+            .await?;
+        for layer in &manifest.layers {
+            self.pull_blob_to_layout(reference, auth, layer, layout)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn pull_index_children(
+        &self,
+        reference: &Reference,
+        auth: &RegistryAuth,
+        index: &OciImageIndex,
+        layout: &ImageLayout,
+    ) -> Result<(), RegistryError> {
+        for entry in &index.manifests {
+            let child = reference.clone_with_digest(entry.digest.clone());
+            // Recurse but do not upsert a ref — children are referenced only
+            // by their digest in the parent index.
+            self.pull_manifest_tree(&child, auth, layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn pull_blob_to_layout(
+        &self,
+        reference: &Reference,
+        auth: &RegistryAuth,
+        descriptor: &OciDescriptor,
+        layout: &ImageLayout,
+    ) -> Result<(), RegistryError> {
+        if layout.has_blob(&descriptor.digest) {
+            debug!(digest = %descriptor.digest, "blob already cached");
+            return Ok(());
+        }
+        // Ensure auth context is established before pulling the blob.
+        self.inner
+            .auth(reference, auth, oci_client::RegistryOperation::Pull)
+            .await?;
+
+        // oci-client's `pull_blob` streams to an AsyncWrite. Stage to a temp
+        // file in the layout's blobs dir, then rename into place via the
+        // layout API so we get digest verification + atomic placement.
+        let mut buf = Vec::with_capacity(descriptor.size.max(0) as usize);
+        self.inner
+            .pull_blob(reference, descriptor, &mut buf)
+            .await?;
+        layout.write_blob_with_digest(&buf, &descriptor.digest)
+    }
+
+    fn push_manifest_tree<'a>(
+        &'a self,
+        reference: &'a Reference,
+        layout: &'a ImageLayout,
+        entry: &'a ImageIndexEntry,
+    ) -> Pin<Box<dyn Future<Output = Result<(), RegistryError>> + Send + 'a>> {
+        Box::pin(async move {
+            let manifest_bytes = layout.read_blob(&entry.digest)?;
+            let manifest: OciManifest = serde_json::from_slice(&manifest_bytes)?;
+
+            match &manifest {
+                OciManifest::Image(image) => {
+                    self.push_image_blobs(reference, image, layout).await?;
+                }
+                OciManifest::ImageIndex(index) => {
+                    for child in &index.manifests {
+                        self.push_manifest_tree(reference, layout, child).await?;
+                    }
+                }
+            }
+
+            let content_type = HeaderValue::from_str(&entry.media_type).map_err(|e| {
+                RegistryError::InvalidLayout(format!(
+                    "invalid manifest mediaType {:?}: {e}",
+                    entry.media_type
+                ))
+            })?;
+            let pushed = self
+                .inner
+                .push_manifest_raw(reference, manifest_bytes, content_type)
+                .await?;
+            debug!(url = %pushed, "manifest pushed");
+            Ok(())
+        })
+    }
+
+    async fn push_image_blobs(
+        &self,
+        reference: &Reference,
+        manifest: &OciImageManifest,
+        layout: &ImageLayout,
+    ) -> Result<(), RegistryError> {
+        self.push_blob_from_layout(reference, &manifest.config, layout)
+            .await?;
+        for layer in &manifest.layers {
+            self.push_blob_from_layout(reference, layer, layout).await?;
+        }
+        Ok(())
+    }
+
+    async fn push_blob_from_layout(
+        &self,
+        reference: &Reference,
+        descriptor: &OciDescriptor,
+        layout: &ImageLayout,
+    ) -> Result<(), RegistryError> {
+        let data = layout.read_blob(&descriptor.digest)?;
+        let pushed = self
+            .inner
+            .push_blob(reference, data, &descriptor.digest)
+            .await?;
+        debug!(url = %pushed, digest = %descriptor.digest, "blob pushed");
+        Ok(())
+    }
+}
+
+/// Construct an [`ImageIndexEntry`] tagged with the standard ref-name annotation.
+///
+/// Useful when callers want to manually populate an [`ImageLayout`]'s `index.json`
+/// — for instance when staging a synthetic image for a test or for an
+/// out-of-band import.
+pub fn ref_annotated_entry(ref_name: &str, mut entry: ImageIndexEntry) -> ImageIndexEntry {
+    let annotations = entry.annotations.get_or_insert_with(Default::default);
+    annotations.insert(REF_NAME_ANNOTATION.to_string(), ref_name.to_string());
+    entry
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registry_client_is_constructible() {
+        let _c = RegistryClient::new();
+    }
+
+    #[test]
+    fn accepted_media_types_cover_oci_and_docker() {
+        assert!(ACCEPTED_MANIFEST_MEDIA_TYPES.contains(&OCI_IMAGE_MEDIA_TYPE));
+        assert!(ACCEPTED_MANIFEST_MEDIA_TYPES.contains(&OCI_IMAGE_INDEX_MEDIA_TYPE));
+        assert!(ACCEPTED_MANIFEST_MEDIA_TYPES.contains(&IMAGE_MANIFEST_MEDIA_TYPE));
+        assert!(ACCEPTED_MANIFEST_MEDIA_TYPES.contains(&IMAGE_MANIFEST_LIST_MEDIA_TYPE));
+    }
+
+    #[test]
+    fn ref_annotated_entry_sets_annotation() {
+        let base = ImageIndexEntry {
+            media_type: OCI_IMAGE_MEDIA_TYPE.to_string(),
+            digest: "sha256:cafe".into(),
+            size: 0,
+            platform: None,
+            annotations: None,
+        };
+        let annotated = ref_annotated_entry("foo:bar", base);
+        let annotations = annotated.annotations.expect("annotations set");
+        assert_eq!(
+            annotations.get(REF_NAME_ANNOTATION).map(String::as_str),
+            Some("foo:bar"),
+        );
+    }
+}
