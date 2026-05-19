@@ -22,7 +22,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use oci_client::manifest::{ImageIndexEntry, OciImageIndex, OciImageManifest};
@@ -31,7 +31,7 @@ use thiserror::Error;
 use tokio::process::Command;
 use tracing::debug;
 use umf_core::ast::{
-    Ast, Directive, ExposeProtocol, FromSource, Run, RunCommand, ShellKind, Stage,
+    Ast, Directive, ExposeProtocol, FromSource, Run, RunCommand, RunMountKind, ShellKind, Stage,
 };
 use umf_core::l0::L0Kind;
 use umf_core::label;
@@ -288,14 +288,29 @@ fn emit_directive(
 }
 
 fn emit_run(out: &mut String, run: &Run) -> Result<(), BuildError> {
+    out.push_str("RUN");
+    for mount in &run.mounts {
+        match &mount.kind {
+            RunMountKind::Secret { id, target } => {
+                out.push_str(" --mount=type=secret,id=");
+                out.push_str(&id.value);
+                if let Some(t) = target {
+                    out.push_str(",target=");
+                    out.push_str(&t.value);
+                }
+            }
+        }
+    }
+    out.push(' ');
     match &run.command {
-        RunCommand::Shell(s) => out.push_str(&format!("RUN {}\n", s.value)),
+        RunCommand::Shell(s) => {
+            out.push_str(&s.value);
+            out.push('\n');
+        }
         RunCommand::Exec(argv) => {
             let argv_strs: Vec<&str> = argv.iter().map(|s| s.value.as_str()).collect();
-            out.push_str(&format!(
-                "RUN {}\n",
-                serde_json::to_string(&argv_strs).map_err(BuildError::Json)?
-            ));
+            out.push_str(&serde_json::to_string(&argv_strs).map_err(BuildError::Json)?);
+            out.push('\n');
         }
     }
     Ok(())
@@ -326,13 +341,61 @@ fn quote_dockerfile(value: &str) -> String {
     out
 }
 
+// ── Builder options (secrets, --platform) ───────────────────────────────────
+
+/// Optional inputs to a multi-stage build: BuildKit secrets to expose to
+/// `RUN --mount=type=secret` steps, and a target platform for cross-arch
+/// builds.
+#[derive(Debug, Default, Clone)]
+pub struct BuilderOptions {
+    /// Secrets to expose to the build. Each entry's `id` matches a
+    /// `RUN --mount=type=secret,id=<id>` declaration in the AST.
+    pub secrets: Vec<SecretInput>,
+    /// Target platform in `<os>/<arch>` form (Buildx convention), e.g.
+    /// `"linux/arm64"`. Passed through as `--platform=<value>` to the
+    /// runtime. `None` builds for the host platform.
+    pub platform: Option<String>,
+}
+
+/// One secret to expose during a build.
+///
+/// Each secret is bound to an `id` referenced in the AST via
+/// `RUN --mount=type=secret,id=<id>`. The runtime never persists the secret
+/// into a layer; it is only readable while the RUN runs.
+#[derive(Debug, Clone)]
+pub struct SecretInput {
+    /// Secret identifier — must match the `id=` on a `RUN --mount=type=secret`.
+    pub id: String,
+    /// Where the secret comes from.
+    pub source: SecretSource,
+}
+
+/// How a [`SecretInput`] is sourced.
+#[derive(Debug, Clone)]
+pub enum SecretSource {
+    /// Read the secret from an existing file on the host.
+    File(PathBuf),
+    /// Use the provided bytes; the builder writes them to a temp file for
+    /// the duration of the build, then deletes the file.
+    Inline(Vec<u8>),
+    /// Read the secret from a host environment variable by name. The variable
+    /// must be set in the parent process or in the runner's environment.
+    Env {
+        /// Name of the environment variable to read.
+        name: String,
+    },
+}
+
 // ── Multi-stage build ───────────────────────────────────────────────────────
 
 /// Build the AST as a multi-stage container image.
 ///
 /// Translates the AST to a Dockerfile, hands it to `docker build` with
-/// `context_dir` as the build context, then imports the final image into
-/// `layout` under `final_ref`.
+/// `context_dir` as the build context (plus any options from `options`),
+/// then imports the final image into `layout` under `final_ref`.
+///
+/// `options` carries BuildKit secrets and an optional `--platform` value.
+/// Pass `&BuilderOptions::default()` if neither is needed.
 ///
 /// The runtime image's intermediate tag is removed after import so the
 /// runtime image store doesn't fill with stale tags.
@@ -342,6 +405,7 @@ pub async fn build_multi_stage(
     context_dir: &Path,
     ast: &Ast,
     final_ref: &str,
+    options: &BuilderOptions,
 ) -> Result<ImageIndexEntry, BuildError> {
     let dockerfile_text = dockerfile_from_ast(ast)?;
 
@@ -350,17 +414,52 @@ pub async fn build_multi_stage(
     let dockerfile_path = scratch.path().join("umf.Dockerfile");
     fs::write(&dockerfile_path, dockerfile_text.as_bytes())?;
 
-    let final_tag = format!("umf-build:{}", short_id());
-    runtime_build(runner, context_dir, &dockerfile_path, &final_tag).await?;
+    // Materialise inline secrets into the scratch tempdir so we can give
+    // `docker build` an absolute path. The TempDir's destructor removes them
+    // along with the Dockerfile once this function returns.
+    let secret_args = materialise_secrets(&options.secrets, scratch.path())?;
 
-    // Pull the freshly built image's bytes into our layout.
+    let final_tag = format!("umf-build:{}", short_id());
+    runtime_build(
+        runner,
+        context_dir,
+        &dockerfile_path,
+        &final_tag,
+        &secret_args,
+        options.platform.as_deref(),
+    )
+    .await?;
+
     let entry = import_runtime_image_to_layout(runner, layout, &final_tag, final_ref).await?;
 
-    // Best-effort cleanup of the runtime tag (keep the underlying image
-    // layers — they'll dedupe if reused).
     let _ = runtime_rmi(runner, &final_tag).await;
 
     Ok(entry)
+}
+
+/// Resolved CLI arguments for one secret, ready to pass to `docker build`.
+struct ResolvedSecretArg {
+    flag: String,
+}
+
+fn materialise_secrets(
+    secrets: &[SecretInput],
+    scratch: &Path,
+) -> Result<Vec<ResolvedSecretArg>, BuildError> {
+    let mut out = Vec::with_capacity(secrets.len());
+    for (i, secret) in secrets.iter().enumerate() {
+        let flag = match &secret.source {
+            SecretSource::File(path) => format!("id={},src={}", secret.id, path.display(),),
+            SecretSource::Inline(data) => {
+                let path = scratch.join(format!("umf-secret-{i}"));
+                fs::write(&path, data)?;
+                format!("id={},src={}", secret.id, path.display())
+            }
+            SecretSource::Env { name } => format!("id={},env={}", secret.id, name),
+        };
+        out.push(ResolvedSecretArg { flag });
+    }
+    Ok(out)
 }
 
 async fn runtime_build(
@@ -368,12 +467,18 @@ async fn runtime_build(
     context_dir: &Path,
     dockerfile: &Path,
     tag: &str,
+    secrets: &[ResolvedSecretArg],
+    platform: Option<&str>,
 ) -> Result<(), BuildError> {
     let mut cmd = Command::new(runner.binary());
-    cmd.arg("build")
-        .args(["-t", tag, "-f"])
-        .arg(dockerfile)
-        .arg(context_dir);
+    cmd.arg("build").args(["-t", tag, "-f"]).arg(dockerfile);
+    for secret in secrets {
+        cmd.arg("--secret").arg(&secret.flag);
+    }
+    if let Some(p) = platform {
+        cmd.arg(format!("--platform={p}"));
+    }
+    cmd.arg(context_dir);
     let output = run_to_completion(cmd).await?;
     if !output.status.success() {
         return Err(BuildError::Runner(RunnerError::NonZeroExit {
@@ -830,5 +935,64 @@ ENABLE nginx.service
         let ast = parse(src).expect("parse");
         let dockerfile = dockerfile_from_ast(&ast).expect("translate");
         assert!(dockerfile.contains("LABEL maintainer=\"Anne O'Nyme\"\n"));
+    }
+
+    #[test]
+    fn run_with_secret_mount_emits_mount_flag() {
+        let src = "\
+FROM debian:bookworm
+RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/sk
+";
+        let ast = parse(src).expect("parse");
+        let dockerfile = dockerfile_from_ast(&ast).expect("translate");
+        assert!(dockerfile.contains(
+            "RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/sk",
+        ));
+    }
+
+    #[test]
+    fn run_with_secret_mount_target_omitted() {
+        let src = "FROM debian:bookworm\nRUN --mount=type=secret,id=k cat /run/secrets/k\n";
+        let ast = parse(src).expect("parse");
+        let dockerfile = dockerfile_from_ast(&ast).expect("translate");
+        assert!(dockerfile.contains("RUN --mount=type=secret,id=k cat /run/secrets/k"));
+        assert!(!dockerfile.contains("target="));
+    }
+
+    #[test]
+    fn run_with_multiple_mounts_emits_each() {
+        // We don't currently parse multiple --mount on one RUN at the lexer
+        // level — but the dockerfile generator handles it if the AST has
+        // multiple. This is a forward-compat smoke test on the emitter.
+        use umf_core::ast::{Run, RunCommand, RunMount, RunMountKind, Span, Spanned};
+        let dummy = Span::new(0, 0);
+        let run = Run {
+            command: RunCommand::Shell(Spanned::new("echo hi".to_string(), dummy)),
+            mounts: vec![
+                RunMount {
+                    kind: RunMountKind::Secret {
+                        id: Spanned::new("a".to_string(), dummy),
+                        target: None,
+                    },
+                    span: dummy,
+                },
+                RunMount {
+                    kind: RunMountKind::Secret {
+                        id: Spanned::new("b".to_string(), dummy),
+                        target: Some(Spanned::new("/tmp/b".to_string(), dummy)),
+                    },
+                    span: dummy,
+                },
+            ],
+            span: dummy,
+        };
+        let mut out = String::new();
+        emit_run(&mut out, &run).expect("emit_run");
+        assert!(
+            out.contains(
+                "RUN --mount=type=secret,id=a --mount=type=secret,id=b,target=/tmp/b echo hi"
+            ),
+            "got {out:?}",
+        );
     }
 }

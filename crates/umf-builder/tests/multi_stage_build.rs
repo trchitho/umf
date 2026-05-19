@@ -15,7 +15,7 @@ use tempfile::tempdir;
 use umf_builder::introspect::introspect;
 use umf_builder::registry::ImageLayout;
 use umf_builder::runner::ContainerRunner;
-use umf_builder::stage::build_multi_stage;
+use umf_builder::stage::{BuilderOptions, build_multi_stage};
 use umf_core::l0::L0Kind;
 use umf_core::label;
 use umf_parser::parse;
@@ -75,9 +75,16 @@ ENTRYPOINT none
     let context_dir = tempdir().expect("context tempdir");
 
     let ref_name = "example.invalid/multi-stage:latest";
-    let entry = build_multi_stage(&runner, &layout, context_dir.path(), &ast, ref_name)
-        .await
-        .expect("build_multi_stage");
+    let entry = build_multi_stage(
+        &runner,
+        &layout,
+        context_dir.path(),
+        &ast,
+        ref_name,
+        &BuilderOptions::default(),
+    )
+    .await
+    .expect("build_multi_stage");
 
     // Ref is registered in the layout
     let looked_up = layout
@@ -138,9 +145,16 @@ LABEL maintainer=\"test@example.invalid\"
     let context_dir = tempdir().expect("context tempdir");
 
     let ref_name = "example.invalid/single-stage:v1";
-    let entry = build_multi_stage(&runner, &layout, context_dir.path(), &ast, ref_name)
-        .await
-        .expect("build");
+    let entry = build_multi_stage(
+        &runner,
+        &layout,
+        context_dir.path(),
+        &ast,
+        ref_name,
+        &BuilderOptions::default(),
+    )
+    .await
+    .expect("build");
 
     assert!(layout.has_blob(&entry.digest));
     let profile = introspect(&layout, ref_name).expect("introspect");

@@ -196,6 +196,63 @@ fn add_from_without_value_is_an_error() {
 }
 
 #[test]
+fn run_mount_secret_is_captured() {
+    let src = "\
+FROM debian:bookworm
+RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/sk
+";
+    let ast = parse(src).expect("parse should succeed");
+    let run = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Run(r) => Some(r),
+            _ => None,
+        })
+        .expect("RUN present");
+    assert_eq!(run.mounts.len(), 1, "secret mount captured");
+    use umf_core::ast::RunMountKind;
+    let RunMountKind::Secret { id, target } = &run.mounts[0].kind;
+    assert_eq!(id.value, "signing-key");
+    assert_eq!(
+        target.as_ref().map(|t| t.value.as_str()),
+        Some("/run/secrets/sk")
+    );
+}
+
+#[test]
+fn run_mount_secret_target_optional() {
+    let src = "FROM debian:bookworm\nRUN --mount=type=secret,id=k cat /run/secrets/k\n";
+    let ast = parse(src).expect("parse should succeed");
+    let run = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Run(r) => Some(r),
+            _ => None,
+        })
+        .expect("RUN present");
+    use umf_core::ast::RunMountKind;
+    let RunMountKind::Secret { id, target } = &run.mounts[0].kind;
+    assert_eq!(id.value, "k");
+    assert!(target.is_none());
+}
+
+#[test]
+fn run_mount_unsupported_type_errors() {
+    let src = "FROM debian:bookworm\nRUN --mount=type=cache,id=apt apt update\n";
+    let result = parse(src);
+    assert!(result.is_err(), "unsupported mount type must error");
+}
+
+#[test]
+fn run_mount_secret_without_id_errors() {
+    let src = "FROM debian:bookworm\nRUN --mount=type=secret cat\n";
+    let result = parse(src);
+    assert!(result.is_err(), "secret mount without id must error");
+}
+
+#[test]
 fn line_continuation_makes_one_directive() {
     let src = "FROM debian:bookworm\nRUN apt-get update && \\\n    apt-get install -y nginx\n";
     let ast = parse(src).expect("parse should succeed");
