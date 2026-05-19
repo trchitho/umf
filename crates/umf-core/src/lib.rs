@@ -7,6 +7,7 @@
 
 pub mod ast;
 pub mod error;
+pub mod l0;
 pub mod label;
 pub mod target;
 
