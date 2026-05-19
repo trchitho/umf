@@ -1,0 +1,834 @@
+//! Multi-stage builder for the container target.
+//!
+//! Translates the UMF AST into a single BuildKit-flavoured Dockerfile, hands
+//! it to a [`crate::runner::ContainerRunner`], and imports the final image
+//! into our [`crate::registry::ImageLayout`]. BuildKit handles stage
+//! scheduling, layer caching, and `COPY --from=<stage>` extraction; UMF's job
+//! is the translation and the layout import.
+//!
+//! Why translate rather than orchestrate stage-by-stage in Rust? Three
+//! reasons. First, BuildKit's stage scheduling and per-step caching is
+//! battle-tested — re-implementing it would be substantial work for no
+//! semantic gain on container builds. Second, `COPY --from=<stage>` is a
+//! BuildKit primitive that handles cross-stage file extraction correctly
+//! (symlinks, permissions, sparse files). Third, the Round 3 VM target will
+//! need a different RUN backend anyway (micro-VM); the translation seam keeps
+//! the container target's orchestration boundary clean.
+//!
+//! For container target only. Boot-chain directives (`FIRMWARE`,
+//! `BOOTLOADER`, `KERNEL`, `INITRD`, `ROOTFS`) on the final stage are
+//! rejected — they are Round 3 territory and require `FROM scratch`. The same
+//! applies to `ENTRYPOINT` values other than `none`.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::Path;
+use std::process::Stdio;
+
+use oci_client::manifest::{ImageIndexEntry, OciImageIndex, OciImageManifest};
+use tempfile::TempDir;
+use thiserror::Error;
+use tokio::process::Command;
+use tracing::debug;
+use umf_core::ast::{
+    Ast, Directive, ExposeProtocol, FromSource, Run, RunCommand, ShellKind, Stage,
+};
+use umf_core::l0::L0Kind;
+use umf_core::label;
+
+use crate::registry::ImageLayout;
+use crate::registry::error::RegistryError;
+use crate::registry::layout::sha256_digest;
+use crate::runner::{ContainerRunner, RunnerError};
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+/// Errors produced by the multi-stage builder.
+#[derive(Debug, Error)]
+pub enum BuildError {
+    /// A directive that's invalid for the container target was encountered.
+    #[error("{directive} is not valid for the container target ({hint})")]
+    UnsupportedDirective {
+        /// Name of the directive that was rejected.
+        directive: &'static str,
+        /// Human-readable suggestion of what to do instead.
+        hint: &'static str,
+    },
+
+    /// `ADD --from=<name>` referenced a stage that doesn't exist in the AST.
+    #[error("ADD --from={0:?}: no such stage in this build")]
+    UnknownStage(String),
+
+    /// A required field was malformed on the AST node.
+    #[error("invalid {field}: {reason}")]
+    InvalidField {
+        /// Name of the AST field at fault.
+        field: &'static str,
+        /// Underlying reason.
+        reason: String,
+    },
+
+    /// Layout-side error (blob missing, digest mismatch, …).
+    #[error("registry layout: {0}")]
+    Registry(#[from] RegistryError),
+
+    /// Runner-side error (spawn failure, non-zero exit, etc.).
+    #[error("runner: {0}")]
+    Runner(#[from] RunnerError),
+
+    /// Filesystem error.
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+
+    /// JSON encode/decode of an OCI document.
+    #[error("OCI document: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+// ── AST → Dockerfile translation ────────────────────────────────────────────
+
+/// Translate an [`Ast`] into a single BuildKit-flavoured Dockerfile string.
+///
+/// Pure function — no IO, no runtime calls. The result is the Dockerfile the
+/// builder hands to `docker build`. Rejects directives that don't apply to
+/// the container target (boot-chain directives, non-`none` `ENTRYPOINT`).
+pub fn dockerfile_from_ast(ast: &Ast) -> Result<String, BuildError> {
+    let mut stage_names: BTreeMap<String, ()> = BTreeMap::new();
+    for stage in &ast.stages {
+        if let Some(name) = &stage.name {
+            stage_names.insert(name.value.clone(), ());
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("# syntax=docker/dockerfile:1\n");
+    for stage in &ast.stages {
+        emit_stage(&mut out, stage, &stage_names)?;
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+fn emit_stage(
+    out: &mut String,
+    stage: &Stage,
+    known_stages: &BTreeMap<String, ()>,
+) -> Result<(), BuildError> {
+    // FROM line
+    out.push_str("FROM ");
+    match &stage.from.source {
+        FromSource::Scratch => {
+            return Err(BuildError::UnsupportedDirective {
+                directive: "FROM scratch",
+                hint: "container target requires a non-scratch L0 — use FROM <image>:<tag>",
+            });
+        }
+        FromSource::Reference(spanned) => out.push_str(&spanned.value),
+    }
+    if let Some(name) = &stage.name {
+        out.push_str(" AS ");
+        out.push_str(&name.value);
+    }
+    out.push('\n');
+
+    // Directives
+    for directive in &stage.directives {
+        emit_directive(out, directive, known_stages)?;
+    }
+    Ok(())
+}
+
+fn emit_directive(
+    out: &mut String,
+    directive: &Directive,
+    known_stages: &BTreeMap<String, ()>,
+) -> Result<(), BuildError> {
+    match directive {
+        Directive::Label(label) => {
+            out.push_str(&format!(
+                "LABEL {}={}\n",
+                label.key.value,
+                quote_dockerfile(&label.value.value),
+            ));
+        }
+        Directive::Env(env) => {
+            out.push_str(&format!(
+                "ENV {}={}\n",
+                env.key.value,
+                quote_dockerfile(&env.value.value),
+            ));
+        }
+        Directive::Arg(arg) => {
+            out.push_str("ARG ");
+            out.push_str(&arg.name.value);
+            if let Some(default) = &arg.default {
+                out.push('=');
+                out.push_str(&quote_dockerfile(&default.value));
+            }
+            out.push('\n');
+        }
+        Directive::Shell(shell) => {
+            // SHELL takes an exec-form array.
+            let argv = shell_kind_to_argv(&shell.kind);
+            out.push_str(&format!(
+                "SHELL {}\n",
+                serde_json::to_string(&argv).map_err(BuildError::Json)?
+            ));
+        }
+        Directive::User(user) => {
+            out.push_str(&format!("USER {}\n", user.name.value));
+        }
+        Directive::Workdir(wd) => {
+            out.push_str(&format!("WORKDIR {}\n", wd.path.value));
+        }
+        Directive::Run(run) => emit_run(out, run)?,
+        Directive::Add(add) => {
+            // UMF `ADD --from=<stage>` translates to Docker `COPY --from=<stage>`
+            // (the only Docker directive that supports cross-stage copy).
+            if let Some(from) = &add.from {
+                if !known_stages.contains_key(&from.value) {
+                    return Err(BuildError::UnknownStage(from.value.clone()));
+                }
+                out.push_str(&format!(
+                    "COPY --from={} {} {}\n",
+                    from.value, add.source.value, add.destination.value
+                ));
+            } else {
+                out.push_str(&format!(
+                    "ADD {} {}\n",
+                    add.source.value, add.destination.value
+                ));
+            }
+        }
+        Directive::Entrypoint(ep) => {
+            use umf_core::ast::EntrypointInit;
+            match &ep.init {
+                EntrypointInit::None => { /* container runtime supplies PID 1 */ }
+                EntrypointInit::Systemd | EntrypointInit::OpenRc | EntrypointInit::Binary => {
+                    return Err(BuildError::UnsupportedDirective {
+                        directive: "ENTRYPOINT systemd/openrc/binary",
+                        hint: "container target uses runtime-supplied PID 1; use ENTRYPOINT none",
+                    });
+                }
+            }
+        }
+        Directive::Expose(expose) => {
+            let proto = match expose.protocol {
+                ExposeProtocol::Tcp => "tcp",
+                ExposeProtocol::Udp => "udp",
+            };
+            out.push_str(&format!("EXPOSE {}/{}\n", expose.port, proto));
+        }
+        // Runtime config that only applies to VM/bootc/unikernel — emit as a
+        // label so the metadata survives the build, with no in-image effect.
+        // The builder for those targets will read the labels and apply them.
+        Directive::Enable(e) => {
+            out.push_str(&format!(
+                "LABEL org.imagilux.umf.enable.{}=\"true\"\n",
+                e.service.value
+            ));
+        }
+        Directive::Disable(d) => {
+            out.push_str(&format!(
+                "LABEL org.imagilux.umf.disable.{}=\"true\"\n",
+                d.service.value
+            ));
+        }
+        Directive::Hostname(h) => {
+            out.push_str(&format!(
+                "LABEL org.imagilux.umf.hostname={}\n",
+                quote_dockerfile(&h.hostname.value)
+            ));
+        }
+        Directive::Locale(l) => {
+            out.push_str(&format!(
+                "LABEL org.imagilux.umf.locale={}\n",
+                quote_dockerfile(&l.locale.value)
+            ));
+        }
+        Directive::Timezone(t) => {
+            out.push_str(&format!(
+                "LABEL org.imagilux.umf.timezone={}\n",
+                quote_dockerfile(&t.timezone.value)
+            ));
+        }
+        // Boot-chain directives are Round 3+ only.
+        Directive::Firmware(_) => {
+            return Err(BuildError::UnsupportedDirective {
+                directive: "FIRMWARE",
+                hint: "boot-chain directives require FROM scratch (VM target — Round 3)",
+            });
+        }
+        Directive::Bootloader(_) => {
+            return Err(BuildError::UnsupportedDirective {
+                directive: "BOOTLOADER",
+                hint: "boot-chain directives require FROM scratch (VM target — Round 3)",
+            });
+        }
+        Directive::Rootfs(_) => {
+            return Err(BuildError::UnsupportedDirective {
+                directive: "ROOTFS",
+                hint: "boot-chain directives require FROM scratch (VM target — Round 3)",
+            });
+        }
+        Directive::Kernel(_) => {
+            return Err(BuildError::UnsupportedDirective {
+                directive: "KERNEL",
+                hint: "boot-chain directives require FROM scratch (VM target — Round 3)",
+            });
+        }
+        Directive::Initrd(_) => {
+            return Err(BuildError::UnsupportedDirective {
+                directive: "INITRD",
+                hint: "boot-chain directives require FROM scratch (VM target — Round 3)",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn emit_run(out: &mut String, run: &Run) -> Result<(), BuildError> {
+    match &run.command {
+        RunCommand::Shell(s) => out.push_str(&format!("RUN {}\n", s.value)),
+        RunCommand::Exec(argv) => {
+            let argv_strs: Vec<&str> = argv.iter().map(|s| s.value.as_str()).collect();
+            out.push_str(&format!(
+                "RUN {}\n",
+                serde_json::to_string(&argv_strs).map_err(BuildError::Json)?
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn shell_kind_to_argv(kind: &ShellKind) -> Vec<String> {
+    match kind {
+        ShellKind::Bash => vec!["/bin/bash".into(), "-c".into()],
+        ShellKind::Sh => vec!["/bin/sh".into(), "-c".into()],
+        ShellKind::Powershell => vec!["pwsh".into(), "-Command".into()],
+        ShellKind::None => vec![],
+    }
+}
+
+/// Dockerfile-style quoting — wraps in double quotes and escapes embedded
+/// quotes and backslashes. Sufficient for LABEL / ENV / ARG values.
+fn quote_dockerfile(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+// ── Multi-stage build ───────────────────────────────────────────────────────
+
+/// Build the AST as a multi-stage container image.
+///
+/// Translates the AST to a Dockerfile, hands it to `docker build` with
+/// `context_dir` as the build context, then imports the final image into
+/// `layout` under `final_ref`.
+///
+/// The runtime image's intermediate tag is removed after import so the
+/// runtime image store doesn't fill with stale tags.
+pub async fn build_multi_stage(
+    runner: &ContainerRunner,
+    layout: &ImageLayout,
+    context_dir: &Path,
+    ast: &Ast,
+    final_ref: &str,
+) -> Result<ImageIndexEntry, BuildError> {
+    let dockerfile_text = dockerfile_from_ast(ast)?;
+
+    // Write the Dockerfile alongside the build context so docker can find it.
+    let scratch = TempDir::new()?;
+    let dockerfile_path = scratch.path().join("umf.Dockerfile");
+    fs::write(&dockerfile_path, dockerfile_text.as_bytes())?;
+
+    let final_tag = format!("umf-build:{}", short_id());
+    runtime_build(runner, context_dir, &dockerfile_path, &final_tag).await?;
+
+    // Pull the freshly built image's bytes into our layout.
+    let entry = import_runtime_image_to_layout(runner, layout, &final_tag, final_ref).await?;
+
+    // Best-effort cleanup of the runtime tag (keep the underlying image
+    // layers — they'll dedupe if reused).
+    let _ = runtime_rmi(runner, &final_tag).await;
+
+    Ok(entry)
+}
+
+async fn runtime_build(
+    runner: &ContainerRunner,
+    context_dir: &Path,
+    dockerfile: &Path,
+    tag: &str,
+) -> Result<(), BuildError> {
+    let mut cmd = Command::new(runner.binary());
+    cmd.arg("build")
+        .args(["-t", tag, "-f"])
+        .arg(dockerfile)
+        .arg(context_dir);
+    let output = run_to_completion(cmd).await?;
+    if !output.status.success() {
+        return Err(BuildError::Runner(RunnerError::NonZeroExit {
+            summary: format!("{} build", runner.name()),
+            status: output.status,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }));
+    }
+    Ok(())
+}
+
+async fn runtime_rmi(runner: &ContainerRunner, tag: &str) -> Result<(), BuildError> {
+    let mut cmd = Command::new(runner.binary());
+    cmd.args(["rmi", "-f", tag]);
+    let _ = run_to_completion(cmd).await?;
+    Ok(())
+}
+
+async fn run_to_completion(mut cmd: Command) -> Result<std::process::Output, BuildError> {
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::piped());
+    cmd.output().await.map_err(BuildError::Io)
+}
+
+fn short_id() -> String {
+    let mut hasher = sha2::Sha256::new();
+    use sha2::Digest as _;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    hex::encode(hasher.finalize())[..16].to_string()
+}
+
+// ── Runtime image → layout import ───────────────────────────────────────────
+
+/// Save the runtime image at `runtime_tag`, parse the resulting OCI archive,
+/// copy every blob into `layout`, and upsert `ref_name` to point at the
+/// manifest.
+///
+/// Symmetric to [`crate::runner::load_image_from_layout`].
+pub async fn import_runtime_image_to_layout(
+    runner: &ContainerRunner,
+    layout: &ImageLayout,
+    runtime_tag: &str,
+    ref_name: &str,
+) -> Result<ImageIndexEntry, BuildError> {
+    let scratch = TempDir::new()?;
+    let archive_path = scratch.path().join("image.oci.tar");
+
+    let mut cmd = Command::new(runner.binary());
+    cmd.arg("save")
+        .arg("-o")
+        .arg(&archive_path)
+        .arg(runtime_tag);
+    let output = run_to_completion(cmd).await?;
+    if !output.status.success() {
+        return Err(BuildError::Runner(RunnerError::NonZeroExit {
+            summary: format!("{} save", runner.name()),
+            status: output.status,
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }));
+    }
+
+    import_oci_archive_into_layout(&archive_path, layout, ref_name)
+}
+
+fn import_oci_archive_into_layout(
+    archive_path: &Path,
+    layout: &ImageLayout,
+    ref_name: &str,
+) -> Result<ImageIndexEntry, BuildError> {
+    let bytes = fs::read(archive_path)?;
+    let members = collect_tar_members(&bytes)?;
+
+    // Distinguish OCI archive (oci-layout + index.json at root) from
+    // docker-archive (manifest.json at root). For docker-archive, the layers
+    // are uncompressed `layer.tar` files at non-content-addressed paths; for
+    // OCI archive the blobs/sha256/<hex> layout matches our own.
+    if members.contains_key("oci-layout") && members.contains_key("index.json") {
+        import_oci_layout_archive(&members, layout, ref_name)
+    } else if members.contains_key("manifest.json") {
+        import_docker_archive(&members, layout, ref_name)
+    } else {
+        Err(BuildError::Registry(RegistryError::InvalidLayout(
+            "archive has neither oci-layout nor manifest.json at root".into(),
+        )))
+    }
+}
+
+fn import_oci_layout_archive(
+    members: &BTreeMap<String, Vec<u8>>,
+    layout: &ImageLayout,
+    ref_name: &str,
+) -> Result<ImageIndexEntry, BuildError> {
+    // OCI archive layers are already gzipped — we recover layer bytes + diff_ids
+    // from the manifest + config and route through emit_image so the resulting
+    // layout entry carries the UMF labels (org.imagilux.umf.type / .spec).
+    use crate::image::LayerSource;
+    use bytes::Bytes;
+
+    let index_bytes = members.get("index.json").ok_or_else(|| {
+        BuildError::Registry(RegistryError::InvalidLayout("missing index.json".into()))
+    })?;
+    let index: OciImageIndex = serde_json::from_slice(index_bytes)?;
+    let first = index.manifests.first().ok_or_else(|| {
+        BuildError::Registry(RegistryError::InvalidLayout(
+            "index.json has no manifests".into(),
+        ))
+    })?;
+    let manifest_bytes = lookup_blob(members, &first.digest)?;
+    let manifest: OciImageManifest = serde_json::from_slice(manifest_bytes)?;
+    let config_bytes = lookup_blob(members, &manifest.config.digest)?;
+    let config_value: serde_json::Value = serde_json::from_slice(config_bytes)?;
+
+    let diff_ids = extract_diff_ids(&config_value);
+    if diff_ids.len() != manifest.layers.len() {
+        return Err(BuildError::Registry(RegistryError::InvalidLayout(format!(
+            "OCI archive layer count {} != diff_ids count {}",
+            manifest.layers.len(),
+            diff_ids.len(),
+        ))));
+    }
+
+    let mut layer_sources = Vec::with_capacity(manifest.layers.len());
+    for (descriptor, diff_id) in manifest.layers.iter().zip(diff_ids.iter()) {
+        let blob = lookup_blob(members, &descriptor.digest)?;
+        layer_sources.push(LayerSource {
+            data: Bytes::from(blob.clone()),
+            media_type: descriptor.media_type.clone(),
+            diff_id: diff_id.clone(),
+        });
+    }
+
+    let image_config = config_from_docker_config_value(&config_value);
+    crate::image::emit_image(layout, &layer_sources, &image_config, ref_name)
+        .map_err(BuildError::from)
+}
+
+fn import_docker_archive(
+    members: &BTreeMap<String, Vec<u8>>,
+    layout: &ImageLayout,
+    ref_name: &str,
+) -> Result<ImageIndexEntry, BuildError> {
+    // docker-archive layout (legacy):
+    //   manifest.json — [{ Config: "<sha>.json", Layers: ["<sha>/layer.tar", ...], RepoTags: [...] }]
+    //   <sha>.json — the image config
+    //   <sha>/layer.tar — the layer, uncompressed
+    //
+    // Translation: gzip each layer (recomputing the compressed digest),
+    // synthesise an OCI image manifest pointing at the config + gzipped
+    // layers, write everything to the layout.
+    use crate::image::LayerSource;
+    use bytes::Bytes;
+
+    #[derive(serde::Deserialize)]
+    struct DockerManifestEntry {
+        #[serde(rename = "Config")]
+        config: String,
+        #[serde(rename = "Layers")]
+        layers: Vec<String>,
+    }
+
+    let manifest_bytes = members.get("manifest.json").ok_or_else(|| {
+        BuildError::Registry(RegistryError::InvalidLayout("missing manifest.json".into()))
+    })?;
+    let entries: Vec<DockerManifestEntry> = serde_json::from_slice(manifest_bytes)?;
+    let entry = entries.first().ok_or_else(|| {
+        BuildError::Registry(RegistryError::InvalidLayout(
+            "manifest.json has no entries".into(),
+        ))
+    })?;
+
+    let config_bytes = members.get(&entry.config).ok_or_else(|| {
+        BuildError::Registry(RegistryError::InvalidLayout(format!(
+            "config {} not in archive",
+            entry.config
+        )))
+    })?;
+    let config_value: serde_json::Value = serde_json::from_slice(config_bytes)?;
+    let diff_ids = extract_diff_ids(&config_value);
+    if diff_ids.len() != entry.layers.len() {
+        return Err(BuildError::Registry(RegistryError::InvalidLayout(format!(
+            "docker-archive layer count {} != diff_ids count {}",
+            entry.layers.len(),
+            diff_ids.len(),
+        ))));
+    }
+
+    let mut layer_sources = Vec::with_capacity(entry.layers.len());
+    for (path, diff_id) in entry.layers.iter().zip(diff_ids.iter()) {
+        let uncompressed = members.get(path).ok_or_else(|| {
+            BuildError::Registry(RegistryError::InvalidLayout(format!(
+                "layer {path} not in archive"
+            )))
+        })?;
+        let gz = gzip_bytes(uncompressed)?;
+        layer_sources.push(LayerSource {
+            data: Bytes::from(gz),
+            media_type: oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+            diff_id: diff_id.clone(),
+        });
+    }
+
+    let image_config = config_from_docker_config_value(&config_value);
+    crate::image::emit_image(layout, &layer_sources, &image_config, ref_name)
+        .map_err(BuildError::from)
+}
+
+fn extract_diff_ids(config_value: &serde_json::Value) -> Vec<String> {
+    config_value
+        .get("rootfs")
+        .and_then(|r| r.get("diff_ids"))
+        .and_then(|d| d.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Translate a docker / OCI image config JSON document into our public
+/// [`crate::image::ImageConfig`] so the resulting layout entry has the same
+/// runtime-config metadata as the source image, plus UMF labels injected by
+/// `emit_image`.
+fn config_from_docker_config_value(config_value: &serde_json::Value) -> crate::image::ImageConfig {
+    let architecture = config_value
+        .get("architecture")
+        .and_then(|v| v.as_str())
+        .unwrap_or("amd64")
+        .to_string();
+    let os = config_value
+        .get("os")
+        .and_then(|v| v.as_str())
+        .unwrap_or("linux")
+        .to_string();
+
+    let mut container = crate::image::ContainerConfig::default();
+    if let Some(cfg) = config_value.get("config") {
+        if let Some(env) = cfg.get("Env").and_then(|v| v.as_array()) {
+            container.env = env
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+        }
+        if let Some(entrypoint) = cfg.get("Entrypoint").and_then(|v| v.as_array()) {
+            let argv: Vec<String> = entrypoint
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            if !argv.is_empty() {
+                container.entrypoint = Some(argv);
+            }
+        }
+        if let Some(cmd) = cfg.get("Cmd").and_then(|v| v.as_array()) {
+            let argv: Vec<String> = cmd
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            if !argv.is_empty() {
+                container.cmd = Some(argv);
+            }
+        }
+        if let Some(wd) = cfg.get("WorkingDir").and_then(|v| v.as_str())
+            && !wd.is_empty()
+        {
+            container.working_dir = Some(wd.to_string());
+        }
+        if let Some(user) = cfg.get("User").and_then(|v| v.as_str())
+            && !user.is_empty()
+        {
+            container.user = Some(user.to_string());
+        }
+        if let Some(labels) = cfg.get("Labels").and_then(|v| v.as_object()) {
+            for (k, v) in labels {
+                if let Some(s) = v.as_str() {
+                    // emit_image re-injects the UMF type/spec labels, so skip them
+                    // here to avoid leaving a stale value behind.
+                    if k == label::TYPE || k == label::SPEC_VERSION {
+                        continue;
+                    }
+                    container.labels.insert(k.clone(), s.to_string());
+                }
+            }
+        }
+    }
+
+    crate::image::ImageConfig {
+        architecture,
+        os,
+        created: None,
+        author: None,
+        container,
+        umf_type: L0Kind::Container,
+        umf_spec: None,
+    }
+}
+
+fn lookup_blob<'a>(
+    members: &'a BTreeMap<String, Vec<u8>>,
+    digest: &str,
+) -> Result<&'a Vec<u8>, BuildError> {
+    let hex = digest
+        .strip_prefix("sha256:")
+        .ok_or_else(|| BuildError::Registry(RegistryError::MalformedDigest(digest.to_string())))?;
+    members.get(&format!("blobs/sha256/{hex}")).ok_or_else(|| {
+        BuildError::Registry(RegistryError::InvalidLayout(format!(
+            "blob {digest} missing from archive"
+        )))
+    })
+}
+
+fn collect_tar_members(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, BuildError> {
+    let mut out = BTreeMap::new();
+    let mut archive = tar::Archive::new(bytes);
+    for entry in archive.entries()? {
+        use std::io::Read as _;
+        let mut entry = entry?;
+        let path = entry
+            .path()?
+            .to_string_lossy()
+            .trim_start_matches("./")
+            .to_string();
+        let mut buf = Vec::new();
+        entry.read_to_end(&mut buf)?;
+        out.insert(path, buf);
+    }
+    Ok(out)
+}
+
+fn gzip_bytes(input: &[u8]) -> Result<Vec<u8>, BuildError> {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+    let mut out = Vec::with_capacity(input.len() / 2);
+    let mut encoder = GzEncoder::new(&mut out, Compression::default());
+    encoder.write_all(input)?;
+    encoder.finish()?;
+    let _ = sha256_digest(&out); // sanity: produces a digest
+    debug!("gzipped {} bytes -> {} bytes", input.len(), out.len());
+    Ok(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use umf_parser::parse;
+
+    #[test]
+    fn single_stage_translates_to_minimal_dockerfile() {
+        let src = "FROM debian:bookworm\nRUN echo hi\nENV FOO=bar\n";
+        let ast = parse(src).expect("parse");
+        let dockerfile = dockerfile_from_ast(&ast).expect("translate");
+        assert!(dockerfile.contains("FROM debian:bookworm\n"));
+        assert!(dockerfile.contains("RUN echo hi\n"));
+        assert!(dockerfile.contains("ENV FOO=\"bar\"\n"));
+    }
+
+    #[test]
+    fn multi_stage_emits_as_clauses_and_copy_from() {
+        let src = "\
+FROM debian:bookworm AS builder
+RUN make
+ADD ./src /work
+
+FROM debian:bookworm-slim
+ADD --from=builder /work/output /usr/local/bin/output
+";
+        let ast = parse(src).expect("parse");
+        let dockerfile = dockerfile_from_ast(&ast).expect("translate");
+        assert!(dockerfile.contains("FROM debian:bookworm AS builder\n"));
+        assert!(dockerfile.contains("FROM debian:bookworm-slim\n"));
+        assert!(dockerfile.contains("COPY --from=builder /work/output /usr/local/bin/output\n"));
+        assert!(dockerfile.contains("ADD ./src /work\n"));
+    }
+
+    #[test]
+    fn unknown_stage_in_copy_from_errors() {
+        let src = "\
+FROM debian:bookworm
+ADD --from=ghost /a /b
+";
+        let ast = parse(src).expect("parse");
+        match dockerfile_from_ast(&ast) {
+            Err(BuildError::UnknownStage(name)) => assert_eq!(name, "ghost"),
+            other => panic!("expected UnknownStage, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn from_scratch_is_rejected_for_container_target() {
+        let src = "FROM scratch\nROOTFS debian:bookworm\n";
+        let ast = parse(src).expect("parse");
+        match dockerfile_from_ast(&ast) {
+            Err(BuildError::UnsupportedDirective { directive, .. }) => {
+                assert_eq!(directive, "FROM scratch");
+            }
+            other => panic!("expected UnsupportedDirective, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn entrypoint_systemd_is_rejected_for_container_target() {
+        let src = "FROM debian:bookworm\nENTRYPOINT systemd\n";
+        let ast = parse(src).expect("parse");
+        match dockerfile_from_ast(&ast) {
+            Err(BuildError::UnsupportedDirective { directive, .. }) => {
+                assert!(directive.contains("ENTRYPOINT"));
+            }
+            other => panic!("expected UnsupportedDirective, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn entrypoint_none_is_a_silent_pass() {
+        let src = "FROM debian:bookworm\nENTRYPOINT none\n";
+        let ast = parse(src).expect("parse");
+        let dockerfile = dockerfile_from_ast(&ast).expect("translate");
+        // No ENTRYPOINT line should be emitted for `none`.
+        assert!(!dockerfile.contains("ENTRYPOINT"));
+    }
+
+    #[test]
+    fn runtime_config_directives_become_labels() {
+        let src = "\
+FROM debian:bookworm
+HOSTNAME myhost
+TIMEZONE Europe/Paris
+ENABLE nginx.service
+";
+        let ast = parse(src).expect("parse");
+        let dockerfile = dockerfile_from_ast(&ast).expect("translate");
+        assert!(dockerfile.contains("LABEL org.imagilux.umf.hostname=\"myhost\""));
+        assert!(dockerfile.contains("LABEL org.imagilux.umf.timezone=\"Europe/Paris\""));
+        assert!(dockerfile.contains("LABEL org.imagilux.umf.enable.nginx.service=\"true\""));
+    }
+
+    #[test]
+    fn quote_dockerfile_escapes_specials() {
+        assert_eq!(quote_dockerfile("plain"), "\"plain\"");
+        assert_eq!(quote_dockerfile("a \"b\""), "\"a \\\"b\\\"\"");
+        assert_eq!(quote_dockerfile("back\\slash"), "\"back\\\\slash\"");
+    }
+
+    #[test]
+    fn label_directive_quotes_value() {
+        let src = "FROM debian:bookworm\nLABEL maintainer=\"Anne O'Nyme\"\n";
+        let ast = parse(src).expect("parse");
+        let dockerfile = dockerfile_from_ast(&ast).expect("translate");
+        assert!(dockerfile.contains("LABEL maintainer=\"Anne O'Nyme\"\n"));
+    }
+}

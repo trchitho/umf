@@ -13,3 +13,4 @@ pub mod introspect;
 pub mod registry;
 pub mod resolver;
 pub mod runner;
+pub mod stage;

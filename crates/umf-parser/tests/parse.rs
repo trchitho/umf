@@ -155,6 +155,44 @@ ADD --from=builder /app /app
         "builder"
     );
     assert!(ast.stages[1].name.is_none());
+
+    // ADD --from=builder is captured on Add::from
+    let add = ast.stages[1]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Add(a) => Some(a),
+            _ => None,
+        })
+        .expect("ADD present in second stage");
+    let from = add.from.as_ref().expect("--from should be captured");
+    assert_eq!(from.value, "builder");
+    assert_eq!(add.source.value, "/app");
+    assert_eq!(add.destination.value, "/app");
+}
+
+#[test]
+fn add_without_from_has_no_from() {
+    let src = "FROM debian:bookworm\nADD ./src /work\n";
+    let ast = parse(src).expect("parse should succeed");
+    let add = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Add(a) => Some(a),
+            _ => None,
+        })
+        .expect("ADD present");
+    assert!(add.from.is_none());
+}
+
+#[test]
+fn add_from_without_value_is_an_error() {
+    // `--from` alone (no value) should produce a diagnostic, not silently
+    // succeed.
+    let src = "FROM debian:bookworm\nADD --from /a /b\n";
+    let result = parse(src);
+    assert!(result.is_err(), "ADD --from without a value must error");
 }
 
 #[test]
