@@ -1,0 +1,488 @@
+//! Read-only inspection of an L0 image already cached in an [`ImageLayout`].
+//!
+//! Introspection reads the manifest pinned by a ref name, fetches its config
+//! blob, and either reads the [`umf_core::label::TYPE`] label or falls back to
+//! manifest-shape inference. No network IO — callers are expected to have
+//! pulled the L0 first (typically via [`crate::registry::RegistryClient::pull`]).
+//!
+//! Splitting introspect from pull keeps the function deterministic and
+//! air-gapped, and makes it trivial to unit-test against synthetic configs.
+
+use std::collections::BTreeMap;
+
+use oci_client::manifest::{
+    IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TYPE, OciImageManifest, OciManifest,
+};
+use serde::Deserialize;
+use umf_core::l0::{L0Kind, L0Source};
+use umf_core::label;
+
+use crate::registry::ImageLayout;
+use crate::registry::error::RegistryError;
+
+/// Result of introspecting an L0 image.
+///
+/// Bundles the identified [`L0Kind`] with provenance ([`L0Source`]), the
+/// manifest digest that was inspected, and the raw config-Labels map (so
+/// downstream callers can look up `org.imagilux.umf.spec` or vendor-specific
+/// labels without re-reading the config blob).
+#[derive(Debug, Clone)]
+pub struct L0Profile {
+    /// Identified shape of the L0.
+    pub kind: L0Kind,
+    /// Whether [`Self::kind`] was read from a label or inferred from manifest
+    /// structure.
+    pub source: L0Source,
+    /// Manifest digest the introspection ran against. Empty for
+    /// [`L0Kind::Scratch`].
+    pub manifest_digest: String,
+    /// Verbatim copy of the OCI config `Labels` map.
+    pub labels: BTreeMap<String, String>,
+}
+
+impl L0Profile {
+    /// Sentinel profile for `FROM scratch`. No image is involved.
+    ///
+    /// `kind` is [`L0Kind::Scratch`], `source` is [`L0Source::Label`] (the
+    /// shape was declared, not inferred), `manifest_digest` is empty, and
+    /// `labels` is empty.
+    pub fn scratch() -> Self {
+        Self {
+            kind: L0Kind::Scratch,
+            source: L0Source::Label,
+            manifest_digest: String::new(),
+            labels: BTreeMap::new(),
+        }
+    }
+}
+
+/// Introspect the manifest cached for `ref_name` in `layout`.
+///
+/// Looks up the ref-name in `index.json`, reads the manifest blob, and reads
+/// the config blob it references. If the OCI config carries an
+/// [`umf_core::label::TYPE`] label its value is mapped via
+/// [`L0Kind::from_label`]; otherwise the kind is inferred from manifest
+/// structure (a container-shaped image with at least one layer maps to
+/// [`L0Kind::Container`]).
+///
+/// Returns [`RegistryError::NotFound`] when the ref name is not present in the
+/// layout, [`RegistryError::InvalidLayout`] when the manifest is an image
+/// index (the caller must select a platform first), and propagates I/O or
+/// JSON failures from blob reads.
+pub fn introspect(layout: &ImageLayout, ref_name: &str) -> Result<L0Profile, RegistryError> {
+    let entry = layout
+        .lookup_ref(ref_name)?
+        .ok_or_else(|| RegistryError::NotFound(ref_name.to_string()))?;
+
+    let manifest_bytes = layout.read_blob(&entry.digest)?;
+    let manifest: OciManifest = serde_json::from_slice(&manifest_bytes)?;
+
+    match manifest {
+        OciManifest::Image(image) => introspect_image(layout, &entry.digest, &image),
+        OciManifest::ImageIndex(_) => Err(RegistryError::InvalidLayout(format!(
+            "{ref_name} resolves to an image index — select a platform before introspection",
+        ))),
+    }
+}
+
+fn introspect_image(
+    layout: &ImageLayout,
+    manifest_digest: &str,
+    manifest: &OciImageManifest,
+) -> Result<L0Profile, RegistryError> {
+    let config_bytes = layout.read_blob(&manifest.config.digest)?;
+    let doc: ImageConfigDoc = serde_json::from_slice(&config_bytes)?;
+    let labels = doc.config.labels;
+
+    let (kind, source) = match labels.get(label::TYPE) {
+        Some(value) => (L0Kind::from_label(value), L0Source::Label),
+        None => (infer_kind(manifest), L0Source::Inferred),
+    };
+
+    Ok(L0Profile {
+        kind,
+        source,
+        manifest_digest: manifest_digest.to_string(),
+        labels,
+    })
+}
+
+/// Best-effort manifest-shape inference when `org.imagilux.umf.type` is absent.
+///
+/// "Container-shaped" — an OCI/Docker image config plus at least one layer —
+/// maps to [`L0Kind::Container`]. Anything else returns `L0Kind::Unknown("")`
+/// rather than guessing at a more specific shape: the spec only commits to
+/// container-shape inference, so we don't manufacture stronger claims.
+fn infer_kind(manifest: &OciImageManifest) -> L0Kind {
+    let config_mt = manifest.config.media_type.as_str();
+    let container_like = matches!(
+        config_mt,
+        IMAGE_CONFIG_MEDIA_TYPE | IMAGE_DOCKER_CONFIG_MEDIA_TYPE,
+    );
+    if container_like && !manifest.layers.is_empty() {
+        L0Kind::Container
+    } else {
+        L0Kind::Unknown(String::new())
+    }
+}
+
+// ── Minimal OCI image config shape used for label extraction ─────────────────
+//
+// The full OCI image config (`application/vnd.oci.image.config.v1+json`) has
+// many fields (env, cmd, entrypoint, rootfs, history, …). For introspection
+// we only need `config.Labels`; everything else is allowed-but-ignored.
+
+#[derive(Debug, Default, Deserialize)]
+struct ImageConfigDoc {
+    #[serde(default)]
+    config: ConfigSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ConfigSection {
+    #[serde(default, rename = "Labels")]
+    labels: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use oci_client::manifest::{
+        IMAGE_LAYER_MEDIA_TYPE, ImageIndexEntry, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE,
+        OciDescriptor, OciImageIndex,
+    };
+    use serde_json::json;
+    use std::fs;
+    use tempfile::tempdir;
+    use umf_core::l0::Payload;
+
+    use crate::registry::layout::sha256_digest;
+
+    /// Stage a synthetic image with the given labels into `layout`, returning
+    /// the ref name it was upserted under.
+    fn stage_image(
+        layout: &ImageLayout,
+        ref_name: &str,
+        labels: &[(&str, &str)],
+        layers: usize,
+        config_media_type: &str,
+    ) -> String {
+        let mut labels_json = serde_json::Map::new();
+        for (k, v) in labels {
+            labels_json.insert((*k).to_string(), json!(v));
+        }
+        let config_doc = json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": { "Labels": labels_json },
+            "rootfs": { "type": "layers", "diff_ids": [] },
+        });
+        let config_bytes = serde_json::to_vec(&config_doc).expect("serialize config");
+        let config_digest = layout.write_blob(&config_bytes).expect("write config");
+
+        let mut layer_descriptors = Vec::with_capacity(layers);
+        for i in 0..layers {
+            let payload = format!("layer-{i}\n").into_bytes();
+            let digest = layout.write_blob(&payload).expect("write layer");
+            layer_descriptors.push(OciDescriptor {
+                media_type: IMAGE_LAYER_MEDIA_TYPE.to_string(),
+                digest,
+                size: payload.len() as i64,
+                urls: None,
+                annotations: None,
+            });
+        }
+
+        let manifest = OciImageManifest {
+            schema_version: 2,
+            media_type: Some(OCI_IMAGE_MEDIA_TYPE.to_string()),
+            config: OciDescriptor {
+                media_type: config_media_type.to_string(),
+                digest: config_digest,
+                size: config_bytes.len() as i64,
+                urls: None,
+                annotations: None,
+            },
+            layers: layer_descriptors,
+            subject: None,
+            artifact_type: None,
+            annotations: None,
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).expect("serialize manifest");
+        let manifest_digest = sha256_digest(&manifest_bytes);
+        layout
+            .write_blob_with_digest(&manifest_bytes, &manifest_digest)
+            .expect("write manifest");
+
+        layout
+            .upsert_ref(
+                ref_name,
+                ImageIndexEntry {
+                    media_type: OCI_IMAGE_MEDIA_TYPE.to_string(),
+                    digest: manifest_digest,
+                    size: manifest_bytes.len() as i64,
+                    platform: None,
+                    annotations: None,
+                },
+            )
+            .expect("upsert ref");
+        ref_name.to_string()
+    }
+
+    #[test]
+    fn scratch_sentinel_is_valid_from_with_no_implied_target() {
+        let p = L0Profile::scratch();
+        assert_eq!(p.kind, L0Kind::Scratch);
+        assert_eq!(p.source, L0Source::Label);
+        assert!(p.manifest_digest.is_empty());
+        assert!(p.labels.is_empty());
+        assert!(p.kind.is_valid_from());
+        assert_eq!(p.kind.implied_target(), None);
+    }
+
+    #[test]
+    fn introspect_label_container() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let r = stage_image(
+            &layout,
+            "example.invalid/example:latest",
+            &[(label::TYPE, "container")],
+            1,
+            IMAGE_CONFIG_MEDIA_TYPE,
+        );
+        let profile = introspect(&layout, &r).expect("introspect");
+        assert_eq!(profile.kind, L0Kind::Container);
+        assert_eq!(profile.source, L0Source::Label);
+        assert!(profile.kind.is_valid_from());
+    }
+
+    #[test]
+    fn introspect_label_vm_and_bootc_and_unikernel() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        for (label_value, expected) in [
+            ("vm", L0Kind::Vm),
+            ("bootc", L0Kind::Bootc),
+            ("unikernel", L0Kind::Unikernel),
+        ] {
+            let r = stage_image(
+                &layout,
+                &format!("example.invalid/{label_value}:latest"),
+                &[(label::TYPE, label_value)],
+                1,
+                IMAGE_CONFIG_MEDIA_TYPE,
+            );
+            let profile = introspect(&layout, &r).expect("introspect");
+            assert_eq!(profile.kind, expected);
+            assert_eq!(profile.source, L0Source::Label);
+        }
+    }
+
+    #[test]
+    fn introspect_kernel_build_env_is_valid_from() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let r = stage_image(
+            &layout,
+            "example.invalid/build-env:latest",
+            &[(label::TYPE, "kernel-build-env")],
+            1,
+            IMAGE_CONFIG_MEDIA_TYPE,
+        );
+        let profile = introspect(&layout, &r).expect("introspect");
+        assert_eq!(profile.kind, L0Kind::KernelBuildEnv);
+        assert!(profile.kind.is_valid_from());
+        assert!(!profile.kind.is_payload());
+    }
+
+    #[test]
+    fn introspect_payload_kinds_are_rejected_as_from() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        for (label_value, expected) in [
+            ("kernel", Payload::Kernel),
+            ("rootfs", Payload::Rootfs),
+            ("bootloader", Payload::Bootloader),
+            ("firmware", Payload::Firmware),
+            ("initrd", Payload::Initrd),
+        ] {
+            let r = stage_image(
+                &layout,
+                &format!("example.invalid/{label_value}:latest"),
+                &[(label::TYPE, label_value)],
+                1,
+                IMAGE_CONFIG_MEDIA_TYPE,
+            );
+            let profile = introspect(&layout, &r).expect("introspect");
+            assert_eq!(profile.kind, L0Kind::Payload(expected));
+            assert!(profile.kind.is_payload());
+            assert!(!profile.kind.is_valid_from());
+        }
+    }
+
+    #[test]
+    fn unrecognised_label_preserved_verbatim() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let r = stage_image(
+            &layout,
+            "example.invalid/future:latest",
+            &[(label::TYPE, "future-shape")],
+            1,
+            IMAGE_CONFIG_MEDIA_TYPE,
+        );
+        let profile = introspect(&layout, &r).expect("introspect");
+        assert_eq!(profile.kind, L0Kind::Unknown("future-shape".to_string()));
+        assert_eq!(profile.source, L0Source::Label);
+        assert!(!profile.kind.is_valid_from());
+    }
+
+    #[test]
+    fn no_label_with_layers_infers_container() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let r = stage_image(
+            &layout,
+            "example.invalid/unlabelled:latest",
+            &[],
+            2,
+            IMAGE_CONFIG_MEDIA_TYPE,
+        );
+        let profile = introspect(&layout, &r).expect("introspect");
+        assert_eq!(profile.kind, L0Kind::Container);
+        assert_eq!(profile.source, L0Source::Inferred);
+    }
+
+    #[test]
+    fn no_label_no_layers_returns_unknown_empty() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let r = stage_image(
+            &layout,
+            "example.invalid/empty:latest",
+            &[],
+            0,
+            IMAGE_CONFIG_MEDIA_TYPE,
+        );
+        let profile = introspect(&layout, &r).expect("introspect");
+        assert_eq!(profile.kind, L0Kind::Unknown(String::new()));
+        assert_eq!(profile.source, L0Source::Inferred);
+    }
+
+    #[test]
+    fn no_label_with_docker_config_media_type_infers_container() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let r = stage_image(
+            &layout,
+            "example.invalid/docker:latest",
+            &[],
+            1,
+            IMAGE_DOCKER_CONFIG_MEDIA_TYPE,
+        );
+        let profile = introspect(&layout, &r).expect("introspect");
+        assert_eq!(profile.kind, L0Kind::Container);
+    }
+
+    #[test]
+    fn unknown_ref_returns_not_found() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let err = introspect(&layout, "no-such-ref").expect_err("must fail");
+        assert!(matches!(err, RegistryError::NotFound(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn image_index_requires_platform_selection() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        // Build a minimal image-index manifest that points at no real children
+        // (we only need introspect to recognise the index shape).
+        let index = OciImageIndex {
+            schema_version: 2,
+            media_type: Some(OCI_IMAGE_INDEX_MEDIA_TYPE.to_string()),
+            manifests: vec![],
+            artifact_type: None,
+            annotations: None,
+        };
+        let bytes = serde_json::to_vec(&index).expect("serialize index");
+        let digest = layout.write_blob(&bytes).expect("write index");
+        layout
+            .upsert_ref(
+                "example.invalid/multi:latest",
+                ImageIndexEntry {
+                    media_type: OCI_IMAGE_INDEX_MEDIA_TYPE.to_string(),
+                    digest,
+                    size: bytes.len() as i64,
+                    platform: None,
+                    annotations: None,
+                },
+            )
+            .expect("upsert");
+
+        let err = introspect(&layout, "example.invalid/multi:latest").expect_err("must fail");
+        match err {
+            RegistryError::InvalidLayout(msg) => {
+                assert!(msg.contains("image index"), "message was {msg:?}")
+            }
+            other => panic!("expected InvalidLayout, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn missing_config_blob_propagates_io_error() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let r = stage_image(
+            &layout,
+            "example.invalid/orphan:latest",
+            &[(label::TYPE, "container")],
+            1,
+            IMAGE_CONFIG_MEDIA_TYPE,
+        );
+        // Yank the config blob out of the layout — manifest still references it.
+        let entry = layout.lookup_ref(&r).expect("lookup").expect("present");
+        let manifest_bytes = layout.read_blob(&entry.digest).expect("read manifest");
+        let manifest: OciImageManifest =
+            serde_json::from_slice(&manifest_bytes).expect("parse manifest");
+        let config_path = layout.blob_path(&manifest.config.digest).expect("path");
+        fs::remove_file(&config_path).expect("remove config blob");
+
+        let err = introspect(&layout, &r).expect_err("must fail");
+        assert!(matches!(err, RegistryError::Io(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn labels_are_passed_through_for_downstream_inspection() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let r = stage_image(
+            &layout,
+            "example.invalid/labelled:latest",
+            &[
+                (label::TYPE, "container"),
+                (label::SPEC_VERSION, "0.1"),
+                (
+                    "org.opencontainers.image.source",
+                    "https://example.invalid/x",
+                ),
+            ],
+            1,
+            IMAGE_CONFIG_MEDIA_TYPE,
+        );
+        let profile = introspect(&layout, &r).expect("introspect");
+        assert_eq!(
+            profile.labels.get(label::SPEC_VERSION).map(String::as_str),
+            Some("0.1"),
+        );
+        assert_eq!(
+            profile
+                .labels
+                .get("org.opencontainers.image.source")
+                .map(String::as_str),
+            Some("https://example.invalid/x"),
+        );
+    }
+}

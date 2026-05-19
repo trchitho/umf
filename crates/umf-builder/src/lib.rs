@@ -9,6 +9,7 @@
 //! the AST is the shared interface between the two.
 
 pub mod image;
+pub mod introspect;
 pub mod registry;
 pub mod resolver;
 pub mod runner;
