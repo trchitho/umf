@@ -27,7 +27,8 @@ use umf_core::ast::{
     Add, Arg, Ast, Bootloader, BootloaderKind, Directive, Disable, Enable, Entrypoint,
     EntrypointInit, Env, Expose, ExposeProtocol, Firmware, FirmwareKind, FromArg, FromSource,
     Hostname, Initrd, InitrdGenerator, Kernel, KernelSource, Label, Locale, Rootfs, RootfsSource,
-    Run, RunCommand, Shell, ShellKind, Span, Spanned, Stage, Timezone, User, Workdir,
+    Run, RunCommand, RunMount, RunMountKind, Shell, ShellKind, Span, Spanned, Stage, Timezone,
+    User, Workdir,
 };
 
 use crate::diagnostics::{Annotation, Diagnostic};
@@ -430,15 +431,40 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_run(&mut self, start: usize) -> Option<Directive> {
-        // TODO: parse --mount=type=secret,... options into Run::mounts and
-        // handle exec form `RUN ["a", "b"]`. For now: consume UMF-specific
-        // `--mount` long options without recording them; let other `--foo`
-        // long options flow through into the shell command verbatim.
+        // --mount options are captured into Run::mounts; other long options
+        // (forward-compat) flow through into the shell command verbatim.
+        let mut mounts: Vec<RunMount> = Vec::new();
         while let Some(TokenKind::LongOption { name, .. }) = self.peek_kind() {
             if name != "mount" {
                 break;
             }
-            self.advance();
+            let tok = self.advance()?.clone();
+            if let TokenKind::LongOption { value, .. } = tok.kind {
+                match value {
+                    Some(v) => match parse_run_mount_value(&v, tok.span) {
+                        Ok(m) => mounts.push(m),
+                        Err(diag) => {
+                            self.errors.push(diag);
+                            return None;
+                        }
+                    },
+                    None => {
+                        self.errors.push(
+                            Diagnostic::error(
+                                "RUN --mount requires a value",
+                                Annotation::new(
+                                    tok.span,
+                                    "expected --mount=type=<kind>,...",
+                                ),
+                            )
+                            .with_hint(
+                                "example: `RUN --mount=type=secret,id=k,target=/run/secrets/k cat /run/secrets/k`",
+                            ),
+                        );
+                        return None;
+                    }
+                }
+            }
         }
 
         let first = self.peek().cloned();
@@ -474,7 +500,7 @@ impl<'a> Parser<'a> {
         self.expect_newline_after("RUN");
         Some(Directive::Run(Run {
             command: RunCommand::Shell(Spanned::new(raw, cmd_span)),
-            mounts: Vec::new(),
+            mounts,
             span: Span::new(start, cmd_end),
         }))
     }
@@ -894,5 +920,53 @@ fn describe(kind: &TokenKind) -> &'static str {
         TokenKind::Punct(_) => "punctuation",
         TokenKind::LongOption { .. } => "a long option",
         TokenKind::Newline => "end of line",
+    }
+}
+
+/// Parse the value of a `RUN --mount=...` long option.
+///
+/// Accepts `type=secret,id=<id>[,target=<path>]`. Other mount kinds are not
+/// yet supported and produce a diagnostic. Unknown keys inside the value are
+/// silently ignored for forward compatibility.
+fn parse_run_mount_value(value: &str, span: Span) -> Result<RunMount, Diagnostic> {
+    let mut kind_str: Option<&str> = None;
+    let mut id: Option<String> = None;
+    let mut target: Option<String> = None;
+    for pair in value.split(',') {
+        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+        match key {
+            "type" => kind_str = Some(val),
+            "id" => id = Some(val.to_string()),
+            "target" => target = Some(val.to_string()),
+            _ => {} // forward-compat: unknown key ignored
+        }
+    }
+    match kind_str {
+        Some("secret") => {
+            let id = id.ok_or_else(|| {
+                Diagnostic::error(
+                    "RUN --mount=type=secret requires an id",
+                    Annotation::new(span, "expected id=<id>"),
+                )
+                .with_hint("example: `--mount=type=secret,id=signing-key`")
+            })?;
+            Ok(RunMount {
+                kind: RunMountKind::Secret {
+                    id: Spanned::new(id, span),
+                    target: target.map(|t| Spanned::new(t, span)),
+                },
+                span,
+            })
+        }
+        Some(other) => Err(Diagnostic::error(
+            "unsupported --mount type",
+            Annotation::new(span, format!("type={other} is not yet supported")),
+        )
+        .with_hint("only `type=secret` is implemented in this release")),
+        None => Err(Diagnostic::error(
+            "RUN --mount requires type=...",
+            Annotation::new(span, "expected type=<kind>"),
+        )
+        .with_hint("example: `--mount=type=secret,id=k`")),
     }
 }
