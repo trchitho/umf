@@ -7,7 +7,7 @@
 //! Structure:
 //! - [`Ast`] — top-level: a list of [`Stage`]s
 //! - [`Stage`] — one stage of a multi-stage build (FROM + directives)
-//! - [`Directive`] — enum, one variant per v0.1 directive
+//! - [`Directive`] — enum, one variant per spec directive
 //! - [`Span`] / [`Spanned`] — byte-offset source tracking for diagnostics
 
 pub mod directive;

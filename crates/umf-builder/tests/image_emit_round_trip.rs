@@ -1,0 +1,223 @@
+//! End-to-end: build a layer from a directory tree, emit an image via the
+//! producer path (`emit_image`), push it through a local `registry:2`, pull it
+//! back into a fresh layout, and verify the manifest digest survives.
+//!
+//! Skipped automatically when Docker is unavailable, same as the
+//! `registry_round_trip` test.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use std::fs;
+use std::process::{Command, Stdio};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use oci_client::Reference;
+use oci_client::client::{ClientConfig, ClientProtocol};
+use oci_client::manifest::OciImageManifest;
+use oci_client::secrets::RegistryAuth;
+use tempfile::tempdir;
+use umf_builder::image::{ContainerConfig, ImageConfig, LayerSource, emit_image};
+use umf_builder::introspect::introspect;
+use umf_builder::registry::{ImageLayout, RegistryClient};
+use umf_core::l0::L0Kind;
+use umf_core::label;
+
+fn docker_available() -> bool {
+    Command::new("docker")
+        .arg("info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+struct LocalRegistry {
+    container_id: String,
+    host_port: u16,
+}
+
+impl LocalRegistry {
+    fn start() -> Self {
+        let _ = Command::new("docker")
+            .args(["pull", "registry:2"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let output = Command::new("docker")
+            .args(["run", "-d", "--rm", "-P", "registry:2"])
+            .output()
+            .expect("docker run failed to spawn");
+        assert!(
+            output.status.success(),
+            "docker run failed: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let host_port = resolve_published_port(&container_id, 5000);
+        let registry = Self {
+            container_id,
+            host_port,
+        };
+        registry.wait_for_ready(Duration::from_secs(15));
+        registry
+    }
+
+    fn endpoint(&self) -> String {
+        format!("localhost:{}", self.host_port)
+    }
+
+    fn wait_for_ready(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let url = format!("http://{}/v2/", self.endpoint());
+        while Instant::now() < deadline {
+            let status = Command::new("curl")
+                .args(["-fsS", "-o", "/dev/null", &url])
+                .status();
+            if matches!(status, Ok(s) if s.success()) {
+                return;
+            }
+            sleep(Duration::from_millis(200));
+        }
+        panic!("registry did not become ready within {timeout:?}");
+    }
+}
+
+impl Drop for LocalRegistry {
+    fn drop(&mut self) {
+        let _ = Command::new("docker")
+            .args(["kill", &self.container_id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+fn resolve_published_port(container_id: &str, container_port: u16) -> u16 {
+    let out = Command::new("docker")
+        .args(["port", container_id, &format!("{container_port}/tcp")])
+        .output()
+        .expect("docker port failed to spawn");
+    assert!(
+        out.status.success(),
+        "docker port failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        if let Some(port) = line.rsplit(':').next()
+            && let Ok(n) = port.trim().parse::<u16>()
+        {
+            return n;
+        }
+    }
+    panic!("could not parse docker port output: {stdout:?}");
+}
+
+fn http_client_for(endpoint: &str) -> RegistryClient {
+    let cfg = ClientConfig {
+        protocol: ClientProtocol::HttpsExcept(vec![endpoint.to_string()]),
+        ..Default::default()
+    };
+    RegistryClient::with_config(cfg)
+}
+
+fn populate_tree(root: &std::path::Path) {
+    fs::create_dir_all(root.join("usr/local/bin")).expect("mkdir bin");
+    fs::write(
+        root.join("usr/local/bin/hello"),
+        b"#!/bin/sh\necho hello from umf\n",
+    )
+    .expect("write hello");
+    fs::write(root.join("etc/hello.conf"), b"greeting=hi\n")
+        .or_else(|_| {
+            fs::create_dir_all(root.join("etc")).expect("mkdir etc");
+            fs::write(root.join("etc/hello.conf"), b"greeting=hi\n")
+        })
+        .expect("write hello.conf");
+}
+
+#[tokio::test]
+async fn emit_then_push_then_pull_preserves_manifest_digest() {
+    if !docker_available() {
+        eprintln!("skipping: docker unavailable");
+        return;
+    }
+
+    // ── Build a layer from a tree ─────────────────────────────────────────
+    let tree = tempdir().expect("tree tempdir");
+    populate_tree(tree.path());
+    let layer = LayerSource::from_directory(tree.path()).expect("build layer");
+
+    // ── Emit an image into a producer-side layout ─────────────────────────
+    let producer_dir = tempdir().expect("producer tempdir");
+    let producer = ImageLayout::init(producer_dir.path()).expect("init producer");
+
+    let registry = LocalRegistry::start();
+    let endpoint = registry.endpoint();
+    let ref_name = format!("{endpoint}/umf-it/emit-round-trip:latest");
+
+    let cfg = ImageConfig {
+        container: ContainerConfig {
+            entrypoint: Some(vec!["/usr/local/bin/hello".to_string()]),
+            env: vec!["PATH=/usr/local/bin:/usr/bin".to_string()],
+            ..ContainerConfig::default()
+        },
+        umf_type: L0Kind::Container,
+        ..ImageConfig::default()
+    };
+    let emitted = emit_image(&producer, &[layer], &cfg, &ref_name).expect("emit");
+    let source_manifest_digest = emitted.digest.clone();
+
+    // ── Push to registry, then pull back into a fresh consumer layout ─────
+    let client = http_client_for(&endpoint);
+    let registry_ref: Reference = ref_name.parse().expect("parse reference");
+    client
+        .push(
+            &registry_ref,
+            &ref_name,
+            &producer,
+            &RegistryAuth::Anonymous,
+        )
+        .await
+        .expect("push");
+
+    let consumer_dir = tempdir().expect("consumer tempdir");
+    let consumer = ImageLayout::init(consumer_dir.path()).expect("init consumer");
+    let pulled = client
+        .pull(&registry_ref, &RegistryAuth::Anonymous, &consumer)
+        .await
+        .expect("pull");
+
+    assert_eq!(
+        pulled.digest, source_manifest_digest,
+        "manifest digest must survive emit → push → pull",
+    );
+
+    // ── Verify the pulled image still introspects as UMF Container ────────
+    let profile = introspect(&consumer, &ref_name).expect("introspect");
+    assert_eq!(profile.kind, L0Kind::Container);
+    assert_eq!(
+        profile.labels.get(label::TYPE).map(String::as_str),
+        Some("container"),
+    );
+    assert_eq!(
+        profile.labels.get(label::SPEC_VERSION).map(String::as_str),
+        Some(label::CURRENT_SPEC_VERSION),
+    );
+
+    // ── Verify the manifest in the consumer layout references real blobs ──
+    let manifest_bytes = consumer.read_blob(&pulled.digest).expect("manifest");
+    let manifest: OciImageManifest =
+        serde_json::from_slice(&manifest_bytes).expect("parse manifest");
+    let _ = consumer
+        .read_blob(&manifest.config.digest)
+        .expect("config blob present");
+    for layer in &manifest.layers {
+        let _ = consumer
+            .read_blob(&layer.digest)
+            .expect("layer blob present");
+    }
+}

@@ -463,7 +463,7 @@ mod tests {
             "example.invalid/labelled:latest",
             &[
                 (label::TYPE, "container"),
-                (label::SPEC_VERSION, "0.1"),
+                (label::SPEC_VERSION, "0.2"),
                 (
                     "org.opencontainers.image.source",
                     "https://example.invalid/x",
@@ -475,7 +475,7 @@ mod tests {
         let profile = introspect(&layout, &r).expect("introspect");
         assert_eq!(
             profile.labels.get(label::SPEC_VERSION).map(String::as_str),
-            Some("0.1"),
+            Some("0.2"),
         );
         assert_eq!(
             profile
