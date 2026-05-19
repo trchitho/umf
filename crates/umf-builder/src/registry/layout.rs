@@ -1,0 +1,421 @@
+//! On-disk [OCI image layout][spec].
+//!
+//! Layout v1.0.0:
+//!
+//! ```text
+//! <root>/
+//!   oci-layout             {"imageLayoutVersion": "1.0.0"}
+//!   index.json             OciImageIndex — references manifests, optionally tagged
+//!                          via the `org.opencontainers.image.ref.name` annotation
+//!   blobs/sha256/<hex>     content-addressable blob store
+//! ```
+//!
+//! Layouts are interoperable with `crane`, `skopeo`, and any other consumer of the
+//! spec. UMF uses this format both for the local registry cache and as the staging
+//! area that [`super::client::RegistryClient::pull`] writes into and
+//! [`super::client::RegistryClient::push`] reads from.
+//!
+//! [spec]: https://github.com/opencontainers/image-spec/blob/main/image-layout.md
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use oci_client::manifest::{ImageIndexEntry, OciImageIndex};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
+use tempfile::NamedTempFile;
+
+use crate::registry::error::RegistryError;
+
+/// The supported OCI image layout version.
+///
+/// Per the spec this is the only currently-defined value.
+pub const IMAGE_LAYOUT_VERSION: &str = "1.0.0";
+
+/// Annotation key used to associate a tag with a manifest descriptor in `index.json`.
+///
+/// Defined by the OCI image spec; honoured by `crane`, `skopeo`, and other tools.
+pub const REF_NAME_ANNOTATION: &str = "org.opencontainers.image.ref.name";
+
+const OCI_LAYOUT_FILE: &str = "oci-layout";
+const INDEX_JSON_FILE: &str = "index.json";
+const BLOBS_DIR: &str = "blobs";
+const SHA256_ALGO: &str = "sha256";
+
+/// Required content of the `oci-layout` marker file at the layout root.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LayoutMarker {
+    /// Spec version. Currently the only legal value is `"1.0.0"`.
+    #[serde(rename = "imageLayoutVersion")]
+    pub image_layout_version: String,
+}
+
+impl Default for LayoutMarker {
+    fn default() -> Self {
+        Self {
+            image_layout_version: IMAGE_LAYOUT_VERSION.to_string(),
+        }
+    }
+}
+
+/// An on-disk OCI image layout. Operations are synchronous because every byte
+/// passes through the local filesystem — no need for `async`.
+#[derive(Debug, Clone)]
+pub struct ImageLayout {
+    root: PathBuf,
+}
+
+impl ImageLayout {
+    /// Initialise a fresh layout at `root`.
+    ///
+    /// Creates the directory hierarchy, writes the `oci-layout` marker, and
+    /// writes an empty `index.json`. Idempotent against an already-initialised
+    /// layout: if `root` already contains one it is opened and returned unchanged.
+    pub fn init(root: impl AsRef<Path>) -> Result<Self, RegistryError> {
+        let root = root.as_ref().to_path_buf();
+        fs::create_dir_all(root.join(BLOBS_DIR).join(SHA256_ALGO))?;
+
+        let marker_path = root.join(OCI_LAYOUT_FILE);
+        if !marker_path.exists() {
+            atomic_write_json(&marker_path, &LayoutMarker::default())?;
+        }
+
+        let index_path = root.join(INDEX_JSON_FILE);
+        if !index_path.exists() {
+            atomic_write_json(&index_path, &empty_index())?;
+        }
+
+        Self::open(root)
+    }
+
+    /// Open an existing layout at `root`, verifying the `oci-layout` marker.
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, RegistryError> {
+        let root = root.as_ref().to_path_buf();
+        let marker_path = root.join(OCI_LAYOUT_FILE);
+        let bytes = fs::read(&marker_path).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                RegistryError::InvalidLayout(format!(
+                    "missing {OCI_LAYOUT_FILE} at {}",
+                    root.display()
+                ))
+            } else {
+                RegistryError::Io(e)
+            }
+        })?;
+        let marker: LayoutMarker = serde_json::from_slice(&bytes)?;
+        if marker.image_layout_version != IMAGE_LAYOUT_VERSION {
+            return Err(RegistryError::InvalidLayout(format!(
+                "unsupported imageLayoutVersion {:?} (want {IMAGE_LAYOUT_VERSION})",
+                marker.image_layout_version
+            )));
+        }
+        Ok(Self { root })
+    }
+
+    /// Filesystem root of the layout.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// Filesystem path to the blob with `digest`. The file may or may not exist.
+    ///
+    /// `digest` must be in the spec form `algo:hex`; only `sha256` is supported.
+    pub fn blob_path(&self, digest: &str) -> Result<PathBuf, RegistryError> {
+        let (algo, hex) = split_digest(digest)?;
+        if algo != SHA256_ALGO {
+            return Err(RegistryError::MalformedDigest(format!(
+                "unsupported digest algorithm {algo:?}"
+            )));
+        }
+        Ok(self.root.join(BLOBS_DIR).join(algo).join(hex))
+    }
+
+    /// Whether the layout contains a blob with `digest`.
+    pub fn has_blob(&self, digest: &str) -> bool {
+        self.blob_path(digest).map(|p| p.exists()).unwrap_or(false)
+    }
+
+    /// Read a blob, verifying its sha256 matches `digest`.
+    pub fn read_blob(&self, digest: &str) -> Result<Vec<u8>, RegistryError> {
+        let path = self.blob_path(digest)?;
+        let bytes = fs::read(path)?;
+        let computed = sha256_digest(&bytes);
+        if computed != digest {
+            return Err(RegistryError::DigestMismatch {
+                expected: digest.to_string(),
+                found: computed,
+            });
+        }
+        Ok(bytes)
+    }
+
+    /// Write `data` as a blob. The digest is computed and returned.
+    ///
+    /// If a blob with the same digest already exists, this is a no-op (content
+    /// addressing — equal digest implies equal content).
+    pub fn write_blob(&self, data: &[u8]) -> Result<String, RegistryError> {
+        let digest = sha256_digest(data);
+        self.write_blob_with_digest(data, &digest)?;
+        Ok(digest)
+    }
+
+    /// Write `data` as a blob, verifying its sha256 matches `expected_digest`.
+    ///
+    /// Use this when the digest is known up front (taken from a manifest
+    /// descriptor). The blob is written atomically: bytes go to a temp file
+    /// alongside the target, are synced, then renamed into place.
+    pub fn write_blob_with_digest(
+        &self,
+        data: &[u8],
+        expected_digest: &str,
+    ) -> Result<(), RegistryError> {
+        let computed = sha256_digest(data);
+        if computed != expected_digest {
+            return Err(RegistryError::DigestMismatch {
+                expected: expected_digest.to_string(),
+                found: computed,
+            });
+        }
+        let dest = self.blob_path(expected_digest)?;
+        if dest.exists() {
+            return Ok(());
+        }
+        atomic_write_bytes(&dest, data)
+    }
+
+    /// Read and parse `index.json`.
+    pub fn read_index(&self) -> Result<OciImageIndex, RegistryError> {
+        let path = self.root.join(INDEX_JSON_FILE);
+        let bytes = fs::read(path)?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    /// Replace `index.json` atomically.
+    pub fn write_index(&self, index: &OciImageIndex) -> Result<(), RegistryError> {
+        atomic_write_json(&self.root.join(INDEX_JSON_FILE), index)
+    }
+
+    /// Insert or replace the entry whose `org.opencontainers.image.ref.name`
+    /// annotation matches `ref_name`. Used by the registry client to record
+    /// `tag → manifest digest` associations after a pull, and looked up by
+    /// `push` to find the manifest to upload.
+    pub fn upsert_ref(
+        &self,
+        ref_name: &str,
+        mut entry: ImageIndexEntry,
+    ) -> Result<(), RegistryError> {
+        let mut index = self.read_index()?;
+        let annotations = entry.annotations.get_or_insert_with(Default::default);
+        annotations.insert(REF_NAME_ANNOTATION.to_string(), ref_name.to_string());
+
+        index
+            .manifests
+            .retain(|e| ref_name_of(e).as_deref() != Some(ref_name));
+        index.manifests.push(entry);
+
+        self.write_index(&index)
+    }
+
+    /// Find the entry whose `ref.name` annotation matches `ref_name`.
+    pub fn lookup_ref(&self, ref_name: &str) -> Result<Option<ImageIndexEntry>, RegistryError> {
+        let index = self.read_index()?;
+        Ok(index
+            .manifests
+            .into_iter()
+            .find(|e| ref_name_of(e).as_deref() == Some(ref_name)))
+    }
+}
+
+/// Compute the sha256 of `data` and return it in OCI form (`sha256:<lower-hex>`).
+pub fn sha256_digest(data: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    format!("{SHA256_ALGO}:{}", hex::encode(hasher.finalize()))
+}
+
+/// Split a spec-form digest `algo:hex` into its parts.
+pub(crate) fn split_digest(digest: &str) -> Result<(&str, &str), RegistryError> {
+    digest
+        .split_once(':')
+        .filter(|(algo, hex)| !algo.is_empty() && !hex.is_empty())
+        .ok_or_else(|| RegistryError::MalformedDigest(digest.to_string()))
+}
+
+fn ref_name_of(entry: &ImageIndexEntry) -> Option<String> {
+    entry
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(REF_NAME_ANNOTATION).cloned())
+}
+
+fn empty_index() -> OciImageIndex {
+    OciImageIndex {
+        schema_version: 2,
+        media_type: Some(oci_client::manifest::OCI_IMAGE_INDEX_MEDIA_TYPE.to_string()),
+        manifests: Vec::new(),
+        artifact_type: None,
+        annotations: None,
+    }
+}
+
+fn atomic_write_bytes(dest: &Path, data: &[u8]) -> Result<(), RegistryError> {
+    let parent = dest.parent().ok_or_else(|| {
+        RegistryError::InvalidLayout(format!("blob path has no parent: {}", dest.display()))
+    })?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dest).map_err(|e| RegistryError::Io(e.error))?;
+    Ok(())
+}
+
+fn atomic_write_json<T: Serialize>(dest: &Path, value: &T) -> Result<(), RegistryError> {
+    let parent = dest.parent().ok_or_else(|| {
+        RegistryError::InvalidLayout(format!("json path has no parent: {}", dest.display()))
+    })?;
+    fs::create_dir_all(parent)?;
+    let mut tmp = NamedTempFile::new_in(parent)?;
+    serde_json::to_writer_pretty(&mut tmp, value)?;
+    tmp.write_all(b"\n")?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dest).map_err(|e| RegistryError::Io(e.error))?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn sha256_matches_known_vector() {
+        // "" → sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+        assert_eq!(
+            sha256_digest(b""),
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn init_creates_marker_and_index() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init layout");
+        assert_eq!(layout.root(), dir.path());
+        assert!(dir.path().join("oci-layout").is_file());
+        assert!(dir.path().join("index.json").is_file());
+        assert!(dir.path().join("blobs/sha256").is_dir());
+    }
+
+    #[test]
+    fn init_is_idempotent() {
+        let dir = tempdir().expect("tempdir");
+        let _ = ImageLayout::init(dir.path()).expect("init 1");
+        let _ = ImageLayout::init(dir.path()).expect("init 2");
+        let marker = fs::read_to_string(dir.path().join("oci-layout")).expect("read marker");
+        let parsed: LayoutMarker = serde_json::from_str(&marker).expect("parse marker");
+        assert_eq!(parsed.image_layout_version, IMAGE_LAYOUT_VERSION);
+    }
+
+    #[test]
+    fn open_rejects_missing_marker() {
+        let dir = tempdir().expect("tempdir");
+        let err = ImageLayout::open(dir.path()).expect_err("must fail");
+        assert!(matches!(err, RegistryError::InvalidLayout(_)));
+    }
+
+    #[test]
+    fn open_rejects_bad_version() {
+        let dir = tempdir().expect("tempdir");
+        fs::write(
+            dir.path().join("oci-layout"),
+            br#"{"imageLayoutVersion":"9.9.9"}"#,
+        )
+        .expect("write marker");
+        let err = ImageLayout::open(dir.path()).expect_err("must fail");
+        assert!(matches!(err, RegistryError::InvalidLayout(_)));
+    }
+
+    #[test]
+    fn write_blob_round_trips() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let payload = b"hello, umf";
+        let digest = layout.write_blob(payload).expect("write blob");
+        assert!(layout.has_blob(&digest));
+        let read = layout.read_blob(&digest).expect("read blob");
+        assert_eq!(read, payload);
+    }
+
+    #[test]
+    fn write_blob_with_digest_rejects_mismatch() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let err = layout
+            .write_blob_with_digest(
+                b"hello",
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            )
+            .expect_err("must fail");
+        assert!(matches!(err, RegistryError::DigestMismatch { .. }));
+    }
+
+    #[test]
+    fn write_blob_dedups_by_digest() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let a = layout.write_blob(b"identical").expect("first write");
+        let b = layout.write_blob(b"identical").expect("second write");
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn upsert_and_lookup_ref() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let entry = ImageIndexEntry {
+            media_type: oci_client::manifest::OCI_IMAGE_MEDIA_TYPE.to_string(),
+            digest: "sha256:11111111111111111111111111111111111111111111111111111111111111aa"
+                .into(),
+            size: 7,
+            platform: None,
+            annotations: None,
+        };
+        layout
+            .upsert_ref("alpine:latest", entry.clone())
+            .expect("upsert");
+        let found = layout
+            .lookup_ref("alpine:latest")
+            .expect("lookup")
+            .expect("present");
+        assert_eq!(found.digest, entry.digest);
+        // Re-inserting under the same ref name must not duplicate.
+        layout
+            .upsert_ref("alpine:latest", entry)
+            .expect("re-upsert");
+        let index = layout.read_index().expect("index");
+        assert_eq!(index.manifests.len(), 1);
+    }
+
+    #[test]
+    fn blob_path_rejects_non_sha256() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let err = layout.blob_path("sha512:abc").expect_err("must reject");
+        assert!(matches!(err, RegistryError::MalformedDigest(_)));
+    }
+
+    #[test]
+    fn blob_path_rejects_malformed_digest() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        for bad in ["", ":abc", "sha256:", "no-colon"] {
+            assert!(matches!(
+                layout.blob_path(bad).expect_err("must reject"),
+                RegistryError::MalformedDigest(_)
+            ));
+        }
+    }
+}

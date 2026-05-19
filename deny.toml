@@ -36,6 +36,10 @@ allow = [
     "Unicode-3.0",
     "Unicode-DFS-2016",
     "CC0-1.0",
+    # Community Data License Agreement — Permissive 2.0. Designed for data
+    # bundles like webpki-root-certs (the Mozilla CA list). Compatible with
+    # Apache-2.0 distribution.
+    "CDLA-Permissive-2.0",
     "MPL-2.0",
 ]
 confidence-threshold = 0.93

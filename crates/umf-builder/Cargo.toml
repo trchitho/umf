@@ -11,6 +11,20 @@ description = "UMF AST → OCI artifacts (containers, VMs, bootc, unikernels)."
 
 [dependencies]
 umf-core = { workspace = true }
+bytes = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+oci-client = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 
 [lints]
 workspace = true
