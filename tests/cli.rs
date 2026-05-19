@@ -156,3 +156,115 @@ fn parse_vm_json_snapshot() {
     let text = String::from_utf8(output).expect("stdout should be UTF-8");
     insta::assert_snapshot!("vm_ast", text);
 }
+
+#[test]
+fn build_requires_tag() {
+    umf()
+        .args(["build", fixture("container.umf").to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(contains("--tag"));
+}
+
+#[test]
+fn build_rejects_unknown_secret_key() {
+    // Even before docker runs, secret-spec parsing should fail clearly.
+    umf()
+        .args([
+            "build",
+            "--tag",
+            "example.invalid/test:latest",
+            "--secret",
+            "id=k,bogus=foo",
+            fixture("container.umf").to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("unknown key"));
+}
+
+// Docker-gated end-to-end. Spawns `umf build`, verifies the layout was
+// populated with the requested ref. Skipped (rather than ignored) when the
+// host lacks docker or can't pull alpine:3.21, so CI without docker stays
+// green.
+#[test]
+fn build_end_to_end_lands_image_in_layout() {
+    use std::process::{Command as SysCommand, Stdio};
+    let docker_ok = SysCommand::new("docker")
+        .arg("info")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !docker_ok {
+        eprintln!("skipping: docker unavailable");
+        return;
+    }
+    let pulled = SysCommand::new("docker")
+        .args(["pull", "alpine:3.21"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !pulled {
+        eprintln!("skipping: could not pull alpine:3.21");
+        return;
+    }
+
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let source = scratch.path().join("hi.umf");
+    std::fs::write(
+        &source,
+        "FROM alpine:3.21\nRUN echo hello > /tmp/hi\nLABEL umf.cli.test=\"end-to-end\"\n",
+    )
+    .expect("write umf source");
+    let layout_dir = scratch.path().join("layout");
+
+    let ref_name = format!("example.invalid/umf-cli-test:{}", std::process::id());
+    let output = umf()
+        .args([
+            "build",
+            "--tag",
+            &ref_name,
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+            source.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(output).expect("stdout utf-8");
+    assert!(
+        stdout.contains(&format!("Built {ref_name}")),
+        "stdout missing build summary: {stdout}",
+    );
+
+    let index_path = layout_dir.join("index.json");
+    assert!(index_path.is_file(), "index.json should exist");
+    let index: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&index_path).expect("read index")).expect("parse");
+    let manifests = index
+        .get("manifests")
+        .and_then(|v| v.as_array())
+        .expect("manifests array");
+    let found = manifests.iter().any(|entry| {
+        entry
+            .get("annotations")
+            .and_then(|a| a.get("org.opencontainers.image.ref.name"))
+            .and_then(|v| v.as_str())
+            == Some(&ref_name)
+    });
+    assert!(found, "ref {ref_name} not registered in index.json");
+
+    // Cleanup: remove the runtime tag so docker doesn't accumulate
+    // `example.invalid/umf-cli-test:*` tags across test runs.
+    let _ = SysCommand::new("docker")
+        .args(["rmi", "-f", &ref_name])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
