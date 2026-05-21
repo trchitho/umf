@@ -2,13 +2,16 @@
 //!
 //! All current spec directives, grouped:
 //! - **Metadata** — [`Label`], [`Env`], [`Arg`]
-//! - **Boot chain** — [`Firmware`], [`Bootloader`], [`Rootfs`], [`Kernel`], [`Initrd`]
+//! - **Boot chain** — [`Firmware`], [`Bootloader`], [`Rootfs`]
 //! - **Build steps** — [`Shell`], [`User`], [`Workdir`], [`Run`], [`Add`]
 //! - **Runtime config** — [`Entrypoint`], [`Expose`], [`Enable`], [`Disable`],
 //!   [`Hostname`], [`Locale`], [`Timezone`]
 //!
 //! `FROM` is captured separately on [`super::Stage`] rather than as a variant
-//! here — it's structural, not a peer of the others.
+//! here — it's structural, not a peer of the others. The kernel is sourced from
+//! `FROM` in bootable builds (see the spec's L0 Introspection section); there
+//! is no `KERNEL` directive. The initramfs is generated implicitly from
+//! `ENTRYPOINT` + `ROOTFS` context at L3; there is no `INITRD` directive.
 
 use super::{Span, Spanned};
 
@@ -30,10 +33,6 @@ pub enum Directive {
     Bootloader(Bootloader),
     /// `ROOTFS <ref>`.
     Rootfs(Rootfs),
-    /// `KERNEL <ref>`.
-    Kernel(Kernel),
-    /// `INITRD <gen>`.
-    Initrd(Initrd),
     /// `SHELL <kind>`.
     Shell(Shell),
     /// `USER <name>`.
@@ -70,8 +69,6 @@ impl Directive {
             Self::Firmware(d) => d.span,
             Self::Bootloader(d) => d.span,
             Self::Rootfs(d) => d.span,
-            Self::Kernel(d) => d.span,
-            Self::Initrd(d) => d.span,
             Self::Shell(d) => d.span,
             Self::User(d) => d.span,
             Self::Workdir(d) => d.span,
@@ -187,54 +184,6 @@ pub enum RootfsSource {
     /// `ROOTFS <distribution>:<release>` or `ROOTFS <name>:<version>`.
     Reference(Spanned<String>),
     /// `ROOTFS none` — no userland (useful for unikernel target).
-    None,
-}
-
-/// `KERNEL <name>:<release>` or `KERNEL none` — kernel artifact reference.
-///
-/// The mode (producer vs consumer) is determined by L0 introspection at
-/// build time, not by this AST node — see `docs/specification.md`
-/// (L0 Introspection).
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Kernel {
-    /// Kernel source.
-    pub source: KernelSource,
-    /// Source span of the full directive.
-    pub span: Span,
-}
-
-/// What KERNEL resolves to.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum KernelSource {
-    /// `KERNEL linux:<release>` or `KERNEL <name>:<release>`.
-    Reference(Spanned<String>),
-    /// `KERNEL none` — no kernel (container target).
-    None,
-}
-
-/// `INITRD <generator>` — initramfs generation. Always L3 (after KERNEL + ROOTFS).
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Initrd {
-    /// Initramfs generator.
-    pub generator: InitrdGenerator,
-    /// Source span of the full directive.
-    pub span: Span,
-}
-
-/// Initramfs generator.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum InitrdGenerator {
-    /// `INITRD auto` — pick a generator based on the ROOTFS distribution.
-    Auto,
-    /// `INITRD dracut`.
-    Dracut,
-    /// `INITRD mkinitramfs`.
-    Mkinitramfs,
-    /// `INITRD none` — no initramfs.
     None,
 }
 
@@ -354,28 +303,57 @@ pub struct Add {
 
 // === Runtime config ===
 
-/// `ENTRYPOINT <init>` — selects PID 1 / init system.
+/// `ENTRYPOINT <init>` — selects PID 1.
+///
+/// Polymorphic per the spec: bare keywords (`systemd`, `openrc`, `none`) select
+/// an init system or "no init"; a leading-`/` path or exec form runs a binary
+/// as PID 1. The leading-`/` rule is what disambiguates keywords from paths.
+///
+/// Combined with `FIRMWARE`, ENTRYPOINT also discriminates the target:
+/// - `FIRMWARE` + init keyword (`systemd`/`openrc`) → VM
+/// - `FIRMWARE` + binary form → unikernel
+/// - no `FIRMWARE` + binary form or `none` → container
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entrypoint {
-    /// Init system selector.
+    /// PID 1 selector.
     pub init: EntrypointInit,
     /// Source span of the full directive.
     pub span: Span,
 }
 
-/// Init system selector.
+/// PID 1 selector for [`Entrypoint`].
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EntrypointInit {
     /// `ENTRYPOINT systemd` — full systemd init.
     Systemd,
     /// `ENTRYPOINT openrc` — OpenRC init.
     OpenRc,
-    /// `ENTRYPOINT binary` — direct binary execution, no init (unikernel target).
-    Binary,
-    /// `ENTRYPOINT none` — no init; runtime supplies PID 1 (container target).
+    /// `ENTRYPOINT /path/to/bin [args...]` — direct binary execution as PID 1.
+    /// Shell form: the parser preserves the value as a single command string;
+    /// the builder applies shell-style word splitting at execution time.
+    Path(Spanned<String>),
+    /// `ENTRYPOINT ["argv0", "argv1", ...]` — direct binary execution as PID 1.
+    /// Exec form: argv vector, no shell involvement.
+    Exec(Vec<Spanned<String>>),
+    /// `ENTRYPOINT none` — no init declared; runtime supplies PID 1 (container target).
     None,
+}
+
+impl EntrypointInit {
+    /// `true` if this entrypoint selects an init system (`systemd` or `openrc`).
+    ///
+    /// Used by the builder to decide whether L3 initramfs generation runs.
+    pub const fn is_init_system(&self) -> bool {
+        matches!(self, Self::Systemd | Self::OpenRc)
+    }
+
+    /// `true` if this entrypoint launches a binary directly (unikernel or
+    /// container ENTRYPOINT). Returns `false` for init systems and for `None`.
+    pub const fn is_binary(&self) -> bool {
+        matches!(self, Self::Path(_) | Self::Exec(_))
+    }
 }
 
 /// `EXPOSE <port>/<protocol>` — emit an nftables ACCEPT rule.

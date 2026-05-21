@@ -231,14 +231,16 @@ mod tests {
     }
 
     #[test]
-    fn scratch_sentinel_is_valid_from_with_no_implied_target() {
+    fn scratch_sentinel_is_valid_from_for_container_only() {
         let p = L0Profile::scratch();
         assert_eq!(p.kind, L0Kind::Scratch);
         assert_eq!(p.source, L0Source::Label);
         assert!(p.manifest_digest.is_empty());
         assert!(p.labels.is_empty());
-        assert!(p.kind.is_valid_from());
-        assert_eq!(p.kind.implied_target(), None);
+        // Container intent (FIRMWARE absent): `FROM scratch` is valid.
+        assert!(p.kind.is_valid_from(false));
+        // VM intent (FIRMWARE present): `FROM scratch` is rejected.
+        assert!(!p.kind.is_valid_from(true));
     }
 
     #[test]
@@ -255,7 +257,9 @@ mod tests {
         let profile = introspect(&layout, &r).expect("introspect");
         assert_eq!(profile.kind, L0Kind::Container);
         assert_eq!(profile.source, L0Source::Label);
-        assert!(profile.kind.is_valid_from());
+        assert!(profile.kind.is_valid_from(false));
+        // Container artifact is not valid as FROM in a VM build.
+        assert!(!profile.kind.is_valid_from(true));
     }
 
     #[test]
@@ -281,7 +285,7 @@ mod tests {
     }
 
     #[test]
-    fn introspect_kernel_build_env_is_valid_from() {
+    fn introspect_kernel_build_env_is_valid_from_for_container() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("init");
         let r = stage_image(
@@ -293,20 +297,39 @@ mod tests {
         );
         let profile = introspect(&layout, &r).expect("introspect");
         assert_eq!(profile.kind, L0Kind::KernelBuildEnv);
-        assert!(profile.kind.is_valid_from());
+        assert!(profile.kind.is_valid_from(false));
+        assert!(!profile.kind.is_valid_from(true));
         assert!(!profile.kind.is_payload());
     }
 
     #[test]
-    fn introspect_payload_kinds_are_rejected_as_from() {
+    fn introspect_payload_kernel_is_valid_from_only_with_firmware() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let r = stage_image(
+            &layout,
+            "example.invalid/kernel:latest",
+            &[(label::TYPE, "kernel")],
+            1,
+            IMAGE_CONFIG_MEDIA_TYPE,
+        );
+        let profile = introspect(&layout, &r).expect("introspect");
+        assert_eq!(profile.kind, L0Kind::Payload(Payload::Kernel));
+        assert!(profile.kind.is_payload());
+        // FIRMWARE present → kernel artifact is the valid FROM.
+        assert!(profile.kind.is_valid_from(true));
+        // FIRMWARE absent → kernel artifact is not usable as a base.
+        assert!(!profile.kind.is_valid_from(false));
+    }
+
+    #[test]
+    fn introspect_other_payload_kinds_are_rejected_as_from() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("init");
         for (label_value, expected) in [
-            ("kernel", Payload::Kernel),
             ("rootfs", Payload::Rootfs),
             ("bootloader", Payload::Bootloader),
             ("firmware", Payload::Firmware),
-            ("initrd", Payload::Initrd),
         ] {
             let r = stage_image(
                 &layout,
@@ -318,7 +341,8 @@ mod tests {
             let profile = introspect(&layout, &r).expect("introspect");
             assert_eq!(profile.kind, L0Kind::Payload(expected));
             assert!(profile.kind.is_payload());
-            assert!(!profile.kind.is_valid_from());
+            assert!(!profile.kind.is_valid_from(true));
+            assert!(!profile.kind.is_valid_from(false));
         }
     }
 
@@ -336,7 +360,8 @@ mod tests {
         let profile = introspect(&layout, &r).expect("introspect");
         assert_eq!(profile.kind, L0Kind::Unknown("future-shape".to_string()));
         assert_eq!(profile.source, L0Source::Label);
-        assert!(!profile.kind.is_valid_from());
+        assert!(!profile.kind.is_valid_from(true));
+        assert!(!profile.kind.is_valid_from(false));
     }
 
     #[test]

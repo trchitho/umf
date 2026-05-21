@@ -15,8 +15,8 @@
 //!   service is `nftables.service`.
 //! * `openrc` — services enabled via `/etc/runlevels/default/<service>`
 //!   symlinks; nftables service is `/etc/init.d/nftables`.
-//! * `binary` — direct binary execution. Service enable/disable has no
-//!   effect (warn and continue).
+//! * binary path / exec form — direct binary execution (unikernel target).
+//!   Service enable/disable has no effect (warn and continue).
 //! * `none` — invalid for the VM target (the kernel needs *something* to
 //!   exec as PID 1).
 
@@ -74,7 +74,8 @@ pub enum InitSystemKind {
     Systemd,
     /// `ENTRYPOINT openrc`.
     OpenRc,
-    /// `ENTRYPOINT binary` — no init; service enable/disable is a no-op.
+    /// Binary-form ENTRYPOINT (unikernel): no init; service enable/disable
+    /// is a no-op.
     Binary,
 }
 
@@ -181,10 +182,10 @@ pub fn apply_runtime_config(
 fn pick_init_system(stage: &Stage) -> Result<Option<InitSystemKind>, RuntimeConfigError> {
     for directive in &stage.directives {
         if let Directive::Entrypoint(ep) = directive {
-            return Ok(Some(match ep.init {
+            return Ok(Some(match &ep.init {
                 EntrypointInit::Systemd => InitSystemKind::Systemd,
                 EntrypointInit::OpenRc => InitSystemKind::OpenRc,
-                EntrypointInit::Binary => InitSystemKind::Binary,
+                EntrypointInit::Path(_) | EntrypointInit::Exec(_) => InitSystemKind::Binary,
                 EntrypointInit::None => return Err(RuntimeConfigError::EntrypointNone),
             }));
         }
@@ -357,7 +358,8 @@ mod tests {
 
     #[test]
     fn hostname_writes_etc_hostname() {
-        let stage = first_stage_from("FROM scratch\nFIRMWARE uefi\nHOSTNAME alpine-vm\n");
+        let stage =
+            first_stage_from("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nHOSTNAME alpine-vm\n");
         let mut staging = BuildStaging::new().expect("staging");
         let report = apply_runtime_config(&stage, &mut staging).expect("apply");
         assert_eq!(report.hostname.as_deref(), Some("alpine-vm"));
@@ -367,7 +369,8 @@ mod tests {
 
     #[test]
     fn locale_writes_etc_locale_conf() {
-        let stage = first_stage_from("FROM scratch\nFIRMWARE uefi\nLOCALE en_US.UTF-8\n");
+        let stage =
+            first_stage_from("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nLOCALE en_US.UTF-8\n");
         let mut staging = BuildStaging::new().expect("staging");
         let report = apply_runtime_config(&stage, &mut staging).expect("apply");
         assert_eq!(report.locale.as_deref(), Some("en_US.UTF-8"));
@@ -377,7 +380,9 @@ mod tests {
 
     #[test]
     fn timezone_creates_localtime_symlink() {
-        let stage = first_stage_from("FROM scratch\nFIRMWARE uefi\nTIMEZONE Europe/Paris\n");
+        let stage = first_stage_from(
+            "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nTIMEZONE Europe/Paris\n",
+        );
         let mut staging = BuildStaging::new().expect("staging");
         let report = apply_runtime_config(&stage, &mut staging).expect("apply");
         assert_eq!(report.timezone.as_deref(), Some("Europe/Paris"));
@@ -389,7 +394,7 @@ mod tests {
     #[test]
     fn expose_writes_nftables_with_default_deny() {
         let stage = first_stage_from(
-            "FROM scratch\n\
+            "FROM imagilux/kernel-linux:7.0\n\
              FIRMWARE uefi\n\
              EXPOSE 22/tcp\n\
              EXPOSE 443/tcp\n\
@@ -416,7 +421,9 @@ mod tests {
 
     #[test]
     fn enable_creates_systemd_wants_symlink_by_default() {
-        let stage = first_stage_from("FROM scratch\nFIRMWARE uefi\nENABLE sshd.service\n");
+        let stage = first_stage_from(
+            "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nENABLE sshd.service\n",
+        );
         let mut staging = BuildStaging::new().expect("staging");
         let report = apply_runtime_config(&stage, &mut staging).expect("apply");
         assert_eq!(report.enabled_services, 1);
@@ -435,7 +442,7 @@ mod tests {
     #[test]
     fn enable_with_openrc_creates_runlevel_symlink() {
         let stage = first_stage_from(
-            "FROM scratch\n\
+            "FROM imagilux/kernel-linux:7.0\n\
              FIRMWARE uefi\n\
              ENTRYPOINT openrc\n\
              ENABLE sshd\n",
@@ -450,7 +457,9 @@ mod tests {
 
     #[test]
     fn disable_with_systemd_masks_unit() {
-        let stage = first_stage_from("FROM scratch\nFIRMWARE uefi\nDISABLE getty@tty1.service\n");
+        let stage = first_stage_from(
+            "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nDISABLE getty@tty1.service\n",
+        );
         let mut staging = BuildStaging::new().expect("staging");
         let report = apply_runtime_config(&stage, &mut staging).expect("apply");
         assert_eq!(report.disabled_services, 1);
@@ -460,7 +469,8 @@ mod tests {
 
     #[test]
     fn entrypoint_none_errors() {
-        let stage = first_stage_from("FROM scratch\nFIRMWARE uefi\nENTRYPOINT none\n");
+        let stage =
+            first_stage_from("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nENTRYPOINT none\n");
         let mut staging = BuildStaging::new().expect("staging");
         let err = apply_runtime_config(&stage, &mut staging).unwrap_err();
         assert!(matches!(err, RuntimeConfigError::EntrypointNone));
@@ -469,9 +479,9 @@ mod tests {
     #[test]
     fn entrypoint_binary_makes_enable_a_no_op() {
         let stage = first_stage_from(
-            "FROM scratch\n\
+            "FROM imagilux/kernel-linux:7.0\n\
              FIRMWARE uefi\n\
-             ENTRYPOINT binary\n\
+             ENTRYPOINT /myapp\n\
              ENABLE sshd.service\n",
         );
         let mut staging = BuildStaging::new().expect("staging");
@@ -482,7 +492,8 @@ mod tests {
 
     #[test]
     fn expose_also_enables_nftables_service() {
-        let stage = first_stage_from("FROM scratch\nFIRMWARE uefi\nEXPOSE 80/tcp\n");
+        let stage =
+            first_stage_from("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nEXPOSE 80/tcp\n");
         let mut staging = BuildStaging::new().expect("staging");
         apply_runtime_config(&stage, &mut staging).expect("apply");
         let link = staging

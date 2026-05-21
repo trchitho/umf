@@ -5,7 +5,7 @@ pub const NAMESPACE: &str = "org.imagilux.umf";
 
 /// Label key identifying the UMF artifact shape (`container`, `vm`, `bootc`,
 /// `unikernel`, `kernel`, `kernel-build-env`, `rootfs`, `bootloader`,
-/// `firmware`, `initrd`).
+/// `firmware`).
 pub const TYPE: &str = "org.imagilux.umf.type";
 
 /// Label key for the UMF spec version the artifact was produced against.
@@ -16,4 +16,4 @@ pub const SPEC_VERSION: &str = "org.imagilux.umf.spec";
 /// Written as the value of the [`SPEC_VERSION`] label when emitting artifacts.
 /// Updated whenever the normative spec under `docs/` revises in a way that
 /// changes artifact format or directive semantics.
-pub const CURRENT_SPEC_VERSION: &str = "0.2";
+pub const CURRENT_SPEC_VERSION: &str = "0.3";

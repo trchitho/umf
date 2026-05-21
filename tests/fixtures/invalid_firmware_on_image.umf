@@ -1,2 +1,2 @@
-FROM debian:bookworm
+FROM scratch
 FIRMWARE uefi

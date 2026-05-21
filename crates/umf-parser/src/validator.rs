@@ -1,28 +1,26 @@
 //! Semantic validation pass over an [`Ast`].
 //!
 //! Catches the structural mistakes a syntactically-clean AST can still
-//! contain — duplicate single-instance directives, name collisions across
-//! stages, boot-chain directives on the wrong shape of `FROM`, unikernel
-//! constraints that the matrix in `docs/compatibility.md` makes mandatory.
+//! contain — duplicate single-instance directives, stage-name collisions,
+//! FIRMWARE without a kernel source on `FROM`, BOOTLOADER without FIRMWARE,
+//! unikernel constraints from the compatibility matrix.
 //!
 //! What's **deliberately not** done here:
 //!
 //! - L0 introspection (reading `org.imagilux.umf.type` from the resolved
 //!   `FROM` artifact). That's a registry/IO operation handled by the builder
-//!   (issue #8) — the validator here can only see the source.
+//!   (issue #8) — the validator here can only see source. So "FIRMWARE +
+//!   FROM <container-image>" passes the validator but the builder will reject
+//!   it when it introspects the label and finds type ≠ kernel.
 //! - `ADD --from=<stage>` reference checking. The grammar currently drops the
 //!   `--from` on the floor (see `grammar.rs` "Known limitations"), so there's
 //!   nothing to check yet.
-//! - KERNEL producer-vs-consumer mode disambiguation. That's structural and
-//!   depends on L0 — not derivable from source alone.
 //!
 //! The checks here are pure functions over the AST and require no IO.
 
 use std::collections::HashMap;
 
-use umf_core::ast::{
-    Ast, Directive, EntrypointInit, FromSource, InitrdGenerator, RootfsSource, Span, Stage,
-};
+use umf_core::ast::{Ast, BootloaderKind, Directive, FromSource, RootfsSource, Span, Stage};
 
 use crate::diagnostics::{Annotation, Diagnostic};
 
@@ -63,16 +61,17 @@ fn check_stage_name_uniqueness(ast: &Ast, diagnostics: &mut Vec<Diagnostic>) {
 
 fn validate_stage(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
     check_no_duplicate_singletons(stage, diagnostics);
-    check_boot_chain_against_from(stage, diagnostics);
+    check_firmware_implies_kernel_from(stage, diagnostics);
+    check_bootloader_requires_firmware(stage, diagnostics);
     check_unikernel_constraints(stage, diagnostics);
 }
 
 /// Reject more than one of any directive that's structurally singular.
 ///
 /// Per `docs/specification.md`, the following accept at most one instance per
-/// stage: FIRMWARE, BOOTLOADER, ROOTFS, KERNEL, INITRD, ENTRYPOINT, HOSTNAME,
-/// LOCALE, TIMEZONE. Multi-instance directives (LABEL, ENV, ARG, RUN, ADD,
-/// EXPOSE, ENABLE, DISABLE, SHELL, USER, WORKDIR) are not checked here.
+/// stage: FIRMWARE, BOOTLOADER, ROOTFS, ENTRYPOINT, HOSTNAME, LOCALE, TIMEZONE.
+/// Multi-instance directives (LABEL, ENV, ARG, RUN, ADD, EXPOSE, ENABLE,
+/// DISABLE, SHELL, USER, WORKDIR) are not checked here.
 fn check_no_duplicate_singletons(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
     let mut firsts: HashMap<SingletonKind, Span> = HashMap::new();
     for directive in &stage.directives {
@@ -98,78 +97,101 @@ fn check_no_duplicate_singletons(stage: &Stage, diagnostics: &mut Vec<Diagnostic
     }
 }
 
-/// Boot-chain directives (FIRMWARE, BOOTLOADER, INITRD) require `FROM scratch`.
-///
-/// KERNEL is intentionally excluded — it has a *producer* mode that's valid on
-/// a container-shaped `FROM`, and we can't distinguish producer vs consumer
-/// from source alone (it's an L0-introspection decision; see issue #8).
-/// ROOTFS is also excluded — it's allowed on a container-shaped `FROM` to set
-/// the base userland.
-fn check_boot_chain_against_from(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
-    if matches!(stage.from.source, FromSource::Scratch) {
+/// `FIRMWARE` marks VM intent — `FROM` must resolve to a kernel artifact, so
+/// `FROM scratch` is rejected. The kernel-artifact label check itself runs in
+/// the builder (L0 introspection over the resolved manifest); we just catch
+/// the structurally-obvious cases here.
+fn check_firmware_implies_kernel_from(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
+    let firmware_span = stage.directives.iter().find_map(|d| match d {
+        Directive::Firmware(f) => Some(f.span),
+        _ => None,
+    });
+    let Some(firmware_span) = firmware_span else {
         return;
-    }
-    for directive in &stage.directives {
-        let directive_name = boot_chain_only_name(directive);
-        let Some(name) = directive_name else { continue };
+    };
+
+    if matches!(stage.from.source, FromSource::Scratch) {
         diagnostics.push(
             Diagnostic::error(
-                format!("{name} requires `FROM scratch`"),
+                "VM build requires FROM to resolve to a kernel artifact",
                 Annotation::new(
-                    directive.span(),
-                    "not allowed when FROM is an image reference",
+                    stage.from.span,
+                    "`FROM scratch` is rejected when FIRMWARE is set",
                 ),
             )
-            .with_note(Annotation::new(
-                stage.from.span,
-                "this FROM is an image reference, not `scratch`",
-            ))
-            .with_hint(format!(
-                "either switch to `FROM scratch` (full boot chain) or drop the {name} directive"
-            )),
+            .with_note(Annotation::new(firmware_span, "FIRMWARE here selects VM intent"))
+            .with_hint(
+                "set FROM to a published kernel artifact (e.g. `FROM imagilux/kernel-linux:7.0`) or remove FIRMWARE",
+            ),
         );
     }
 }
 
-/// `ENTRYPOINT binary` selects the unikernel target — verify the rest of the
-/// stage is consistent with that choice (no INITRD, no ROOTFS).
+/// `BOOTLOADER` is VM-only: it installs into the L0 boot partition that
+/// `FIRMWARE` creates. Without `FIRMWARE`, there is no boot partition to
+/// install into, so a non-`none` `BOOTLOADER` value is rejected.
+fn check_bootloader_requires_firmware(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
+    let firmware_present = stage
+        .directives
+        .iter()
+        .any(|d| matches!(d, Directive::Firmware(_)));
+    if firmware_present {
+        return;
+    }
+    for directive in &stage.directives {
+        if let Directive::Bootloader(b) = directive
+            && !matches!(b.kind, BootloaderKind::None)
+        {
+            diagnostics.push(
+                Diagnostic::error(
+                    "BOOTLOADER requires FIRMWARE",
+                    Annotation::new(
+                        b.span,
+                        "BOOTLOADER installs into the L0 boot partition created by FIRMWARE",
+                    ),
+                )
+                .with_hint(
+                    "add `FIRMWARE uefi` to enable the boot chain, or drop the BOOTLOADER directive",
+                ),
+            );
+        }
+    }
+}
+
+/// Unikernel target = `FIRMWARE` present + binary-form `ENTRYPOINT` (path or
+/// exec). The unikernel has no userland, so `ROOTFS` must be `none` (or
+/// absent).
 fn check_unikernel_constraints(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
-    let Some(entry_span) = stage.directives.iter().find_map(|d| match d {
-        Directive::Entrypoint(e) if e.init == EntrypointInit::Binary => Some(e.span),
+    let firmware_present = stage
+        .directives
+        .iter()
+        .any(|d| matches!(d, Directive::Firmware(_)));
+    if !firmware_present {
+        return;
+    }
+    let entry_span = stage.directives.iter().find_map(|d| match d {
+        Directive::Entrypoint(e) if e.init.is_binary() => Some(e.span),
         _ => None,
-    }) else {
+    });
+    let Some(entry_span) = entry_span else {
         return;
     };
 
     for directive in &stage.directives {
-        match directive {
-            Directive::Initrd(i) if i.generator != InitrdGenerator::None => {
-                diagnostics.push(
-                    Diagnostic::error(
-                        "INITRD is not valid for the unikernel target",
-                        Annotation::new(i.span, "the unikernel target has no initramfs"),
-                    )
-                    .with_note(Annotation::new(
-                        entry_span,
-                        "`ENTRYPOINT binary` selects the unikernel target",
-                    ))
-                    .with_hint("set `INITRD none` or remove the INITRD directive"),
-                );
-            }
-            Directive::Rootfs(r) if !matches!(r.source, RootfsSource::None) => {
-                diagnostics.push(
-                    Diagnostic::error(
-                        "ROOTFS is not valid for the unikernel target",
-                        Annotation::new(r.span, "the unikernel target has no userland"),
-                    )
-                    .with_note(Annotation::new(
-                        entry_span,
-                        "`ENTRYPOINT binary` selects the unikernel target",
-                    ))
-                    .with_hint("set `ROOTFS none` or remove the ROOTFS directive"),
-                );
-            }
-            _ => {}
+        if let Directive::Rootfs(r) = directive
+            && !matches!(r.source, RootfsSource::None)
+        {
+            diagnostics.push(
+                Diagnostic::error(
+                    "ROOTFS is not valid for the unikernel target",
+                    Annotation::new(r.span, "the unikernel target has no userland"),
+                )
+                .with_note(Annotation::new(
+                    entry_span,
+                    "binary-form ENTRYPOINT with FIRMWARE selects the unikernel target",
+                ))
+                .with_hint("set `ROOTFS none` or remove the ROOTFS directive"),
+            );
         }
     }
 }
@@ -181,8 +203,6 @@ enum SingletonKind {
     Firmware,
     Bootloader,
     Rootfs,
-    Kernel,
-    Initrd,
     Entrypoint,
     Hostname,
     Locale,
@@ -195,8 +215,6 @@ impl SingletonKind {
             Self::Firmware => "FIRMWARE",
             Self::Bootloader => "BOOTLOADER",
             Self::Rootfs => "ROOTFS",
-            Self::Kernel => "KERNEL",
-            Self::Initrd => "INITRD",
             Self::Entrypoint => "ENTRYPOINT",
             Self::Hostname => "HOSTNAME",
             Self::Locale => "LOCALE",
@@ -210,8 +228,6 @@ const fn singleton_kind(d: &Directive) -> Option<SingletonKind> {
         Directive::Firmware(_) => SingletonKind::Firmware,
         Directive::Bootloader(_) => SingletonKind::Bootloader,
         Directive::Rootfs(_) => SingletonKind::Rootfs,
-        Directive::Kernel(_) => SingletonKind::Kernel,
-        Directive::Initrd(_) => SingletonKind::Initrd,
         Directive::Entrypoint(_) => SingletonKind::Entrypoint,
         Directive::Hostname(_) => SingletonKind::Hostname,
         Directive::Locale(_) => SingletonKind::Locale,
@@ -220,29 +236,12 @@ const fn singleton_kind(d: &Directive) -> Option<SingletonKind> {
     })
 }
 
-/// Names of directives that are boot-chain-only (require `FROM scratch`).
-/// Returns `None` for directives that are legal on either FROM shape.
-const fn boot_chain_only_name(d: &Directive) -> Option<&'static str> {
-    match d {
-        Directive::Firmware(_) => Some("FIRMWARE"),
-        Directive::Bootloader(_) => Some("BOOTLOADER"),
-        Directive::Initrd(_) => Some("INITRD"),
-        // KERNEL: ambiguous (producer vs consumer mode) — not checked here.
-        // ROOTFS: allowed on container-shaped FROM (sets base userland).
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
     fn errors(source: &str) -> Vec<Diagnostic> {
-        // Use the full parse() so we exercise lex + grammar + validate.
-        // parse() returns Err with all aggregated diagnostics if anything
-        // fails; we want the validation-specific subset, so run the parse
-        // and then re-run validate against the parsed AST.
         let ast = match crate::grammar::parse(source, crate::lexer::tokenize(source).0) {
             Ok(ast) => ast,
             Err(diags) => {
@@ -281,20 +280,30 @@ mod tests {
     #[test]
     fn full_vm_validates_clean() {
         ok("\
-FROM scratch
+FROM imagilux/kernel-linux:7.0
 FIRMWARE uefi
 BOOTLOADER systemd-boot
 ROOTFS debian:bookworm
-KERNEL linux:v7.0
-INITRD auto
 ENTRYPOINT systemd
+");
+    }
+
+    #[test]
+    fn minimal_unikernel_validates_clean() {
+        ok("\
+FROM imagilux/kernel-linux:7.0
+FIRMWARE uefi
+BOOTLOADER none
+ROOTFS none
+ENTRYPOINT /myapp
+ADD myapp /myapp
 ");
     }
 
     #[test]
     fn duplicate_firmware_errors() {
         err_contains(
-            "FROM scratch\nFIRMWARE uefi\nFIRMWARE uefi-secure\n",
+            "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nFIRMWARE uefi-secure\n",
             "duplicate FIRMWARE",
         );
     }
@@ -318,69 +327,55 @@ ENTRYPOINT systemd
     }
 
     #[test]
-    fn firmware_on_non_scratch_errors() {
+    fn firmware_on_scratch_errors() {
         err_contains(
-            "FROM debian:bookworm\nFIRMWARE uefi\n",
-            "FIRMWARE requires `FROM scratch`",
+            "FROM scratch\nFIRMWARE uefi\n",
+            "VM build requires FROM to resolve to a kernel artifact",
         );
     }
 
     #[test]
-    fn bootloader_on_non_scratch_errors() {
+    fn bootloader_without_firmware_errors() {
         err_contains(
             "FROM debian:bookworm\nBOOTLOADER grub\n",
-            "BOOTLOADER requires `FROM scratch`",
+            "BOOTLOADER requires FIRMWARE",
         );
     }
 
     #[test]
-    fn initrd_on_non_scratch_errors() {
-        err_contains(
-            "FROM debian:bookworm\nINITRD auto\n",
-            "INITRD requires `FROM scratch`",
-        );
-    }
-
-    #[test]
-    fn kernel_on_non_scratch_is_allowed() {
-        // KERNEL has producer mode on container-shaped FROM — see L0 introspection rule.
-        ok("FROM imagilux/kernel-build-env:v1\nKERNEL linux:v7.0\nADD ./config /.config\n");
+    fn bootloader_none_without_firmware_is_allowed() {
+        ok("FROM debian:bookworm\nBOOTLOADER none\nENTRYPOINT none\n");
     }
 
     #[test]
     fn rootfs_on_non_scratch_is_allowed() {
-        // ROOTFS sets base userland; allowed on container-shaped FROM.
         ok("FROM debian:bookworm\nROOTFS debian:bookworm\n");
-    }
-
-    #[test]
-    fn unikernel_with_initrd_errors() {
-        err_contains(
-            "FROM scratch\nFIRMWARE uefi\nKERNEL linux:v7.0\nINITRD auto\nENTRYPOINT binary\n",
-            "INITRD is not valid for the unikernel target",
-        );
     }
 
     #[test]
     fn unikernel_with_rootfs_errors() {
         err_contains(
-            "FROM scratch\nFIRMWARE uefi\nKERNEL linux:v7.0\nROOTFS debian:bookworm\nENTRYPOINT binary\n",
+            "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nROOTFS debian:bookworm\nENTRYPOINT /myapp\n",
             "ROOTFS is not valid for the unikernel target",
         );
     }
 
     #[test]
-    fn unikernel_with_initrd_none_validates_clean() {
-        ok("\
-FROM scratch
-FIRMWARE uefi
-BOOTLOADER none
-KERNEL linux:v7.0
-INITRD none
-ROOTFS none
-ENTRYPOINT binary
-ADD myapp /myapp
-");
+    fn unikernel_exec_form_with_rootfs_errors() {
+        err_contains(
+            "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nROOTFS debian:bookworm\nENTRYPOINT [\"/myapp\", \"--flag\"]\n",
+            "ROOTFS is not valid for the unikernel target",
+        );
+    }
+
+    #[test]
+    fn entrypoint_path_in_container_is_allowed() {
+        ok("FROM alpine:3.21\nENTRYPOINT /usr/sbin/nginx\n");
+    }
+
+    #[test]
+    fn entrypoint_exec_form_in_container_is_allowed() {
+        ok("FROM alpine:3.21\nENTRYPOINT [\"/usr/sbin/nginx\", \"-g\", \"daemon off;\"]\n");
     }
 
     #[test]

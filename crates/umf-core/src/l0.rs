@@ -1,8 +1,10 @@
 //! L0 (FROM) artifact kinds and the target shape they imply.
 //!
 //! "L0" is the image at the bottom of the FROM chain — the image a build
-//! starts from. Its shape determines the legal directive set, the RUN
-//! execution backend, and the producer-vs-consumer mode of `KERNEL`.
+//! starts from. Its shape, together with the build's companion directives
+//! (most importantly `FIRMWARE`), determines the legal directive set, the RUN
+//! execution backend, and the semantic role of FROM itself: a base image for
+//! container builds, or a kernel artifact for bootable builds.
 //!
 //! This module is **pure types** — no IO. The matching IO path lives in
 //! `umf_builder::introspect`, which reads a manifest's config blob and maps
@@ -10,8 +12,6 @@
 //! [`L0Kind::from_label`].
 
 use core::fmt;
-
-use crate::target::Target;
 
 /// Identified shape of an L0 artifact.
 ///
@@ -31,40 +31,35 @@ pub enum L0Kind {
 
     /// `container` — rootfs-only OCI image, the degenerate case.
     ///
-    /// Container-shaped L0s unlock the kernel producer mode of `KERNEL`
-    /// (compile + emit a kernel artifact) and route `RUN` to a container
+    /// Valid as `FROM` for container builds. `RUN` is routed to a container
     /// backend rather than a micro-VM.
     Container,
 
-    /// `vm` — pre-built bootable VM disk image.
-    ///
-    /// Re-declaring `FIRMWARE`, `BOOTLOADER`, `KERNEL`, or `INITRD` against a
-    /// VM-shaped L0 is rejected — those layers are already baked in.
+    /// `vm` — pre-built bootable VM disk image. **Not a valid `FROM`** —
+    /// bootable artifacts are outputs, not starting points.
     Vm,
 
-    /// `bootc` — bootc-shaped OCI image (kernel + initrd baked, boots as a
-    /// container). Same boot-chain constraints as [`Self::Vm`].
+    /// `bootc` — bootc-shaped OCI image. **Not a valid `FROM`** — bootable
+    /// artifacts are outputs, not starting points.
     Bootc,
 
-    /// `unikernel` — exec-only artifact, `ENTRYPOINT binary` semantics.
-    ///
-    /// Very constrained directive set. Rare as an L0; mostly used when
-    /// layering on top of an existing unikernel image.
+    /// `unikernel` — exec-only artifact. **Not a valid `FROM`** — bootable
+    /// artifacts are outputs, not starting points.
     Unikernel,
 
     /// `kernel-build-env` — container-shaped build environment carrying
     /// gcc / make / kernel headers.
     ///
-    /// The implicit precondition for `KERNEL` producer mode: a build whose
-    /// `FROM` resolves to a [`KernelBuildEnv`](Self::KernelBuildEnv) and that
-    /// declares a `KERNEL` directive emits a kernel artifact.
+    /// Valid as `FROM` for container builds (typically: a build that compiles
+    /// the kernel and emits a `Payload::Kernel` artifact).
     KernelBuildEnv,
 
-    /// A component payload — kernel / rootfs / bootloader / firmware / initrd.
+    /// A component payload — kernel / rootfs / bootloader / firmware.
     ///
-    /// Component payloads are **not valid as `FROM`** — they are consumed
-    /// *by* their respective directives (the `KERNEL` directive resolves a
-    /// [`Payload::Kernel`], etc.), not used as starting points.
+    /// Only [`Payload::Kernel`] is a valid `FROM`, and only when the build's
+    /// companion directives indicate VM intent (presence of `FIRMWARE`). The
+    /// other payloads (rootfs, bootloader, firmware) are consumed by their
+    /// respective directives, not used as starting points.
     Payload(Payload),
 
     /// Label present but value unrecognised.
@@ -76,23 +71,28 @@ pub enum L0Kind {
 
 /// The kind of component payload a non-startable L0 represents.
 ///
-/// Each variant corresponds to one of the boot-chain directives that consumes
-/// the payload (the `KERNEL` directive consumes a [`Self::Kernel`] payload,
-/// the `BOOTLOADER` directive consumes a [`Self::Bootloader`] payload, and so
-/// on).
+/// Each variant corresponds to a downstream consumer:
+/// - [`Self::Kernel`] is consumed by `FROM` in VM builds (FIRMWARE present).
+/// - [`Self::Rootfs`] is consumed by the `ROOTFS` directive.
+/// - [`Self::Bootloader`] is consumed by the `BOOTLOADER` directive.
+/// - [`Self::Firmware`] is reserved for future use (the builder currently ships
+///   firmware as part of host runtime requirements, not as an OCI artifact).
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Payload {
-    /// `kernel` — kernel artifact emitted by a kernel producer build.
+    /// `kernel` — kernel artifact (vmlinuz + modules) emitted by an ordinary
+    /// container build that writes those binaries and labels itself accordingly.
+    /// Used as `FROM` in VM builds.
     Kernel,
-    /// `rootfs` — distro-specific base userland.
+    /// `rootfs` — distro-specific base userland. Consumed by the `ROOTFS`
+    /// directive.
     Rootfs,
     /// `bootloader` — bootloader artifact (shim, GRUB, systemd-boot, …).
+    /// Consumed by the `BOOTLOADER` directive.
     Bootloader,
-    /// `firmware` — UEFI firmware blob (typically OVMF / EDK II).
+    /// `firmware` — UEFI firmware blob (typically OVMF / EDK II). Reserved
+    /// for future use.
     Firmware,
-    /// `initrd` — initial ramdisk.
-    Initrd,
 }
 
 /// Where an [`L0Kind`] was determined from.
@@ -122,36 +122,35 @@ impl L0Kind {
             "rootfs" => Self::Payload(Payload::Rootfs),
             "bootloader" => Self::Payload(Payload::Bootloader),
             "firmware" => Self::Payload(Payload::Firmware),
-            "initrd" => Self::Payload(Payload::Initrd),
             other => Self::Unknown(other.to_string()),
         }
     }
 
-    /// `true` if this kind is a component payload — payloads cannot be used
-    /// as `FROM`.
+    /// `true` if this kind is a component payload.
     pub fn is_payload(&self) -> bool {
         matches!(self, Self::Payload(_))
     }
 
-    /// `true` if this kind is a legal `FROM` starting point.
+    /// `true` if this kind is a kernel artifact (`org.imagilux.umf.type=kernel`).
     ///
-    /// Payloads and unrecognised values are not; everything else is.
-    pub fn is_valid_from(&self) -> bool {
-        !matches!(self, Self::Payload(_) | Self::Unknown(_))
+    /// Kernel artifacts are the one payload kind valid as `FROM`, but only
+    /// for bootable builds (FIRMWARE present).
+    pub fn is_kernel(&self) -> bool {
+        matches!(self, Self::Payload(Payload::Kernel))
     }
 
-    /// The build target this L0 implies when used as `FROM`, if any.
+    /// `true` if this kind is a legal `FROM` for the given build intent.
     ///
-    /// Returns `None` for [`Self::Scratch`] (target is derived from the
-    /// build's own directives, not the L0) and for payloads / unknowns
-    /// (those aren't valid `FROM`s).
-    pub fn implied_target(&self) -> Option<Target> {
-        match self {
-            Self::Container | Self::KernelBuildEnv => Some(Target::Container),
-            Self::Vm => Some(Target::Vm),
-            Self::Bootc => Some(Target::Bootc),
-            Self::Unikernel => Some(Target::Unikernel),
-            Self::Scratch | Self::Payload(_) | Self::Unknown(_) => None,
+    /// VM intent (FIRMWARE present): only kernel artifacts are accepted.
+    /// Container intent (FIRMWARE absent): `scratch`, container-shaped
+    /// artifacts, and `kernel-build-env` are accepted.
+    /// Bootable outputs (`vm`/`bootc`/`unikernel`), other payloads, and
+    /// unknown labels are rejected in both cases.
+    pub fn is_valid_from(&self, firmware_present: bool) -> bool {
+        if firmware_present {
+            self.is_kernel()
+        } else {
+            matches!(self, Self::Scratch | Self::Container | Self::KernelBuildEnv)
         }
     }
 }
@@ -178,7 +177,6 @@ impl fmt::Display for Payload {
             Self::Rootfs => "rootfs",
             Self::Bootloader => "bootloader",
             Self::Firmware => "firmware",
-            Self::Initrd => "initrd",
         })
     }
 }
@@ -214,10 +212,6 @@ mod tests {
             L0Kind::from_label("firmware"),
             L0Kind::Payload(Payload::Firmware),
         );
-        assert_eq!(
-            L0Kind::from_label("initrd"),
-            L0Kind::Payload(Payload::Initrd)
-        );
     }
 
     #[test]
@@ -244,7 +238,8 @@ mod tests {
     }
 
     #[test]
-    fn is_valid_from_rejects_payloads_and_unknowns() {
+    fn is_kernel_only_for_kernel_payload() {
+        assert!(L0Kind::Payload(Payload::Kernel).is_kernel());
         for kind in [
             L0Kind::Scratch,
             L0Kind::Container,
@@ -252,30 +247,60 @@ mod tests {
             L0Kind::Bootc,
             L0Kind::Unikernel,
             L0Kind::KernelBuildEnv,
+            L0Kind::Payload(Payload::Rootfs),
+            L0Kind::Payload(Payload::Bootloader),
+            L0Kind::Payload(Payload::Firmware),
+            L0Kind::Unknown("xyz".into()),
         ] {
-            assert!(kind.is_valid_from(), "{kind} should be a valid FROM");
+            assert!(!kind.is_kernel(), "{kind} should not be kernel");
         }
-        for kind in payload_variants() {
-            assert!(!kind.is_valid_from(), "{kind} should be rejected as FROM");
-        }
-        assert!(!L0Kind::Unknown("xyz".into()).is_valid_from());
     }
 
     #[test]
-    fn implied_target_maps_correctly() {
-        assert_eq!(L0Kind::Container.implied_target(), Some(Target::Container));
-        assert_eq!(
-            L0Kind::KernelBuildEnv.implied_target(),
-            Some(Target::Container),
-        );
-        assert_eq!(L0Kind::Vm.implied_target(), Some(Target::Vm));
-        assert_eq!(L0Kind::Bootc.implied_target(), Some(Target::Bootc));
-        assert_eq!(L0Kind::Unikernel.implied_target(), Some(Target::Unikernel));
-        assert_eq!(L0Kind::Scratch.implied_target(), None);
-        for kind in payload_variants() {
-            assert_eq!(kind.implied_target(), None);
+    fn is_valid_from_with_firmware_accepts_only_kernel() {
+        assert!(L0Kind::Payload(Payload::Kernel).is_valid_from(true));
+        for kind in [
+            L0Kind::Scratch,
+            L0Kind::Container,
+            L0Kind::Vm,
+            L0Kind::Bootc,
+            L0Kind::Unikernel,
+            L0Kind::KernelBuildEnv,
+            L0Kind::Payload(Payload::Rootfs),
+            L0Kind::Payload(Payload::Bootloader),
+            L0Kind::Payload(Payload::Firmware),
+            L0Kind::Unknown("xyz".into()),
+        ] {
+            assert!(
+                !kind.is_valid_from(true),
+                "{kind} should not be a valid FROM under FIRMWARE",
+            );
         }
-        assert_eq!(L0Kind::Unknown("xyz".into()).implied_target(), None);
+    }
+
+    #[test]
+    fn is_valid_from_without_firmware_accepts_container_shaped() {
+        for kind in [L0Kind::Scratch, L0Kind::Container, L0Kind::KernelBuildEnv] {
+            assert!(
+                kind.is_valid_from(false),
+                "{kind} should be a valid FROM without FIRMWARE",
+            );
+        }
+        for kind in [
+            L0Kind::Vm,
+            L0Kind::Bootc,
+            L0Kind::Unikernel,
+            L0Kind::Payload(Payload::Kernel),
+            L0Kind::Payload(Payload::Rootfs),
+            L0Kind::Payload(Payload::Bootloader),
+            L0Kind::Payload(Payload::Firmware),
+            L0Kind::Unknown("xyz".into()),
+        ] {
+            assert!(
+                !kind.is_valid_from(false),
+                "{kind} should be rejected as FROM without FIRMWARE",
+            );
+        }
     }
 
     #[test]
@@ -290,7 +315,6 @@ mod tests {
             L0Kind::Payload(Payload::Rootfs),
             L0Kind::Payload(Payload::Bootloader),
             L0Kind::Payload(Payload::Firmware),
-            L0Kind::Payload(Payload::Initrd),
         ] {
             let display = kind.to_string();
             assert_eq!(L0Kind::from_label(&display), kind, "round trip {display}");
@@ -303,7 +327,6 @@ mod tests {
             L0Kind::Payload(Payload::Rootfs),
             L0Kind::Payload(Payload::Bootloader),
             L0Kind::Payload(Payload::Firmware),
-            L0Kind::Payload(Payload::Initrd),
         ]
     }
 

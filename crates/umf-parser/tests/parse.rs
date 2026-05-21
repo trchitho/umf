@@ -7,7 +7,6 @@
 
 use umf_core::ast::{
     BootloaderKind, Directive, EntrypointInit, ExposeProtocol, FirmwareKind, FromSource,
-    InitrdGenerator,
 };
 use umf_parser::parse;
 
@@ -57,12 +56,11 @@ EXPOSE 80/tcp
 #[test]
 fn full_vm_build_with_all_directive_groups() {
     let src = "\
-FROM scratch
+FROM imagilux/kernel-linux:7.0
 FIRMWARE uefi
 BOOTLOADER systemd-boot
 ROOTFS myorg-base:1.0
-KERNEL linux:v7.0
-INITRD auto
+ENTRYPOINT systemd
 
 LABEL org.imagilux.umf.author=test
 LABEL org.imagilux.umf.name=webserver
@@ -82,8 +80,7 @@ TIMEZONE Europe/Paris
 
     let mut firmware_seen = false;
     let mut bootloader_seen = false;
-    let mut kernel_seen = false;
-    let mut initrd_seen = false;
+    let mut entrypoint_seen = false;
     let mut expose_tcp_count = 0;
     for d in &stage.directives {
         match d {
@@ -95,10 +92,9 @@ TIMEZONE Europe/Paris
                 assert_eq!(b.kind, BootloaderKind::SystemdBoot);
                 bootloader_seen = true;
             }
-            Directive::Kernel(_) => kernel_seen = true,
-            Directive::Initrd(i) => {
-                assert_eq!(i.generator, InitrdGenerator::Auto);
-                initrd_seen = true;
+            Directive::Entrypoint(e) => {
+                assert!(matches!(e.init, EntrypointInit::Systemd));
+                entrypoint_seen = true;
             }
             Directive::Expose(e) if e.protocol == ExposeProtocol::Tcp => {
                 expose_tcp_count += 1;
@@ -108,30 +104,99 @@ TIMEZONE Europe/Paris
     }
     assert!(firmware_seen, "FIRMWARE should be parsed");
     assert!(bootloader_seen, "BOOTLOADER should be parsed");
-    assert!(kernel_seen, "KERNEL should be parsed");
-    assert!(initrd_seen, "INITRD should be parsed");
+    assert!(entrypoint_seen, "ENTRYPOINT should be parsed");
     assert_eq!(expose_tcp_count, 2, "two EXPOSE …/tcp expected");
+    // FROM is the kernel reference under the new spec.
+    match &stage.from.source {
+        FromSource::Reference(r) => assert_eq!(r.value, "imagilux/kernel-linux:7.0"),
+        FromSource::Scratch => panic!("expected FROM reference, not scratch"),
+    }
 }
 
 #[test]
-fn unikernel_pattern() {
+fn unikernel_pattern_shell_form() {
     let src = "\
-FROM scratch
+FROM imagilux/kernel-linux:7.0
 FIRMWARE uefi
 BOOTLOADER none
-KERNEL linux:v7.0
-INITRD none
 ROOTFS none
-ENTRYPOINT binary
+ENTRYPOINT /myapp
 
 ADD myapp /myapp
 ";
     let ast = parse(src).expect("parse should succeed");
-    let entrypoint_kind = ast.stages[0].directives.iter().find_map(|d| match d {
-        Directive::Entrypoint(e) => Some(e.init),
-        _ => None,
-    });
-    assert_eq!(entrypoint_kind, Some(EntrypointInit::Binary));
+    let init = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Entrypoint(e) => Some(&e.init),
+            _ => None,
+        })
+        .expect("ENTRYPOINT present");
+    match init {
+        EntrypointInit::Path(s) => assert_eq!(s.value, "/myapp"),
+        other => panic!("expected Path entrypoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn entrypoint_exec_form_argv() {
+    let src = "\
+FROM alpine:3.21
+ENTRYPOINT [\"/usr/sbin/nginx\", \"-g\", \"daemon off;\"]
+";
+    let ast = parse(src).expect("parse should succeed");
+    let init = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Entrypoint(e) => Some(&e.init),
+            _ => None,
+        })
+        .expect("ENTRYPOINT present");
+    match init {
+        EntrypointInit::Exec(argv) => {
+            let argv_values: Vec<&str> = argv.iter().map(|a| a.value.as_str()).collect();
+            assert_eq!(argv_values, vec!["/usr/sbin/nginx", "-g", "daemon off;"]);
+        }
+        other => panic!("expected Exec entrypoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn entrypoint_path_with_args_preserves_command_string() {
+    // Shell-form ENTRYPOINT slurps the whole rest-of-line as a single command,
+    // like RUN — args after the binary path stay in one preserved string.
+    let src = "FROM alpine:3.21\nENTRYPOINT /usr/sbin/nginx --some-flag value\n";
+    let ast = parse(src).expect("parse should succeed");
+    let init = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Entrypoint(e) => Some(&e.init),
+            _ => None,
+        })
+        .expect("ENTRYPOINT present");
+    match init {
+        EntrypointInit::Path(s) => assert_eq!(s.value, "/usr/sbin/nginx --some-flag value"),
+        other => panic!("expected Path entrypoint, got {other:?}"),
+    }
+}
+
+#[test]
+fn entrypoint_keyword_binary_is_rejected() {
+    // `binary` is no longer a keyword — only systemd/openrc/none keywords are
+    // valid, with leading-`/` paths for direct binary execution.
+    let src = "FROM scratch\nENTRYPOINT binary\n";
+    let result = parse(src);
+    assert!(result.is_err(), "bare `binary` keyword must error");
+}
+
+#[test]
+fn entrypoint_exec_empty_is_rejected() {
+    let src = "FROM alpine:3.21\nENTRYPOINT []\n";
+    let result = parse(src);
+    assert!(result.is_err(), "empty exec form must error");
 }
 
 #[test]

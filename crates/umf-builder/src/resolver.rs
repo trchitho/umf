@@ -1,9 +1,9 @@
 //! Component resolution: `registry → local cache → source build`.
 //!
-//! Applies uniformly to every component directive (FROM, KERNEL consumer mode,
-//! BOOTLOADER, ROOTFS, FIRMWARE, INITRD). Sovereignty-first: an air-gapped
-//! node must be able to produce any artifact from source alone — registries
-//! and caches are accelerators, never preconditions.
+//! Applies uniformly to every OCI reference (FROM, BOOTLOADER, ROOTFS).
+//! Sovereignty-first: an air-gapped node must be able to produce any artifact
+//! from source alone — registries and caches are accelerators, never
+//! preconditions.
 //!
 //! This module exposes:
 //!
@@ -13,10 +13,12 @@
 //!   (`alpine:3.21.0`, `debian:bookworm`, `myorg/curated-rootfs:1.0`);
 //!   resolution flows through the standard OCI distribution pipeline,
 //!   not any per-distro special case.
-//! * [`resolve_kernel`] — picks a pre-built kernel artifact.
+//! * [`resolve_from_kernel`] — picks the kernel artifact a VM build's
+//!   `FROM` references. Same OCI pull pipeline as rootfs, plus an
+//!   `org.imagilux.umf.type=kernel` label check on the resolved artifact.
 //!
-//! INITRD assembly happens in [`crate::initrd`], not here — it operates on
-//! a staged kernel rather than on a network-resolved artifact.
+//! Initramfs assembly happens in [`crate::initrd`], not here — it operates
+//! on the staged kernel binaries rather than on a network-resolved artifact.
 
 use std::fs;
 use std::io::Read;
@@ -517,11 +519,16 @@ fn read_rootfs_layers_from_cache(
     })
 }
 
-// ── KERNEL resolver (issue #16) ─────────────────────────────────────────────
+// ── FROM kernel resolver ────────────────────────────────────────────────────
+//
+// In VM builds (FIRMWARE present), `FROM <ref>` references the kernel
+// artifact. Resolution mirrors `resolve_rootfs` — same OCI pull pipeline,
+// same on-disk layout cache. The difference is a label introspection step
+// that rejects anything not marked `org.imagilux.umf.type=kernel`.
 
-/// Errors produced by the KERNEL consumer-mode resolver.
+/// Errors produced by the FROM kernel resolver.
 #[derive(Debug, Error)]
-pub enum KernelResolveError {
+pub enum FromKernelResolveError {
     /// The chain ran to the end without finding a usable kernel artifact.
     #[error("no kernel artifact found (tried {tried})")]
     NotFound {
@@ -529,19 +536,8 @@ pub enum KernelResolveError {
         tried: String,
     },
 
-    /// The `KERNEL <source>:<release>` reference didn't parse.
-    #[error("malformed KERNEL reference {0:?}: expected `<source>:<release>`")]
-    MalformedReference(String),
-
-    /// The source name isn't recognised — v1 supports `linux` only.
-    #[error(
-        "KERNEL source {0:?} not supported yet (v1 only accepts `linux` — \
-         upstream kernel.org tags)"
-    )]
-    UnsupportedSource(String),
-
-    /// The registry reference was malformed.
-    #[error("malformed registry reference {ref_name:?}: {detail}")]
+    /// The reference didn't parse as a valid OCI reference.
+    #[error("malformed OCI reference {ref_name:?}: {detail}")]
     MalformedRef {
         /// The offending input.
         ref_name: String,
@@ -549,9 +545,9 @@ pub enum KernelResolveError {
         detail: String,
     },
 
-    /// A pulled artifact didn't carry the expected
-    /// `org.imagilux.umf.type=kernel` shape, or no kernel payload was found.
-    #[error("kernel artifact {ref_name:?} is malformed: {detail}")]
+    /// The pulled artifact didn't carry the expected
+    /// `org.imagilux.umf.type=kernel` label, or its manifest was empty.
+    #[error("FROM artifact {ref_name:?} is not a kernel: {detail}")]
     MalformedArtifact {
         /// The artifact's ref name.
         ref_name: String,
@@ -572,160 +568,127 @@ pub enum KernelResolveError {
     Io(#[from] std::io::Error),
 }
 
-/// Resolved kernel artifact: a tarball path containing `boot/vmlinuz-*` and
-/// `lib/modules/<release>/` trees, plus provenance.
-///
-/// Holds onto any tempdir backing the tarball — dropping the artifact
-/// removes that storage.
+/// Resolved kernel artifact pulled via a VM build's `FROM` reference. The
+/// `layers` paths point at the on-disk tarballs that, when unpacked in order
+/// into a staging tree, expose `boot/vmlinuz-<release>` and
+/// `lib/modules/<release>/`.
 #[derive(Debug)]
-pub struct KernelArtifact {
-    /// Filesystem path to the kernel tarball (gzipped or plain). Layout
-    /// inside is `boot/vmlinuz-<release>` + `lib/modules/<release>/...`.
-    pub tarball_path: PathBuf,
-    /// Release identifier extracted from the directive (e.g.
-    /// `"6.6.79"` for `KERNEL linux:6.6.79`, with any leading `v` stripped).
-    pub release: String,
-    /// Where the resolver found the tarball.
-    pub provenance: KernelProvenance,
-    // Kept crate-private so external callers can't accidentally split the
-    // path from its backing storage. `Some` when the path lives in a
-    // tempdir owned by this artifact; `None` for cache / override paths.
-    pub(crate) _scratch: Option<TempDir>,
+pub struct FromKernelArtifact {
+    /// Filesystem path(s) to the kernel artifact's layers, in extraction
+    /// order. Always non-empty when the resolver returns `Ok`.
+    pub layers: Vec<PathBuf>,
+    /// Where the resolver found the kernel artifact.
+    pub provenance: FromKernelProvenance,
+    // Kept private so callers can't split the layer list from any backing
+    // scratch storage. `None` for cache / override paths.
+    _scratch: Option<TempDir>,
 }
 
-/// Provenance of a resolved kernel artifact.
+/// Provenance of a resolved FROM kernel artifact.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum KernelProvenance {
-    /// The caller passed an explicit `--kernel-path`.
+pub enum FromKernelProvenance {
+    /// The caller passed an explicit override path (test seam — there is no
+    /// CLI flag exposing this).
     Override(PathBuf),
-    /// Pulled fresh from a remote registry into the layout cache.
+    /// Pulled fresh from a remote OCI registry into the layout cache.
     Registry(String),
-    /// Already cached in the on-disk OCI image-layout.
+    /// Already cached in the on-disk OCI image-layout — no network access.
     Cache(String),
 }
 
-/// Resolve a `KERNEL <source>:<release>` reference, walking the standard
-/// chain:
+/// Resolve a VM build's `FROM <ref>` as a kernel artifact. Resolution chain:
 ///
-/// 1. `override_path` — when supplied, returns immediately.
-/// 2. Cache — `registry_ref` looked up directly in `layout`.
-/// 3. Registry — only when a `registry` client is also supplied.
+/// 1. `override_path` — when supplied, returns immediately with a single-layer
+///    artifact (test/sovereign seam; no CLI flag is wired through to this).
+/// 2. Cache — `registry_ref` (or `reference` directly) looked up in `layout`;
+///    no network.
+/// 3. Registry pull — only when a `registry` client is supplied.
 ///
-/// Upstream-fetch is deliberately not implemented for kernels in this
-/// release. Per-distro pre-built kernel packaging (Alpine apk, Debian deb,
-/// …) and upstream source build (kernel.org tarball + `KERNEL` producer
-/// mode) are each their own substantial follow-up.
-pub async fn resolve_kernel(
+/// Upstream source build (compile from kernel.org tarball) is the spec's
+/// sovereignty endpoint but isn't wired here — the kernel-from-FROM path
+/// expects an OCI artifact produced by a separate kernel-build pipeline.
+pub async fn resolve_from_kernel(
     reference: &str,
     registry: Option<&RegistryClient>,
     layout: &ImageLayout,
     override_path: Option<&Path>,
     registry_ref: Option<&str>,
-) -> Result<KernelArtifact, KernelResolveError> {
-    let (source, release) = parse_kernel_reference(reference)?;
-    if source != "linux" {
-        return Err(KernelResolveError::UnsupportedSource(source));
-    }
-
+) -> Result<FromKernelArtifact, FromKernelResolveError> {
     if let Some(path) = override_path {
-        debug!(path = %path.display(), "kernel: using explicit override");
+        debug!(path = %path.display(), "FROM kernel: using explicit override");
         if !path.is_file() {
-            return Err(KernelResolveError::Io(std::io::Error::new(
+            return Err(FromKernelResolveError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("kernel override path {} not found", path.display()),
+                format!("FROM kernel override path {} not found", path.display()),
             )));
         }
-        return Ok(KernelArtifact {
-            tarball_path: path.to_path_buf(),
-            release,
-            provenance: KernelProvenance::Override(path.to_path_buf()),
+        return Ok(FromKernelArtifact {
+            layers: vec![path.to_path_buf()],
+            provenance: FromKernelProvenance::Override(path.to_path_buf()),
             _scratch: None,
         });
     }
 
+    let pull_ref = registry_ref.unwrap_or(reference);
+    let oci_ref: Reference = pull_ref.parse().map_err(|e: oci_client::ParseError| {
+        FromKernelResolveError::MalformedRef {
+            ref_name: pull_ref.into(),
+            detail: e.to_string(),
+        }
+    })?;
+    let canonical = oci_ref.whole();
+
     let mut tried: Vec<String> = Vec::new();
 
-    if let Some(rref) = registry_ref {
-        tried.push(format!("cache {rref}"));
-        if layout.lookup_ref(rref)?.is_some() {
-            match read_kernel_from_cache(layout, rref, &release) {
-                Ok(art) => {
-                    debug!(rref, "kernel: cache hit");
-                    return Ok(art);
-                }
-                Err(err) => warn!(?err, "kernel: cache read failed, continuing"),
+    tried.push(format!("cache {canonical}"));
+    if layout.lookup_ref(&canonical)?.is_some() {
+        match read_from_kernel_from_cache(layout, &canonical) {
+            Ok(art) => {
+                debug!(ref_name = %canonical, "FROM kernel: cache hit");
+                return Ok(art);
             }
-        }
-
-        if let Some(client) = registry {
-            tried.push(format!("registry {rref}"));
-            match try_kernel_registry(client, layout, rref, &release).await {
-                Ok(art) => {
-                    debug!(rref, "kernel: registry pull succeeded");
-                    return Ok(art);
-                }
-                Err(err) => warn!(?err, "kernel: registry pull failed, continuing"),
-            }
+            Err(err) => warn!(?err, "FROM kernel: cache read failed, continuing"),
         }
     }
 
-    Err(KernelResolveError::NotFound {
-        tried: if tried.is_empty() {
-            "(no --kernel-path, no --kernel-ref; upstream-fetch deferred to follow-up)".into()
-        } else {
-            tried.join(", ")
-        },
+    if let Some(client) = registry {
+        tried.push(format!("registry {canonical}"));
+        match try_from_kernel_registry(client, layout, &oci_ref).await {
+            Ok(art) => {
+                debug!(ref_name = %canonical, "FROM kernel: registry pull succeeded");
+                return Ok(art);
+            }
+            Err(err) => warn!(?err, "FROM kernel: registry pull failed, continuing"),
+        }
+    } else {
+        tried.push(format!("registry {canonical} (skipped — no client)"));
+    }
+
+    Err(FromKernelResolveError::NotFound {
+        tried: tried.join(", "),
     })
 }
 
-/// Split a `KERNEL <source>:<release>` reference into its two parts.
-///
-/// The release has any leading `v` stripped — `linux:v6.6.79` and
-/// `linux:6.6.79` produce the same `("linux", "6.6.79")` pair. The spec
-/// maps releases 1:1 to `torvalds/linux` git tags, which carry the `v`;
-/// the in-tarball `lib/modules/<release>/` directory name omits it; we
-/// normalise to the directory form so extraction matches without further
-/// fiddling.
-fn parse_kernel_reference(reference: &str) -> Result<(String, String), KernelResolveError> {
-    let (source, release) = reference
-        .split_once(':')
-        .ok_or_else(|| KernelResolveError::MalformedReference(reference.into()))?;
-    if source.is_empty() || release.is_empty() {
-        return Err(KernelResolveError::MalformedReference(reference.into()));
-    }
-    let release = release.strip_prefix('v').unwrap_or(release).to_string();
-    Ok((source.to_string(), release))
-}
-
-async fn try_kernel_registry(
+async fn try_from_kernel_registry(
     client: &RegistryClient,
     layout: &ImageLayout,
-    rref: &str,
-    release: &str,
-) -> Result<KernelArtifact, KernelResolveError> {
-    let reference: Reference =
-        rref.parse().map_err(
-            |e: oci_client::ParseError| KernelResolveError::MalformedRef {
-                ref_name: rref.into(),
-                detail: e.to_string(),
-            },
-        )?;
+    reference: &Reference,
+) -> Result<FromKernelArtifact, FromKernelResolveError> {
     client
-        .pull(&reference, &RegistryAuth::Anonymous, layout)
+        .pull(reference, &RegistryAuth::Anonymous, layout)
         .await?;
-    let mut art = read_kernel_from_cache(layout, &reference.whole(), release)?;
-    art.provenance = KernelProvenance::Registry(reference.whole());
+    let mut art = read_from_kernel_from_cache(layout, &reference.whole())?;
+    art.provenance = FromKernelProvenance::Registry(reference.whole());
     Ok(art)
 }
 
-fn read_kernel_from_cache(
+fn read_from_kernel_from_cache(
     layout: &ImageLayout,
     ref_name: &str,
-    release: &str,
-) -> Result<KernelArtifact, KernelResolveError> {
+) -> Result<FromKernelArtifact, FromKernelResolveError> {
     let profile = introspect(layout, ref_name)?;
     if profile.kind != L0Kind::Payload(Payload::Kernel) {
-        return Err(KernelResolveError::MalformedArtifact {
+        return Err(FromKernelResolveError::MalformedArtifact {
             ref_name: ref_name.into(),
             detail: format!(
                 "expected org.imagilux.umf.type=kernel, got {:?}",
@@ -737,27 +700,28 @@ fn read_kernel_from_cache(
     let entry =
         layout
             .lookup_ref(ref_name)?
-            .ok_or_else(|| KernelResolveError::MalformedArtifact {
+            .ok_or_else(|| FromKernelResolveError::MalformedArtifact {
                 ref_name: ref_name.into(),
                 detail: "ref vanished from layout during read".into(),
             })?;
     let manifest_bytes = layout.read_blob(&entry.digest)?;
     let manifest: oci_client::manifest::OciImageManifest = serde_json::from_slice(&manifest_bytes)?;
-    let layer = manifest
-        .layers
-        .first()
-        .ok_or_else(|| KernelResolveError::MalformedArtifact {
+    if manifest.layers.is_empty() {
+        return Err(FromKernelResolveError::MalformedArtifact {
             ref_name: ref_name.into(),
             detail: "no layers in manifest".into(),
-        })?;
-    let tarball_path = layout
-        .blob_path(&layer.digest)
-        .map_err(KernelResolveError::Registry)?;
+        });
+    }
+    let layers: Vec<PathBuf> = manifest
+        .layers
+        .iter()
+        .map(|l| layout.blob_path(&l.digest))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(FromKernelResolveError::Registry)?;
 
-    Ok(KernelArtifact {
-        tarball_path,
-        release: release.to_string(),
-        provenance: KernelProvenance::Cache(ref_name.into()),
+    Ok(FromKernelArtifact {
+        layers,
+        provenance: FromKernelProvenance::Cache(ref_name.into()),
         _scratch: None,
     })
 }
@@ -1011,103 +975,79 @@ mod tests {
         }
     }
 
-    // ── KERNEL resolver tests ──────────────────────────────────────────────
+    // ── FROM kernel resolver tests ─────────────────────────────────────────
 
     #[tokio::test]
-    async fn kernel_override_short_circuits_chain() {
+    async fn from_kernel_override_short_circuits_chain() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("init");
         let tarball = dir.path().join("custom-kernel.tar");
         fs::write(&tarball, b"fake-kernel-tarball").expect("seed");
 
-        let art = resolve_kernel("linux:6.6.79", None, &layout, Some(&tarball), None)
-            .await
-            .expect("resolve");
+        let art = resolve_from_kernel(
+            "imagilux/kernel-linux:7.0",
+            None,
+            &layout,
+            Some(&tarball),
+            None,
+        )
+        .await
+        .expect("resolve");
 
-        assert_eq!(art.tarball_path, tarball);
-        assert_eq!(art.release, "6.6.79");
-        assert_eq!(art.provenance, KernelProvenance::Override(tarball));
+        assert_eq!(art.layers, vec![tarball.clone()]);
+        assert_eq!(art.provenance, FromKernelProvenance::Override(tarball));
     }
 
     #[tokio::test]
-    async fn kernel_release_v_prefix_normalised() {
-        let dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(dir.path()).expect("init");
-        let tarball = dir.path().join("custom-kernel.tar");
-        fs::write(&tarball, b"x").expect("seed");
-
-        // `KERNEL linux:v6.6.79` should normalise to release "6.6.79" so the
-        // module-tree lookup at `<staging>/lib/modules/6.6.79/` works.
-        let art = resolve_kernel("linux:v6.6.79", None, &layout, Some(&tarball), None)
-            .await
-            .expect("resolve");
-        assert_eq!(art.release, "6.6.79");
-    }
-
-    #[tokio::test]
-    async fn kernel_override_missing_file_errors() {
+    async fn from_kernel_override_missing_file_errors() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("init");
         let missing = dir.path().join("nope.tar");
-        let err = resolve_kernel("linux:6.6.79", None, &layout, Some(&missing), None)
-            .await
-            .unwrap_err();
+        let err = resolve_from_kernel(
+            "imagilux/kernel-linux:7.0",
+            None,
+            &layout,
+            Some(&missing),
+            None,
+        )
+        .await
+        .unwrap_err();
         match err {
-            KernelResolveError::Io(io_err) => {
+            FromKernelResolveError::Io(io_err) => {
                 assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
             }
             other => panic!("expected Io NotFound, got {other:?}"),
         }
     }
 
-    #[test]
-    fn kernel_parse_reference_splits_source_release() {
-        assert_eq!(
-            parse_kernel_reference("linux:6.6.79").expect("parse"),
-            ("linux".to_string(), "6.6.79".to_string()),
-        );
-        assert_eq!(
-            parse_kernel_reference("linux:v6.6.79").expect("parse"),
-            ("linux".to_string(), "6.6.79".to_string()),
-        );
-    }
-
-    #[test]
-    fn kernel_parse_reference_rejects_malformed() {
-        let cases = ["", "linux", "linux:", ":6.6.79", ":"];
-        for c in cases {
-            match parse_kernel_reference(c) {
-                Err(KernelResolveError::MalformedReference(s)) => assert_eq!(s, c),
-                other => panic!("expected MalformedReference for {c:?}, got {other:?}"),
+    #[tokio::test]
+    async fn from_kernel_malformed_oci_ref_rejected() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let err = resolve_from_kernel("kernel::7.0", None, &layout, None, None)
+            .await
+            .unwrap_err();
+        match err {
+            FromKernelResolveError::MalformedRef { ref_name, .. } => {
+                assert_eq!(ref_name, "kernel::7.0");
             }
+            other => panic!("expected MalformedRef, got {other:?}"),
         }
     }
 
     #[tokio::test]
-    async fn kernel_unsupported_source_errors() {
+    async fn from_kernel_chain_exhausted_when_only_cache_lookups_supplied() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("init");
-        let err = resolve_kernel("freebsd:14.0", None, &layout, None, None)
+        let err = resolve_from_kernel("imagilux/kernel-linux:7.0", None, &layout, None, None)
             .await
             .unwrap_err();
         match err {
-            KernelResolveError::UnsupportedSource(s) => assert_eq!(s, "freebsd"),
-            other => panic!("expected UnsupportedSource, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn kernel_chain_exhausted_when_no_inputs() {
-        let dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(dir.path()).expect("init");
-        let err = resolve_kernel("linux:6.6.79", None, &layout, None, None)
-            .await
-            .unwrap_err();
-        match err {
-            KernelResolveError::NotFound { tried } => {
+            FromKernelResolveError::NotFound { tried } => {
+                assert!(tried.contains("cache"), "expected cache attempt: {tried:?}");
                 assert!(
-                    tried.contains("upstream-fetch deferred"),
-                    "tried message should explain why: {tried}",
+                    tried.contains("registry"),
+                    "expected registry attempt: {tried:?}",
                 );
             }
             other => panic!("expected NotFound, got {other:?}"),

@@ -4,8 +4,9 @@
 //! artifacts):
 //!
 //! * `umf parse` — exercises the full lexer + grammar + validation pipeline
-//!   and renders diagnostics via ariadne. `--format=json` emits the AST as
-//!   JSON for tooling.
+//!   and renders diagnostics via ariadne. Default output is a human-readable
+//!   table summary (see [`render`]); `--format=json` emits the AST as JSON
+//!   for tooling; `--format=debug` emits the Rust `Debug` representation.
 //! * `umf build` — end-to-end build for the container target. Parses the
 //!   source, hands the AST to `umf_builder::stage::build_multi_stage`, leaves
 //!   the resulting image both in the OCI layout under the supplied tag and in
@@ -36,7 +37,9 @@ use umf_builder::stage::{
     BuildError, BuilderOptions, SecretInput, SecretSource, build_multi_stage,
 };
 use umf_core::architecture::Architecture;
-use umf_core::ast::{Ast, FromSource};
+use umf_core::ast::{Ast, Directive, FromSource};
+
+mod render;
 
 /// Universal Machine Format command-line interface.
 #[derive(Debug, Parser)]
@@ -57,13 +60,18 @@ enum Command {
         /// Path to a `.umf` source file.
         path: PathBuf,
         /// Output format for the parsed AST.
-        #[arg(long, value_enum, default_value_t = ParseFormat::Pretty)]
+        ///
+        /// `table` (default): human-readable column summary, one row per
+        /// directive. `json`: machine-readable AST including spans, for
+        /// tooling. `debug`: Rust `Debug` representation — verbose, mostly
+        /// useful when debugging the parser itself.
+        #[arg(long, value_enum, default_value_t = ParseFormat::Table)]
         format: ParseFormat,
     },
     /// Build a UMF source file into an OCI artifact (container target) or a
     /// sparse disk image (VM target). The target is inferred from the source:
-    /// `FROM scratch` + a boot chain selects the VM target; any other `FROM`
-    /// selects the container target.
+    /// presence of `FIRMWARE` selects the VM target (FROM resolves to a kernel
+    /// artifact); absence selects the container target (FROM is a base image).
     Build {
         /// Path to a `.umf` source file.
         path: PathBuf,
@@ -123,19 +131,18 @@ enum Command {
         /// the resolver will try to pull when no override is given.
         #[arg(long, value_name = "REF")]
         rootfs_ref: Option<String>,
-        /// VM target: explicit path to a kernel tarball (gzipped or plain),
-        /// short-circuiting the KERNEL resolver chain. The tarball must
-        /// carry `boot/vmlinuz-<release>` + `lib/modules/<release>/`.
-        #[arg(long, value_name = "PATH")]
-        kernel_path: Option<PathBuf>,
-        /// VM target: OCI reference to a kernel artifact (`type=kernel`)
-        /// the resolver will try to pull when no override is given.
-        #[arg(long, value_name = "REF")]
-        kernel_ref: Option<String>,
-        /// VM target: persist the unpacked ROOTFS+KERNEL staging tree at
-        /// this path after the build finishes (otherwise it's dropped
-        /// with the tempdir). Mostly a debugging aid until #17 lands the
-        /// on-disk ROOTFS partition.
+        /// Hidden test seam: explicit path to a kernel tarball for the
+        /// FROM resolver. Not exposed in `--help`. Sovereign builds will
+        /// use the registry-URL replacement mechanism instead.
+        #[arg(long, value_name = "PATH", hide = true)]
+        from_kernel_path: Option<PathBuf>,
+        /// Hidden test seam: OCI ref to pull as the FROM kernel artifact.
+        /// Not exposed in `--help`.
+        #[arg(long, value_name = "REF", hide = true)]
+        from_kernel_ref: Option<String>,
+        /// VM target: persist the unpacked staging tree at this path after
+        /// the build finishes (otherwise it's dropped with the tempdir).
+        /// Debugging aid.
         #[arg(long, value_name = "PATH")]
         staging_keep: Option<PathBuf>,
     },
@@ -156,10 +163,12 @@ enum Command {
 /// AST output format for `umf parse`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum ParseFormat {
-    /// Pretty-printed Rust `Debug` representation (default; human-friendly).
-    Pretty,
+    /// Human-readable table summary (default).
+    Table,
     /// JSON representation (machine-friendly; for tooling and IDEs).
     Json,
+    /// Rust `Debug` representation (verbose; mostly for debugging the parser).
+    Debug,
 }
 
 fn main() -> ExitCode {
@@ -185,8 +194,8 @@ fn main() -> ExitCode {
             esp_size,
             rootfs_tarball,
             rootfs_ref,
-            kernel_path,
-            kernel_ref,
+            from_kernel_path,
+            from_kernel_ref,
             staging_keep,
         } => match run_build(BuildArgs {
             path: &path,
@@ -203,8 +212,8 @@ fn main() -> ExitCode {
             esp_size,
             rootfs_tarball: rootfs_tarball.as_deref(),
             rootfs_ref: rootfs_ref.as_deref(),
-            kernel_path: kernel_path.as_deref(),
-            kernel_ref: kernel_ref.as_deref(),
+            from_kernel_path: from_kernel_path.as_deref(),
+            from_kernel_ref: from_kernel_ref.as_deref(),
             staging_keep: staging_keep.as_deref(),
         }) {
             Ok(()) => ExitCode::SUCCESS,
@@ -229,8 +238,8 @@ fn run_parse(path: &Path, format: ParseFormat) -> ExitCode {
     let source_name = path.display().to_string();
     match umf_parser::parse(&source) {
         Ok(ast) => match format {
-            ParseFormat::Pretty => {
-                println!("{ast:#?}");
+            ParseFormat::Table => {
+                print!("{}", render::render_ast(&ast, path));
                 ExitCode::SUCCESS
             }
             ParseFormat::Json => match serde_json::to_string_pretty(&ast) {
@@ -243,6 +252,10 @@ fn run_parse(path: &Path, format: ParseFormat) -> ExitCode {
                     ExitCode::FAILURE
                 }
             },
+            ParseFormat::Debug => {
+                println!("{ast:#?}");
+                ExitCode::SUCCESS
+            }
         },
         Err(diagnostics) => {
             let mut stderr = std::io::stderr().lock();
@@ -383,7 +396,7 @@ enum CliBuildError {
     LayoutDir(String),
     #[error("--tag is required for container builds (got `FROM {0}`)")]
     MissingContainerTag(String),
-    #[error("--disk-out is required for VM builds (FROM scratch)")]
+    #[error("--disk-out is required for VM builds (FIRMWARE present)")]
     MissingDiskOut,
     #[error("--push is only meaningful for container builds")]
     PushOnVm,
@@ -405,8 +418,8 @@ enum CliBuildError {
     Io(#[from] std::io::Error),
 }
 
-/// Bundled `umf build` flags. Threaded through `run_build` to avoid an
-/// 11-argument function signature.
+/// Bundled `umf build` flags. Threaded through `run_build` to avoid a
+/// many-argument function signature.
 struct BuildArgs<'a> {
     path: &'a Path,
     tag: Option<&'a str>,
@@ -422,8 +435,8 @@ struct BuildArgs<'a> {
     esp_size: Option<u64>,
     rootfs_tarball: Option<&'a Path>,
     rootfs_ref: Option<&'a str>,
-    kernel_path: Option<&'a Path>,
-    kernel_ref: Option<&'a str>,
+    from_kernel_path: Option<&'a Path>,
+    from_kernel_ref: Option<&'a str>,
     staging_keep: Option<&'a Path>,
 }
 
@@ -481,10 +494,12 @@ fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
 }
 
 fn is_vm_build(ast: &Ast) -> bool {
-    ast.stages
-        .first()
-        .map(|s| matches!(s.from.source, FromSource::Scratch))
-        .unwrap_or(false)
+    // VM intent is signalled by the presence of FIRMWARE.
+    ast.stages.first().is_some_and(|s| {
+        s.directives
+            .iter()
+            .any(|d| matches!(d, Directive::Firmware(_)))
+    })
 }
 
 fn run_container_build(
@@ -603,30 +618,27 @@ fn run_vm_build(
     if let Some(r) = args.rootfs_ref {
         options.rootfs_registry_ref = Some(r.to_string());
     }
-    if let Some(p) = args.kernel_path {
-        options.kernel_path_override = Some(p.to_path_buf());
+    if let Some(p) = args.from_kernel_path {
+        options.from_kernel_path_override = Some(p.to_path_buf());
     }
-    if let Some(r) = args.kernel_ref {
-        options.kernel_registry_ref = Some(r.to_string());
+    if let Some(r) = args.from_kernel_ref {
+        options.from_kernel_registry_ref = Some(r.to_string());
     }
     if let Some(p) = args.staging_keep {
         options.staging_keep_path = Some(p.to_path_buf());
     }
-    // Thread detected QEMU + KVM through so VM RUN steps know how to
-    // spawn the micro-VM. The host-requirements preflight has already
-    // confirmed they're present when RUNs are involved. Detection is
-    // scoped to the target architecture so cross-arch builds pick up
-    // `qemu-system-aarch64` rather than `qemu-system-x86_64`.
     options.architecture = architecture;
     let detected = detect_all_for(architecture);
     options.qemu_path = detected.qemu_path.clone();
     options.kvm_available = detected.kvm_status.is_accessible();
 
     // Spin up a registry client whenever any registry-shaped lookup is
-    // configured, so the resolvers can pull on demand.
-    let registry =
-        (args.bootloader_ref.is_some() || args.rootfs_ref.is_some() || args.kernel_ref.is_some())
-            .then(RegistryClient::new);
+    // configured. The FROM kernel resolver will use this for the OCI pull
+    // unless `--from-kernel-path` short-circuits it.
+    let registry = (args.bootloader_ref.is_some()
+        || args.rootfs_ref.is_some()
+        || args.from_kernel_ref.is_some())
+    .then(RegistryClient::new);
 
     info!(disk = %disk_out.display(), "building VM disk image");
     let out = rt.block_on(build_vm(ast, layout, registry.as_ref(), disk_out, &options))?;
@@ -641,10 +653,10 @@ fn run_vm_build(
         .as_ref()
         .map(|s| format!("{s:?}"))
         .unwrap_or_else(|| "<none>".to_string());
-    let kernel_descr = match (out.kernel_source.as_ref(), out.kernel_layout.as_ref()) {
-        (Some(src), Some(layout)) => format!("{src:?} (release {})", layout.release),
-        _ => "<none>".to_string(),
-    };
+    let kernel_descr = format!(
+        "{:?} (release {})",
+        out.kernel_source, out.kernel_layout.release
+    );
     let staging_descr = out
         .staging_path
         .as_ref()

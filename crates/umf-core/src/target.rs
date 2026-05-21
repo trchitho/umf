@@ -7,11 +7,14 @@
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Target {
-    /// Bootable VM disk image (UEFI + GPT/ESP).
+    /// Bootable VM disk image (UEFI + GPT/ESP). FIRMWARE present, ENTRYPOINT
+    /// selects an init system (`systemd` or `openrc`).
     Vm,
-    /// `bootc`-shaped OCI image (kernel + initrd baked in, boots as an OCI container).
+    /// `bootc`-shaped OCI image (kernel + rootfs + init baked in, boots as an
+    /// OCI container — host supplies firmware and bootloader).
     Bootc,
-    /// Unikernel — `ENTRYPOINT binary` selects no init system.
+    /// Unikernel — binary executes as PID 1, no init system, no initramfs.
+    /// FIRMWARE present, ENTRYPOINT is a binary path.
     Unikernel,
     /// OCI container — the degenerate case (no boot chain).
     Container,

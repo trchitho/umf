@@ -6,10 +6,18 @@ expression: text
   "stages": [
     {
       "from": {
-        "source": "Scratch",
+        "source": {
+          "Reference": {
+            "value": "imagilux/kernel-linux:7.0",
+            "span": {
+              "start": 5,
+              "end": 30
+            }
+          }
+        },
         "span": {
           "start": 0,
-          "end": 12
+          "end": 30
         }
       },
       "name": null,
@@ -18,8 +26,8 @@ expression: text
           "Firmware": {
             "kind": "Uefi",
             "span": {
-              "start": 13,
-              "end": 26
+              "start": 31,
+              "end": 44
             }
           }
         },
@@ -27,8 +35,8 @@ expression: text
           "Bootloader": {
             "kind": "SystemdBoot",
             "span": {
-              "start": 27,
-              "end": 50
+              "start": 45,
+              "end": 68
             }
           }
         },
@@ -38,40 +46,14 @@ expression: text
               "Reference": {
                 "value": "debian:bookworm",
                 "span": {
-                  "start": 58,
-                  "end": 73
-                }
-              }
-            },
-            "span": {
-              "start": 51,
-              "end": 73
-            }
-          }
-        },
-        {
-          "Kernel": {
-            "source": {
-              "Reference": {
-                "value": "linux:v7.0",
-                "span": {
-                  "start": 81,
+                  "start": 76,
                   "end": 91
                 }
               }
             },
             "span": {
-              "start": 74,
+              "start": 69,
               "end": 91
-            }
-          }
-        },
-        {
-          "Initrd": {
-            "generator": "Auto",
-            "span": {
-              "start": 92,
-              "end": 103
             }
           }
         },
@@ -79,8 +61,8 @@ expression: text
           "Entrypoint": {
             "init": "Systemd",
             "span": {
-              "start": 104,
-              "end": 122
+              "start": 92,
+              "end": 110
             }
           }
         },
@@ -89,20 +71,20 @@ expression: text
             "key": {
               "value": "org.imagilux.umf.author",
               "span": {
-                "start": 130,
-                "end": 153
+                "start": 118,
+                "end": 141
               }
             },
             "value": {
               "value": "test",
               "span": {
-                "start": 154,
-                "end": 158
+                "start": 142,
+                "end": 146
               }
             },
             "span": {
-              "start": 124,
-              "end": 158
+              "start": 112,
+              "end": 146
             }
           }
         },
@@ -111,8 +93,8 @@ expression: text
             "port": 80,
             "protocol": "Tcp",
             "span": {
-              "start": 160,
-              "end": 173
+              "start": 148,
+              "end": 161
             }
           }
         },
@@ -121,8 +103,8 @@ expression: text
             "port": 443,
             "protocol": "Tcp",
             "span": {
-              "start": 174,
-              "end": 188
+              "start": 162,
+              "end": 176
             }
           }
         },
@@ -131,13 +113,13 @@ expression: text
             "hostname": {
               "value": "webserver",
               "span": {
-                "start": 198,
-                "end": 207
+                "start": 186,
+                "end": 195
               }
             },
             "span": {
-              "start": 189,
-              "end": 207
+              "start": 177,
+              "end": 195
             }
           }
         },
@@ -146,20 +128,20 @@ expression: text
             "timezone": {
               "value": "Europe/Paris",
               "span": {
-                "start": 217,
-                "end": 229
+                "start": 205,
+                "end": 217
               }
             },
             "span": {
-              "start": 208,
-              "end": 229
+              "start": 196,
+              "end": 217
             }
           }
         }
       ],
       "span": {
         "start": 0,
-        "end": 230
+        "end": 218
       }
     }
   ]

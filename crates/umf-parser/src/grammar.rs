@@ -26,9 +26,8 @@
 use umf_core::ast::{
     Add, Arg, Ast, Bootloader, BootloaderKind, Directive, Disable, Enable, Entrypoint,
     EntrypointInit, Env, Expose, ExposeProtocol, Firmware, FirmwareKind, FromArg, FromSource,
-    Hostname, Initrd, InitrdGenerator, Kernel, KernelSource, Label, Locale, Rootfs, RootfsSource,
-    Run, RunCommand, RunMount, RunMountKind, Shell, ShellKind, Span, Spanned, Stage, Timezone,
-    User, Workdir,
+    Hostname, Label, Locale, Rootfs, RootfsSource, Run, RunCommand, RunMount, RunMountKind, Shell,
+    ShellKind, Span, Spanned, Stage, Timezone, User, Workdir,
 };
 
 use crate::diagnostics::{Annotation, Diagnostic};
@@ -205,8 +204,6 @@ impl<'a> Parser<'a> {
             Keyword::Firmware => self.parse_firmware(start),
             Keyword::Bootloader => self.parse_bootloader(start),
             Keyword::Rootfs => self.parse_rootfs(start),
-            Keyword::Kernel => self.parse_kernel(start),
-            Keyword::Initrd => self.parse_initrd(start),
             Keyword::Shell => self.parse_shell(start),
             Keyword::User => self.parse_user(start),
             Keyword::Workdir => self.parse_workdir(start),
@@ -345,45 +342,6 @@ impl<'a> Parser<'a> {
         self.expect_newline_after("ROOTFS");
         Some(Directive::Rootfs(Rootfs {
             source,
-            span: Span::new(start, span.end),
-        }))
-    }
-
-    fn parse_kernel(&mut self, start: usize) -> Option<Directive> {
-        let (text, span) = self.expect_ident_arg("KERNEL")?;
-        let source = if text == "none" {
-            KernelSource::None
-        } else {
-            KernelSource::Reference(Spanned::new(text, span))
-        };
-        self.expect_newline_after("KERNEL");
-        Some(Directive::Kernel(Kernel {
-            source,
-            span: Span::new(start, span.end),
-        }))
-    }
-
-    fn parse_initrd(&mut self, start: usize) -> Option<Directive> {
-        let (text, span) = self.expect_ident_arg("INITRD")?;
-        let generator = match text.as_str() {
-            "auto" => InitrdGenerator::Auto,
-            "dracut" => InitrdGenerator::Dracut,
-            "mkinitramfs" => InitrdGenerator::Mkinitramfs,
-            "none" => InitrdGenerator::None,
-            other => {
-                self.errors.push(Diagnostic::error(
-                    format!("unknown INITRD value `{other}`"),
-                    Annotation::new(
-                        span,
-                        "INITRD accepts `auto`, `dracut`, `mkinitramfs`, or `none`",
-                    ),
-                ));
-                return None;
-            }
-        };
-        self.expect_newline_after("INITRD");
-        Some(Directive::Initrd(Initrd {
-            generator,
             span: Span::new(start, span.end),
         }))
     }
@@ -573,28 +531,150 @@ impl<'a> Parser<'a> {
     // ----- runtime-config directives -----
 
     fn parse_entrypoint(&mut self, start: usize) -> Option<Directive> {
-        let (text, span) = self.expect_ident_arg("ENTRYPOINT")?;
-        let init = match text.as_str() {
-            "systemd" => EntrypointInit::Systemd,
-            "openrc" => EntrypointInit::OpenRc,
-            "binary" => EntrypointInit::Binary,
-            "none" => EntrypointInit::None,
-            other => {
+        // Polymorphic per spec v0.3: keyword (systemd/openrc/none), shell-form
+        // path starting with `/`, or JSON-array exec form `["argv0", ...]`.
+        let first_kind = match self.peek_kind() {
+            None | Some(TokenKind::Newline) => {
+                let span = self.current_or_eof_span();
+                self.errors.push(
+                    Diagnostic::error(
+                        "expected argument after ENTRYPOINT",
+                        Annotation::new(span, "ENTRYPOINT requires a value"),
+                    )
+                    .with_hint(
+                        "accepted: `systemd` | `openrc` | `none` | `/path/to/bin [args]` | `[\"argv0\", ...]`",
+                    ),
+                );
+                return None;
+            }
+            Some(k) => k.clone(),
+        };
+
+        let (init, end) = match first_kind {
+            TokenKind::Punct(Punct::LBracket) => self.parse_entrypoint_exec()?,
+            TokenKind::Ident(s) if s.starts_with('/') => self.parse_entrypoint_shell_path(),
+            TokenKind::Ident(s) => {
+                let tok = self.advance()?;
+                let init = match s.as_str() {
+                    "systemd" => EntrypointInit::Systemd,
+                    "openrc" => EntrypointInit::OpenRc,
+                    "none" => EntrypointInit::None,
+                    other => {
+                        self.errors.push(
+                            Diagnostic::error(
+                                format!("unknown ENTRYPOINT value `{other}`"),
+                                Annotation::new(
+                                    tok.span,
+                                    "ENTRYPOINT keyword must be `systemd`, `openrc`, or `none`",
+                                ),
+                            )
+                            .with_hint(
+                                "to run a binary as PID 1, use a leading `/` (e.g. `ENTRYPOINT /myapp`) or exec form `ENTRYPOINT [\"/myapp\", ...]`",
+                            ),
+                        );
+                        return None;
+                    }
+                };
+                (init, tok.span.end)
+            }
+            _ => {
+                let tok = self.advance()?;
                 self.errors.push(Diagnostic::error(
-                    format!("unknown ENTRYPOINT value `{other}`"),
+                    "expected ENTRYPOINT argument",
                     Annotation::new(
-                        span,
-                        "ENTRYPOINT accepts `systemd`, `openrc`, `binary`, or `none`",
+                        tok.span,
+                        "expected `systemd`/`openrc`/`none`, a `/path`, or exec form",
                     ),
                 ));
                 return None;
             }
         };
+
         self.expect_newline_after("ENTRYPOINT");
         Some(Directive::Entrypoint(Entrypoint {
             init,
-            span: Span::new(start, span.end),
+            span: Span::new(start, end),
         }))
+    }
+
+    /// Shell-form ENTRYPOINT: a leading `/path` plus optional args. Slurps the
+    /// rest of the logical line as a single command string, like `RUN`.
+    fn parse_entrypoint_shell_path(&mut self) -> (EntrypointInit, usize) {
+        // Caller has already established that peek is an Ident starting with `/`.
+        // We slurp from the current token's start to the line terminator.
+        let cmd_start = self
+            .peek()
+            .map(|t| t.span.start)
+            .unwrap_or_else(|| self.eof_span().start);
+        let mut cmd_end = cmd_start;
+        while let Some(tok) = self.peek() {
+            if matches!(tok.kind, TokenKind::Newline) {
+                break;
+            }
+            cmd_end = tok.span.end;
+            self.advance();
+        }
+        let raw = self.source[cmd_start..cmd_end].to_string();
+        (
+            EntrypointInit::Path(Spanned::new(raw, Span::new(cmd_start, cmd_end))),
+            cmd_end,
+        )
+    }
+
+    /// Exec-form ENTRYPOINT: `["argv0", "argv1", ...]`. Caller has already
+    /// confirmed the next token is `[`. Returns the argv vector and the span
+    /// end after the closing `]`.
+    fn parse_entrypoint_exec(&mut self) -> Option<(EntrypointInit, usize)> {
+        let lbracket = self.advance()?; // consume `[`
+        let mut argv: Vec<Spanned<String>> = Vec::new();
+
+        // An immediate `]` is an error — empty argv is meaningless.
+        if matches!(self.peek_kind(), Some(TokenKind::Punct(Punct::RBracket))) {
+            let tok = self.advance()?;
+            self.errors.push(Diagnostic::error(
+                "ENTRYPOINT exec form requires at least one argument",
+                Annotation::new(
+                    Span::new(lbracket.span.start, tok.span.end),
+                    "expected a quoted string before `]`",
+                ),
+            ));
+            return None;
+        }
+
+        let end = loop {
+            let tok = self.advance_or_err(
+                "expected string in ENTRYPOINT exec form",
+                "ENTRYPOINT exec form: [\"argv0\", \"argv1\", ...]",
+            )?;
+            match tok.kind {
+                TokenKind::String(s) => argv.push(Spanned::new(s, tok.span)),
+                _ => {
+                    self.errors.push(Diagnostic::error(
+                        "expected quoted string in ENTRYPOINT exec form",
+                        Annotation::new(tok.span, "each argv entry must be a quoted string"),
+                    ));
+                    return None;
+                }
+            }
+
+            let sep = self.advance_or_err(
+                "expected `,` or `]` in ENTRYPOINT exec form",
+                "ENTRYPOINT exec form: [\"argv0\", \"argv1\", ...]",
+            )?;
+            match sep.kind {
+                TokenKind::Punct(Punct::Comma) => continue,
+                TokenKind::Punct(Punct::RBracket) => break sep.span.end,
+                _ => {
+                    self.errors.push(Diagnostic::error(
+                        "expected `,` or `]` in ENTRYPOINT exec form",
+                        Annotation::new(sep.span, "unexpected token here"),
+                    ));
+                    return None;
+                }
+            }
+        };
+
+        Some((EntrypointInit::Exec(argv), end))
     }
 
     fn parse_expose(&mut self, start: usize) -> Option<Directive> {

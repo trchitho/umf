@@ -204,10 +204,22 @@ fn emit_directive(
             use umf_core::ast::EntrypointInit;
             match &ep.init {
                 EntrypointInit::None => { /* container runtime supplies PID 1 */ }
-                EntrypointInit::Systemd | EntrypointInit::OpenRc | EntrypointInit::Binary => {
+                EntrypointInit::Path(s) => {
+                    // Shell form ENTRYPOINT /path [args...] — Dockerfile shell form.
+                    out.push_str(&format!("ENTRYPOINT {}\n", s.value));
+                }
+                EntrypointInit::Exec(argv) => {
+                    let joined = argv
+                        .iter()
+                        .map(|a| format!("\"{}\"", a.value.replace('"', "\\\"")))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    out.push_str(&format!("ENTRYPOINT [{joined}]\n"));
+                }
+                EntrypointInit::Systemd | EntrypointInit::OpenRc => {
                     return Err(BuildError::UnsupportedDirective {
-                        directive: "ENTRYPOINT systemd/openrc/binary",
-                        hint: "container target uses runtime-supplied PID 1; use ENTRYPOINT none",
+                        directive: "ENTRYPOINT systemd/openrc",
+                        hint: "init systems only apply to VM/bootc targets — container target accepts a binary path, exec form, or `none`",
                     });
                 }
             }
@@ -252,35 +264,24 @@ fn emit_directive(
                 quote_dockerfile(&t.timezone.value)
             ));
         }
-        // Boot-chain directives are Round 3+ only.
+        // Boot-chain directives apply only to VM/bootc targets, not the
+        // container-target translation handled here.
         Directive::Firmware(_) => {
             return Err(BuildError::UnsupportedDirective {
                 directive: "FIRMWARE",
-                hint: "boot-chain directives require FROM scratch (VM target — Round 3)",
+                hint: "FIRMWARE marks VM intent — not valid in the container target",
             });
         }
         Directive::Bootloader(_) => {
             return Err(BuildError::UnsupportedDirective {
                 directive: "BOOTLOADER",
-                hint: "boot-chain directives require FROM scratch (VM target — Round 3)",
+                hint: "BOOTLOADER is VM-only — not valid in the container target",
             });
         }
         Directive::Rootfs(_) => {
             return Err(BuildError::UnsupportedDirective {
                 directive: "ROOTFS",
-                hint: "boot-chain directives require FROM scratch (VM target — Round 3)",
-            });
-        }
-        Directive::Kernel(_) => {
-            return Err(BuildError::UnsupportedDirective {
-                directive: "KERNEL",
-                hint: "boot-chain directives require FROM scratch (VM target — Round 3)",
-            });
-        }
-        Directive::Initrd(_) => {
-            return Err(BuildError::UnsupportedDirective {
-                directive: "INITRD",
-                hint: "boot-chain directives require FROM scratch (VM target — Round 3)",
+                hint: "container target consumes the rootfs via FROM, not the ROOTFS directive",
             });
         }
     }

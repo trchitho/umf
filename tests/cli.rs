@@ -76,12 +76,14 @@ fn doctor_with_file_scopes_to_that_build() {
 
 #[test]
 fn parse_minimal_succeeds() {
+    // Default format is the table summary: stage heading, FROM row, etc.
     umf()
         .args(["parse", fixture("minimal.umf").to_str().unwrap()])
         .assert()
         .success()
-        .stdout(contains("Ast"))
-        .stdout(contains("Scratch"));
+        .stdout(contains("Stage 1"))
+        .stdout(contains("FROM"))
+        .stdout(contains("scratch"));
 }
 
 #[test]
@@ -100,7 +102,9 @@ fn parse_unknown_directive_fails() {
 }
 
 #[test]
-fn parse_firmware_on_image_fails_with_diagnostic() {
+fn parse_firmware_on_scratch_fails_with_diagnostic() {
+    // VM intent (FIRMWARE) requires FROM to resolve to a kernel artifact.
+    // `FROM scratch + FIRMWARE` is rejected at parse time by the validator.
     umf()
         .args([
             "parse",
@@ -108,7 +112,9 @@ fn parse_firmware_on_image_fails_with_diagnostic() {
         ])
         .assert()
         .failure()
-        .stderr(contains("FIRMWARE requires `FROM scratch`"));
+        .stderr(contains(
+            "VM build requires FROM to resolve to a kernel artifact",
+        ));
 }
 
 #[test]
@@ -223,41 +229,13 @@ fn build_vm_rejects_push_flag() {
         .stderr(contains("--push"));
 }
 
-#[test]
-fn build_vm_with_kernel_override_succeeds() {
-    // Verifies --kernel-path short-circuits the resolver chain, the
-    // KERNEL directive is no longer rejected as DirectiveNotWired, and
-    // the staging tree carries both rootfs and kernel content after the
-    // build.
-    let scratch = tempfile::tempdir().expect("scratch tempdir");
-    let efi = scratch.path().join("fake.efi");
-    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
-    bytes.extend_from_slice(&[0u8; 252]);
-    std::fs::write(&efi, &bytes).expect("seed efi");
-
-    // Synthetic rootfs tarball (etc/os-release only).
-    let mut rootfs_tar = Vec::new();
+/// Build a kernel-shaped tarball for the VM CLI tests below. Same shape as
+/// the unit test helper in `umf-builder::disk::tests` — `boot/vmlinuz-<r>`
+/// plus a single module under `lib/modules/<r>/`.
+fn synthetic_kernel_tarball(release: &str) -> Vec<u8> {
+    let mut bytes = Vec::new();
     {
-        let mut builder = tar::Builder::new(&mut rootfs_tar);
-        builder.mode(tar::HeaderMode::Deterministic);
-        let payload = b"NAME=\"Alpine Linux\"\n";
-        let mut header = tar::Header::new_gnu();
-        header.set_size(payload.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "etc/os-release", &payload[..])
-            .expect("append");
-        builder.finish().expect("finish");
-    }
-    let rootfs_path = scratch.path().join("rootfs.tar");
-    std::fs::write(&rootfs_path, &rootfs_tar).expect("seed rootfs");
-
-    // Synthetic kernel tarball: boot/vmlinuz-6.6.79 + lib/modules/6.6.79/.
-    let release = "6.6.79";
-    let mut kernel_tar = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut kernel_tar);
+        let mut builder = tar::Builder::new(&mut bytes);
         builder.mode(tar::HeaderMode::Deterministic);
 
         let vmlinuz = b"fake-kernel";
@@ -283,8 +261,45 @@ fn build_vm_with_kernel_override_succeeds() {
             .expect("append module");
         builder.finish().expect("finish");
     }
+    bytes
+}
+
+#[test]
+fn build_vm_with_from_kernel_override_succeeds() {
+    // FROM is the kernel artifact under the v0.3 spec. The hidden
+    // `--from-kernel-path` flag is a test seam that short-circuits the
+    // OCI resolver so the test runs offline. Verifies the staging tree
+    // carries both rootfs and kernel content layered correctly.
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let efi = scratch.path().join("fake.efi");
+    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
+    bytes.extend_from_slice(&[0u8; 252]);
+    std::fs::write(&efi, &bytes).expect("seed efi");
+
+    // Synthetic rootfs tarball with busybox (initramfs generator needs it
+    // when ENTRYPOINT selects an init system).
+    let mut rootfs_tar = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut rootfs_tar);
+        builder.mode(tar::HeaderMode::Deterministic);
+        for (path, payload) in [
+            ("etc/os-release", &b"NAME=\"Alpine Linux\"\n"[..]),
+            ("bin/busybox", &b"#fake-busybox-ELF"[..]),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(payload.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            builder.append_data(&mut h, path, payload).expect("append");
+        }
+        builder.finish().expect("finish");
+    }
+    let rootfs_path = scratch.path().join("rootfs.tar");
+    std::fs::write(&rootfs_path, &rootfs_tar).expect("seed rootfs");
+
+    let release = "6.6.79";
     let kernel_path = scratch.path().join("kernel.tar");
-    std::fs::write(&kernel_path, &kernel_tar).expect("seed kernel");
+    std::fs::write(&kernel_path, synthetic_kernel_tarball(release)).expect("seed kernel");
 
     let disk_out = scratch.path().join("vm.img");
     let layout_dir = scratch.path().join("layout");
@@ -299,7 +314,7 @@ fn build_vm_with_kernel_override_succeeds() {
             efi.to_str().unwrap(),
             "--rootfs-tarball",
             rootfs_path.to_str().unwrap(),
-            "--kernel-path",
+            "--from-kernel-path",
             kernel_path.to_str().unwrap(),
             "--staging-keep",
             staging_keep.to_str().unwrap(),
@@ -310,17 +325,18 @@ fn build_vm_with_kernel_override_succeeds() {
         .assert()
         .success()
         .stdout(contains("kernel: Override"))
-        .stdout(contains("release 6.6.79"));
+        .stdout(contains(format!("release {release}")));
 
-    // Staging carries rootfs + kernel files layered.
     assert!(staging_keep.join("etc/os-release").is_file());
     assert!(
-        staging_keep.join("boot/vmlinuz-6.6.79").is_file(),
+        staging_keep
+            .join(format!("boot/vmlinuz-{release}"))
+            .is_file(),
         "missing vmlinuz in staging",
     );
     assert!(
         staging_keep
-            .join("lib/modules/6.6.79/kernel/fs/ext4.ko")
+            .join(format!("lib/modules/{release}/kernel/fs/ext4.ko"))
             .is_file(),
         "missing kernel module in staging",
     );
@@ -328,32 +344,36 @@ fn build_vm_with_kernel_override_succeeds() {
 
 #[test]
 fn build_vm_with_rootfs_override_succeeds() {
-    // Verifies the --rootfs-tarball flag short-circuits the resolver chain,
-    // the ROOTFS directive is no longer rejected as `DirectiveNotWired`,
-    // and the staging tree is persisted when --staging-keep is set.
+    // Verifies the --rootfs-tarball flag short-circuits the rootfs resolver
+    // and the staging tree is persisted when --staging-keep is set. The
+    // FROM kernel resolution uses the hidden --from-kernel-path flag.
     let scratch = tempfile::tempdir().expect("scratch tempdir");
     let efi = scratch.path().join("fake.efi");
     let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
     bytes.extend_from_slice(&[0u8; 252]);
     std::fs::write(&efi, &bytes).expect("seed efi");
 
-    // Synthetic rootfs tarball (just /etc/os-release).
     let mut tar_bytes = Vec::new();
     {
         let mut builder = tar::Builder::new(&mut tar_bytes);
         builder.mode(tar::HeaderMode::Deterministic);
-        let payload = b"NAME=\"Alpine Linux\"\n";
-        let mut header = tar::Header::new_gnu();
-        header.set_size(payload.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, "etc/os-release", &payload[..])
-            .expect("append");
+        for (path, payload) in [
+            ("etc/os-release", &b"NAME=\"Alpine Linux\"\n"[..]),
+            ("bin/busybox", &b"#fake-busybox-ELF"[..]),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(payload.len() as u64);
+            h.set_mode(0o755);
+            h.set_cksum();
+            builder.append_data(&mut h, path, payload).expect("append");
+        }
         builder.finish().expect("finish");
     }
     let rootfs_tar = scratch.path().join("rootfs.tar");
     std::fs::write(&rootfs_tar, &tar_bytes).expect("seed tarball");
+
+    let kernel_tar = scratch.path().join("kernel.tar");
+    std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
 
     let disk_out = scratch.path().join("vm.img");
     let layout_dir = scratch.path().join("layout");
@@ -368,6 +388,8 @@ fn build_vm_with_rootfs_override_succeeds() {
             efi.to_str().unwrap(),
             "--rootfs-tarball",
             rootfs_tar.to_str().unwrap(),
+            "--from-kernel-path",
+            kernel_tar.to_str().unwrap(),
             "--staging-keep",
             staging_keep.to_str().unwrap(),
             "--layout-dir",
@@ -393,6 +415,9 @@ fn build_vm_produces_a_disk_image() {
     bytes.extend_from_slice(&[0u8; 252]);
     std::fs::write(&efi, &bytes).expect("seed efi");
 
+    let kernel_tar = scratch.path().join("kernel.tar");
+    std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
+
     let disk_out = scratch.path().join("vm.img");
     let layout_dir = scratch.path().join("layout");
 
@@ -403,6 +428,8 @@ fn build_vm_produces_a_disk_image() {
             disk_out.to_str().unwrap(),
             "--bootloader-path",
             efi.to_str().unwrap(),
+            "--from-kernel-path",
+            kernel_tar.to_str().unwrap(),
             "--layout-dir",
             layout_dir.to_str().unwrap(),
             fixture("vm_minimal.umf").to_str().unwrap(),
@@ -414,9 +441,7 @@ fn build_vm_produces_a_disk_image() {
         .stdout(contains("bootloader: SystemdBoot"));
 
     let disk = std::fs::read(&disk_out).expect("read disk");
-    // Protective MBR signature at LBA 0 (0x55, 0xAA at offset 510-511).
     assert_eq!(&disk[510..512], &[0x55, 0xAA], "protective MBR missing");
-    // GPT header at LBA 1.
     assert_eq!(&disk[512..520], b"EFI PART", "GPT signature missing");
 }
 

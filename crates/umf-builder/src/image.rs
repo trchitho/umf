@@ -532,7 +532,9 @@ mod tests {
 
         let profile = introspect(&layout, "example.invalid/kernel:1").expect("introspect");
         assert!(profile.kind.is_payload());
-        assert!(!profile.kind.is_valid_from());
+        // Kernel payload is a valid FROM only under VM intent (FIRMWARE present).
+        assert!(profile.kind.is_valid_from(true));
+        assert!(!profile.kind.is_valid_from(false));
     }
 
     #[test]

@@ -1,75 +1,60 @@
-//! KERNEL consumer mode — install a resolved kernel artifact into the
-//! build staging.
+//! Kernel layout detection — locate vmlinuz + modules tree in a staging dir.
 //!
-//! Round 3, issue #16. Takes a [`KernelArtifact`] (a tarball at a known
-//! path on disk) and unpacks it on top of the build's [`BuildStaging`]
-//! tree. After installation:
+//! In VM builds the kernel artifact arrives via `FROM` and its layers are
+//! unpacked into the build staging by the standard OCI pipeline (the same
+//! one ROOTFS uses). After both ROOTFS and FROM kernel layers are unpacked,
+//! [`detect_kernel_layout`] scans the resulting tree to find:
 //!
-//! * `<staging>/boot/vmlinuz-<release>` (or another `vmlinuz*` filename the
-//!   artifact happens to publish — we don't enforce a specific suffix) is
-//!   the kernel image, picked up by the ESP-population step in #17.
-//! * `<staging>/lib/modules/<release>/` contains the loadable kernel
-//!   modules, picked up by the INITRD generator (#50) and shipped onto the
-//!   rootfs partition by #17.
+//! * `<staging>/boot/vmlinuz-<release>` — the kernel image, copied to the ESP.
+//! * `<staging>/lib/modules/<release>/` — the modules tree, picked up by the
+//!   initramfs generator and shipped into the rootfs partition.
 //!
-//! The artifact's expected on-tape layout — anything matching `boot/vmlinuz*`
-//! plus `lib/modules/<release>/` — is documented here rather than in a
-//! separate spec because it's an implementation convention for the
-//! reference resolver, not part of the user-facing UMF DSL.
+//! The expected on-staging layout is documented here rather than in the
+//! user-facing spec because it's a reference-implementation convention for
+//! how a kernel artifact must be packaged, not a DSL surface.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::debug;
 
-use crate::resolver::KernelArtifact;
-use crate::staging::{BuildStaging, StagingError};
+use crate::staging::BuildStaging;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
-/// Errors produced by [`install_into_staging`].
+/// Errors produced by [`detect_kernel_layout`].
 #[derive(Debug, Error)]
-pub enum KernelInstallError {
-    /// The tarball unpacked, but the expected vmlinuz file isn't where we
-    /// look for it. Indicates a malformed artifact.
-    #[error(
-        "kernel artifact didn't produce a vmlinuz at <staging>/boot/ \
-         (release: {release})"
-    )]
-    NoVmlinuz {
-        /// Release the artifact was supposed to be for.
-        release: String,
-    },
+pub enum KernelLayoutError {
+    /// No `boot/vmlinuz*` file was found in staging. The FROM kernel artifact
+    /// is malformed (or wasn't unpacked yet).
+    #[error("no boot/vmlinuz-* found in staging — FROM kernel artifact malformed")]
+    NoVmlinuz,
 
-    /// The tarball unpacked, but `<staging>/lib/modules/<release>/` is
-    /// missing or empty.
+    /// `lib/modules/` doesn't exist in staging, contains no release
+    /// directory, or the matching release directory is empty.
     #[error(
-        "kernel artifact didn't produce module directory \
-         <staging>/lib/modules/{release}/ (or it was empty)"
+        "no usable lib/modules/<release>/ tree in staging (release: {release}) \
+         — FROM kernel artifact malformed"
     )]
     NoModules {
-        /// Release the artifact was supposed to be for.
+        /// Release the layout detection settled on (or `<none>` when no
+        /// directory existed at all).
         release: String,
     },
 
-    /// Underlying staging error (tar unpack failure, …).
-    #[error("staging: {0}")]
-    Staging(#[from] StagingError),
-
-    /// Underlying I/O error (reading back the staging tree).
+    /// I/O error walking the staging tree.
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
 }
 
 // ── Result ──────────────────────────────────────────────────────────────────
 
-/// Where a resolved kernel ended up inside the staging tree.
+/// Where the kernel ended up inside the staging tree.
 ///
-/// All paths are absolute; the directories they live in are inside
-/// [`BuildStaging::path`].
+/// All paths are absolute and live under [`BuildStaging::path`].
 #[derive(Debug, Clone)]
 pub struct KernelLayout {
-    /// Release identifier (e.g. `"6.6.79"`).
+    /// Release identifier (e.g. `"7.0"`, `"6.6.79"`, `"lts"`).
     pub release: String,
     /// Absolute path to the vmlinuz binary inside staging.
     pub vmlinuz: PathBuf,
@@ -79,74 +64,110 @@ pub struct KernelLayout {
 
 // ── Public entry ────────────────────────────────────────────────────────────
 
-/// Unpack `artifact` into `staging` and locate the kernel image + modules.
+/// Detect the kernel binary + modules tree inside `staging`.
 ///
-/// The tarball is layered on top of whatever ROOTFS already populated the
-/// staging (Linux distros all expose `boot/` and `lib/modules/` as
-/// directories, so the union resolves cleanly). After unpack, the function
-/// scans `<staging>/boot/` for a `vmlinuz*` entry and verifies that
-/// `<staging>/lib/modules/<release>/` exists and is non-empty — strong
-/// signals that the artifact is well-formed enough for the downstream
-/// INITRD generator and ESP-population steps to consume.
-pub fn install_into_staging(
-    artifact: &KernelArtifact,
-    staging: &mut BuildStaging,
-) -> Result<KernelLayout, KernelInstallError> {
-    info!(
-        release = %artifact.release,
-        tarball = %artifact.tarball_path.display(),
-        "kernel: unpacking into staging",
-    );
-    staging.unpack_tarball(&artifact.tarball_path)?;
-
-    let boot_dir = staging.path().join("boot");
-    let vmlinuz =
-        find_vmlinuz_in_boot(&boot_dir)?.ok_or_else(|| KernelInstallError::NoVmlinuz {
-            release: artifact.release.clone(),
-        })?;
-    debug!(vmlinuz = %vmlinuz.display(), "kernel: located vmlinuz");
-
-    let modules = staging
-        .path()
-        .join("lib")
-        .join("modules")
-        .join(&artifact.release);
-    if !modules.is_dir() || dir_is_empty(&modules)? {
-        return Err(KernelInstallError::NoModules {
-            release: artifact.release.clone(),
+/// Strategy:
+/// 1. Enumerate `lib/modules/<release>/` directories — that's where the
+///    release name comes from (it's the canonical place a kernel records it).
+/// 2. Enumerate `boot/vmlinuz*` files.
+/// 3. Prefer a vmlinuz whose suffix matches an existing release; fall back
+///    to the alphabetically-first vmlinuz + alphabetically-first release.
+///
+/// Both lookups are read-only and deterministic across runs.
+pub fn detect_kernel_layout(staging: &BuildStaging) -> Result<KernelLayout, KernelLayoutError> {
+    let releases = collect_module_releases(&staging.path().join("lib").join("modules"))?;
+    if releases.is_empty() {
+        return Err(KernelLayoutError::NoModules {
+            release: "<none>".into(),
         });
     }
-    debug!(modules = %modules.display(), "kernel: located modules tree");
 
+    let vmlinuzes = collect_vmlinuz(&staging.path().join("boot"))?;
+    if vmlinuzes.is_empty() {
+        return Err(KernelLayoutError::NoVmlinuz);
+    }
+
+    let modules_root = staging.path().join("lib").join("modules");
+
+    // Try to pair a vmlinuz suffix with an existing release.
+    for vmlinuz in &vmlinuzes {
+        if let Some(suffix) = vmlinuz_suffix(vmlinuz)
+            && releases.iter().any(|r| r == &suffix)
+        {
+            let modules = modules_root.join(&suffix);
+            if dir_is_non_empty(&modules)? {
+                debug!(release = %suffix, vmlinuz = %vmlinuz.display(), "kernel: layout detected (suffix match)");
+                return Ok(KernelLayout {
+                    release: suffix,
+                    vmlinuz: vmlinuz.clone(),
+                    modules,
+                });
+            }
+        }
+    }
+
+    // No suffix match — fall back to the alphabetically-first pair.
+    let release = releases[0].clone();
+    let modules = modules_root.join(&release);
+    if !dir_is_non_empty(&modules)? {
+        return Err(KernelLayoutError::NoModules { release });
+    }
+    let vmlinuz = vmlinuzes[0].clone();
+    debug!(%release, vmlinuz = %vmlinuz.display(), "kernel: layout detected (fallback)");
     Ok(KernelLayout {
-        release: artifact.release.clone(),
+        release,
         vmlinuz,
         modules,
     })
 }
 
-fn find_vmlinuz_in_boot(boot_dir: &std::path::Path) -> std::io::Result<Option<PathBuf>> {
-    if !boot_dir.is_dir() {
-        return Ok(None);
+// ── Helpers ─────────────────────────────────────────────────────────────────
+
+fn collect_module_releases(root: &Path) -> std::io::Result<Vec<String>> {
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut releases: Vec<String> = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            releases.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    releases.sort();
+    Ok(releases)
+}
+
+fn collect_vmlinuz(boot: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if !boot.is_dir() {
+        return Ok(Vec::new());
     }
     let mut candidates: Vec<PathBuf> = Vec::new();
-    for entry in std::fs::read_dir(boot_dir)? {
+    for entry in std::fs::read_dir(boot)? {
         let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
         let name = entry.file_name();
         let s = name.to_string_lossy();
-        if s.starts_with("vmlinuz") && entry.file_type()?.is_file() {
+        if s.starts_with("vmlinuz") {
             candidates.push(entry.path());
         }
     }
-    // Prefer a release-suffixed kernel when several exist; otherwise the
-    // alphabetically-first vmlinuz file (deterministic across runs).
     candidates.sort();
-    Ok(candidates.into_iter().next())
+    Ok(candidates)
 }
 
-fn dir_is_empty(dir: &std::path::Path) -> std::io::Result<bool> {
-    let mut iter = std::fs::read_dir(dir)?;
-    Ok(iter.next().is_none())
+fn vmlinuz_suffix(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_string_lossy();
+    name.strip_prefix("vmlinuz-").map(|s| s.to_string())
+}
+
+fn dir_is_non_empty(dir: &Path) -> std::io::Result<bool> {
+    if !dir.is_dir() {
+        return Ok(false);
+    }
+    Ok(std::fs::read_dir(dir)?.next().is_some())
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────
@@ -155,206 +176,85 @@ fn dir_is_empty(dir: &std::path::Path) -> std::io::Result<bool> {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::resolver::KernelProvenance;
+    use std::fs;
 
-    /// Build a kernel-shaped tarball with the requested paths populated.
-    fn build_kernel_tarball(release: &str, vmlinuz_name: &str, modules: &[&str]) -> Vec<u8> {
-        let mut tar_bytes = Vec::new();
-        {
-            let mut builder = tar::Builder::new(&mut tar_bytes);
-            builder.mode(tar::HeaderMode::Deterministic);
-
-            // vmlinuz under boot/
-            let vmlinuz_path = format!("boot/{vmlinuz_name}");
-            let vmlinuz_payload = b"fake-kernel-image";
-            let mut header = tar::Header::new_gnu();
-            header.set_size(vmlinuz_payload.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, &vmlinuz_path, &vmlinuz_payload[..])
-                .unwrap();
-
-            // modules under lib/modules/<release>/
-            for module in modules {
-                let path = format!("lib/modules/{release}/{module}");
-                let payload = b"fake-module";
-                let mut header = tar::Header::new_gnu();
-                header.set_size(payload.len() as u64);
-                header.set_mode(0o644);
-                header.set_cksum();
-                builder
-                    .append_data(&mut header, &path, &payload[..])
-                    .unwrap();
+    fn seed_staging(layout_entries: &[(&str, &[u8])]) -> BuildStaging {
+        let staging = BuildStaging::new().expect("staging");
+        for (rel_path, payload) in layout_entries {
+            let full = staging.path().join(rel_path);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).expect("mkdir");
             }
-            builder.finish().unwrap();
+            fs::write(&full, payload).expect("write");
         }
-        tar_bytes
-    }
-
-    fn fake_artifact(release: &str, tar_bytes: &[u8]) -> (tempfile::TempDir, KernelArtifact) {
-        let dir = tempfile::tempdir().unwrap();
-        let tarball = dir.path().join("kernel.tar");
-        std::fs::write(&tarball, tar_bytes).unwrap();
-        let art = KernelArtifact {
-            tarball_path: tarball.clone(),
-            release: release.into(),
-            provenance: KernelProvenance::Override(tarball),
-            // No tempdir to keep alive — the caller owns the dir above.
-            // We can't construct `_scratch` from outside, so this hack only
-            // works because the field is `Option` and unit tests live in
-            // the same crate (visibility allows). The trick: `Default` on
-            // `Option<TempDir>` is `None`.
-            // SAFETY: we reach the field directly via `..` because it's a
-            // private field — and we're in the same crate, so privacy
-            // allows.
-            _scratch: None,
-        };
-        (dir, art)
+        staging
     }
 
     #[test]
-    fn install_lands_vmlinuz_and_modules_in_staging() {
-        let release = "6.6.79";
-        let tar = build_kernel_tarball(release, "vmlinuz-6.6.79", &["kernel/fs/ext4.ko"]);
-        let (_holding, art) = fake_artifact(release, &tar);
-
-        let mut staging = BuildStaging::new().expect("staging");
-        let layout = install_into_staging(&art, &mut staging).expect("install");
-
-        assert_eq!(layout.release, release);
-        assert!(
-            layout.vmlinuz.is_file(),
-            "vmlinuz not at {:?}",
-            layout.vmlinuz
-        );
-        assert_eq!(
-            layout.vmlinuz.file_name().unwrap().to_string_lossy(),
-            "vmlinuz-6.6.79",
-        );
-        assert!(layout.modules.is_dir());
-        assert!(
-            layout.modules.join("kernel/fs/ext4.ko").is_file(),
-            "module file missing",
-        );
+    fn detects_release_suffixed_layout() {
+        let staging = seed_staging(&[
+            ("boot/vmlinuz-6.6.79", b"fake-kernel"),
+            ("lib/modules/6.6.79/kernel/fs/ext4.ko", b"fake-module"),
+        ]);
+        let layout = detect_kernel_layout(&staging).expect("detect");
+        assert_eq!(layout.release, "6.6.79");
+        assert!(layout.vmlinuz.ends_with("boot/vmlinuz-6.6.79"));
+        assert!(layout.modules.ends_with("lib/modules/6.6.79"));
     }
 
     #[test]
-    fn install_accepts_release_independent_vmlinuz_name() {
-        // Some distros publish `vmlinuz-lts` rather than `vmlinuz-<X.Y.Z>`.
-        let release = "6.6.79";
-        let tar = build_kernel_tarball(release, "vmlinuz-lts", &["dummy.ko"]);
-        let (_holding, art) = fake_artifact(release, &tar);
-
-        let mut staging = BuildStaging::new().expect("staging");
-        let layout = install_into_staging(&art, &mut staging).expect("install");
-        assert_eq!(
-            layout.vmlinuz.file_name().unwrap().to_string_lossy(),
-            "vmlinuz-lts",
-        );
+    fn detects_alpine_style_vmlinuz_lts() {
+        // Alpine-style: vmlinuz-lts + lib/modules/6.6-lts/
+        let staging = seed_staging(&[
+            ("boot/vmlinuz-lts", b"fake-kernel"),
+            ("lib/modules/6.6-lts/kernel/dummy.ko", b"fake"),
+        ]);
+        let layout = detect_kernel_layout(&staging).expect("detect");
+        // Suffix `lts` does not match the directory name `6.6-lts`, so we
+        // fall back to alphabetical-first release.
+        assert_eq!(layout.release, "6.6-lts");
+        assert!(layout.modules.ends_with("lib/modules/6.6-lts"));
     }
 
     #[test]
-    fn install_errors_when_vmlinuz_missing() {
-        // Tarball has lib/modules/ but no boot/.
-        let release = "6.6.79";
-        let mut tar_bytes = Vec::new();
-        {
-            let mut builder = tar::Builder::new(&mut tar_bytes);
-            builder.mode(tar::HeaderMode::Deterministic);
-            let payload = b"x";
-            let mut header = tar::Header::new_gnu();
-            header.set_size(payload.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder
-                .append_data(
-                    &mut header,
-                    format!("lib/modules/{release}/dummy.ko").as_str(),
-                    &payload[..],
-                )
-                .unwrap();
-            builder.finish().unwrap();
-        }
-        let (_holding, art) = fake_artifact(release, &tar_bytes);
+    fn prefers_suffix_match_when_multiple_releases_present() {
+        // Two release dirs; vmlinuz suffix matches 7.0 → pick 7.0 even
+        // though 6.6.79 sorts first alphabetically.
+        let staging = seed_staging(&[
+            ("boot/vmlinuz-7.0", b"newer"),
+            ("lib/modules/6.6.79/kernel/x.ko", b"old"),
+            ("lib/modules/7.0/kernel/x.ko", b"new"),
+        ]);
+        let layout = detect_kernel_layout(&staging).expect("detect");
+        assert_eq!(layout.release, "7.0");
+    }
 
-        let mut staging = BuildStaging::new().expect("staging");
-        let err = install_into_staging(&art, &mut staging).unwrap_err();
+    #[test]
+    fn errors_when_no_vmlinuz_present() {
+        let staging = seed_staging(&[("lib/modules/6.6.79/dummy.ko", b"x")]);
+        let err = detect_kernel_layout(&staging).unwrap_err();
+        assert!(matches!(err, KernelLayoutError::NoVmlinuz), "got {err:?}");
+    }
+
+    #[test]
+    fn errors_when_no_modules_present() {
+        let staging = seed_staging(&[("boot/vmlinuz-6.6.79", b"x")]);
+        let err = detect_kernel_layout(&staging).unwrap_err();
         assert!(
-            matches!(err, KernelInstallError::NoVmlinuz { .. }),
+            matches!(err, KernelLayoutError::NoModules { .. }),
             "got {err:?}"
         );
     }
 
     #[test]
-    fn install_errors_when_modules_dir_missing() {
-        let release = "6.6.79";
-        // Only vmlinuz, no modules.
-        let mut tar_bytes = Vec::new();
-        {
-            let mut builder = tar::Builder::new(&mut tar_bytes);
-            builder.mode(tar::HeaderMode::Deterministic);
-            let payload = b"fake-kernel";
-            let mut header = tar::Header::new_gnu();
-            header.set_size(payload.len() as u64);
-            header.set_mode(0o644);
-            header.set_cksum();
-            builder
-                .append_data(&mut header, "boot/vmlinuz-6.6.79", &payload[..])
-                .unwrap();
-            builder.finish().unwrap();
-        }
-        let (_holding, art) = fake_artifact(release, &tar_bytes);
-
-        let mut staging = BuildStaging::new().expect("staging");
-        let err = install_into_staging(&art, &mut staging).unwrap_err();
+    fn errors_when_modules_dir_empty() {
+        let staging = BuildStaging::new().expect("staging");
+        fs::create_dir_all(staging.path().join("boot")).unwrap();
+        fs::write(staging.path().join("boot/vmlinuz-6.6.79"), b"x").unwrap();
+        fs::create_dir_all(staging.path().join("lib/modules/6.6.79")).unwrap();
+        let err = detect_kernel_layout(&staging).unwrap_err();
         assert!(
-            matches!(err, KernelInstallError::NoModules { .. }),
-            "got {err:?}"
-        );
-    }
-
-    #[test]
-    fn install_errors_when_modules_dir_is_empty() {
-        let release = "6.6.79";
-        // vmlinuz present, modules dir present but with no files inside —
-        // tar doesn't preserve empty dirs, so we explicitly add a directory
-        // entry.
-        let mut tar_bytes = Vec::new();
-        {
-            let mut builder = tar::Builder::new(&mut tar_bytes);
-            builder.mode(tar::HeaderMode::Deterministic);
-
-            let vmlinuz_payload = b"fake-kernel";
-            let mut h = tar::Header::new_gnu();
-            h.set_size(vmlinuz_payload.len() as u64);
-            h.set_mode(0o644);
-            h.set_cksum();
-            builder
-                .append_data(&mut h, "boot/vmlinuz-6.6.79", &vmlinuz_payload[..])
-                .unwrap();
-
-            let mut h = tar::Header::new_gnu();
-            h.set_entry_type(tar::EntryType::Directory);
-            h.set_size(0);
-            h.set_mode(0o755);
-            h.set_cksum();
-            builder
-                .append_data(
-                    &mut h,
-                    format!("lib/modules/{release}/").as_str(),
-                    std::io::empty(),
-                )
-                .unwrap();
-
-            builder.finish().unwrap();
-        }
-        let (_holding, art) = fake_artifact(release, &tar_bytes);
-
-        let mut staging = BuildStaging::new().expect("staging");
-        let err = install_into_staging(&art, &mut staging).unwrap_err();
-        assert!(
-            matches!(err, KernelInstallError::NoModules { .. }),
+            matches!(err, KernelLayoutError::NoModules { .. }),
             "got {err:?}"
         );
     }

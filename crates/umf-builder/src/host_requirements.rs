@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 use tracing::debug;
 use umf_core::architecture::Architecture;
-use umf_core::ast::{Ast, Directive, FromSource};
+use umf_core::ast::{Ast, Directive, Stage};
 
 // ── What the AST needs ──────────────────────────────────────────────────────
 
@@ -35,11 +35,11 @@ use umf_core::ast::{Ast, Directive, FromSource};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequiredRuntimes {
     /// Container runtime (`docker` / `podman`). Set when the AST builds
-    /// the container target (any `FROM` other than `scratch`).
+    /// the container target (no `FIRMWARE` directive in any stage).
     pub container_runtime: bool,
     /// QEMU binary. Set when the AST builds the VM target *and* has at
     /// least one `RUN` directive — which needs a micro-VM to execute
-    /// against the in-progress disk image (#18).
+    /// against the in-progress disk image.
     pub qemu: bool,
     /// KVM device — `/dev/kvm` accessible. Strict-required by the VM RUN
     /// backend for usable performance; QEMU falls back to TCG software
@@ -49,31 +49,35 @@ pub struct RequiredRuntimes {
 
 /// Compute the runtime requirements for `ast`.
 ///
-/// The check is intentionally conservative — it errs on the side of
-/// asking for *more* than the build will strictly need (e.g. a `FROM
-/// scratch` build without `RUN` won't actually invoke QEMU, but if the
-/// source carries even one `RUN` we flag QEMU + KVM up front).
+/// VM intent is signalled by `FIRMWARE` presence in a stage; container
+/// intent is the absence of `FIRMWARE`. The check is intentionally
+/// conservative — if any stage carries `FIRMWARE` plus a `RUN`, QEMU + KVM
+/// are flagged up front.
 pub fn compute_requirements(ast: &Ast) -> RequiredRuntimes {
     let mut req = RequiredRuntimes::default();
     for stage in &ast.stages {
-        match &stage.from.source {
-            FromSource::Scratch => {
-                // VM target. Disk pipeline is pure-Rust; only RUN steps
-                // need a runtime.
-                if has_run_directive(stage) {
-                    req.qemu = true;
-                    req.kvm = true;
-                }
+        if has_firmware(stage) {
+            // VM target. Disk pipeline is pure-Rust; only RUN steps
+            // need a runtime.
+            if has_run_directive(stage) {
+                req.qemu = true;
+                req.kvm = true;
             }
-            FromSource::Reference(_) => {
-                req.container_runtime = true;
-            }
+        } else {
+            req.container_runtime = true;
         }
     }
     req
 }
 
-fn has_run_directive(stage: &umf_core::ast::Stage) -> bool {
+fn has_firmware(stage: &Stage) -> bool {
+    stage
+        .directives
+        .iter()
+        .any(|d| matches!(d, Directive::Firmware(_)))
+}
+
+fn has_run_directive(stage: &Stage) -> bool {
     stage
         .directives
         .iter()
@@ -313,7 +317,8 @@ mod tests {
 
     #[test]
     fn vm_build_with_no_run_needs_no_runtime() {
-        let ast = parse("FROM scratch\nFIRMWARE uefi\nBOOTLOADER systemd-boot\n").expect("parse");
+        let ast = parse("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nBOOTLOADER systemd-boot\n")
+            .expect("parse");
         let req = compute_requirements(&ast);
         assert!(!req.container_runtime);
         assert!(!req.qemu);
@@ -323,11 +328,11 @@ mod tests {
     #[test]
     fn vm_build_with_run_needs_qemu_and_kvm() {
         let ast = parse(
-            "FROM scratch\n\
+            "FROM imagilux/kernel-linux:7.0\n\
              FIRMWARE uefi\n\
              BOOTLOADER systemd-boot\n\
              ROOTFS alpine:3.21.0\n\
-             KERNEL linux:6.6.79\n\
+             ENTRYPOINT systemd\n\
              RUN apk add curl\n",
         )
         .expect("parse");

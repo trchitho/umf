@@ -1,4 +1,5 @@
-FROM scratch
+FROM imagilux/kernel-linux:7.0
 FIRMWARE uefi
 BOOTLOADER systemd-boot
 ROOTFS alpine:3.21.0
+ENTRYPOINT systemd

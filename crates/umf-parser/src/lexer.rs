@@ -95,10 +95,6 @@ pub enum Keyword {
     Bootloader,
     /// `ROOTFS`
     Rootfs,
-    /// `KERNEL`
-    Kernel,
-    /// `INITRD`
-    Initrd,
     /// `SHELL`
     Shell,
     /// `USER`
@@ -140,8 +136,6 @@ impl Keyword {
             "FIRMWARE" => Self::Firmware,
             "BOOTLOADER" => Self::Bootloader,
             "ROOTFS" => Self::Rootfs,
-            "KERNEL" => Self::Kernel,
-            "INITRD" => Self::Initrd,
             "SHELL" => Self::Shell,
             "USER" => Self::User,
             "WORKDIR" => Self::Workdir,
@@ -389,12 +383,12 @@ mod tests {
 
     #[test]
     fn references_with_colons_are_one_token() {
-        let ks = kinds("KERNEL linux:v7.0\n");
+        let ks = kinds("ROOTFS debian:bookworm\n");
         assert_eq!(
             ks,
             vec![
-                TokenKind::Keyword(Keyword::Kernel),
-                TokenKind::Ident("linux:v7.0".to_string()),
+                TokenKind::Keyword(Keyword::Rootfs),
+                TokenKind::Ident("debian:bookworm".to_string()),
                 TokenKind::Newline,
             ]
         );
