@@ -28,10 +28,16 @@ use gpt::mbr::ProtectiveMBR;
 use gpt::{GptConfig, partition_types};
 use thiserror::Error;
 use tracing::{debug, info};
-use umf_core::ast::{Ast, BootloaderKind, Directive, FirmwareKind, FromSource, Stage};
+use umf_core::ast::{
+    Ast, BootloaderKind, Directive, FirmwareKind, FromSource, RootfsSource, Stage,
+};
 
 use crate::registry::{ImageLayout, RegistryClient};
-use crate::resolver::{BootloaderArtifact, BootloaderResolveError, resolve_bootloader};
+use crate::resolver::{
+    BootloaderArtifact, BootloaderResolveError, RootfsProvenance, RootfsResolveError,
+    resolve_bootloader, resolve_rootfs,
+};
+use crate::staging::{BuildStaging, StagingError};
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -124,6 +130,15 @@ pub enum DiskBuildError {
     #[error("bootloader resolution: {0}")]
     Resolve(#[from] BootloaderResolveError),
 
+    /// Rootfs resolution failed (registry, cache, and upstream-fetch all
+    /// missed, or the resolved tarball couldn't be unpacked).
+    #[error("rootfs resolution: {0}")]
+    RootfsResolve(#[from] RootfsResolveError),
+
+    /// Staging error (tempdir creation, tar unpack, …).
+    #[error("staging: {0}")]
+    Staging(#[from] StagingError),
+
     /// Underlying GPT-write error from the `gpt` crate.
     #[error("GPT: {0}")]
     Gpt(#[from] gpt::GptError),
@@ -161,6 +176,21 @@ pub struct DiskBuildOptions {
     /// `"ghcr.io/imagilux/systemd-boot:latest"`. `None` skips the registry
     /// step of the chain.
     pub bootloader_registry_ref: Option<String>,
+    /// Explicit path to a rootfs tarball (gzipped or plain) on the host.
+    /// Short-circuits the ROOTFS resolver chain — primarily used by tests
+    /// and air-gapped builds with curated tarballs.
+    pub rootfs_path_override: Option<PathBuf>,
+    /// Registry reference to try when resolving the rootfs, e.g.
+    /// `"ghcr.io/imagilux/rootfs-alpine:3.21.0"`. `None` skips the registry
+    /// step of the chain (cache + upstream still run).
+    pub rootfs_registry_ref: Option<String>,
+    /// When `Some`, the unpacked rootfs staging directory is persisted at
+    /// the given path after the build finishes (otherwise it's dropped
+    /// with the tempdir). Useful for inspection and for follow-up phases
+    /// of the build that consume the staging tree. Until #17 the on-disk
+    /// ROOTFS partition isn't written, so this is the only way to see
+    /// what L1+ would look like.
+    pub staging_keep_path: Option<PathBuf>,
 }
 
 impl Default for DiskBuildOptions {
@@ -170,6 +200,9 @@ impl Default for DiskBuildOptions {
             esp_size_bytes: DEFAULT_ESP_SIZE_BYTES,
             bootloader_path_override: None,
             bootloader_registry_ref: None,
+            rootfs_path_override: None,
+            rootfs_registry_ref: None,
+            staging_keep_path: None,
         }
     }
 }
@@ -195,6 +228,13 @@ pub struct DiskBuildOutput {
     /// Where the bootloader binary came from (`None` when
     /// `BOOTLOADER none`).
     pub bootloader_source: Option<crate::resolver::BootloaderSource>,
+    /// Where the rootfs tarball came from (`None` when ROOTFS was absent
+    /// or `ROOTFS none`).
+    pub rootfs_source: Option<RootfsProvenance>,
+    /// Filesystem path the unpacked rootfs staging tree was persisted at,
+    /// when [`DiskBuildOptions::staging_keep_path`] was set. `None` means
+    /// the staging was dropped at the end of the build (default behaviour).
+    pub staging_path: Option<PathBuf>,
 }
 
 // ── Public entry ────────────────────────────────────────────────────────────
@@ -221,6 +261,7 @@ pub async fn build_vm(
     let stage = validate_ast_for_vm(ast)?;
     let firmware = require_firmware(stage)?;
     let bootloader = pick_bootloader(stage);
+    let rootfs_directive = pick_rootfs(stage);
     check_unwired_directives(stage)?;
 
     if firmware == FirmwareKind::UefiSecure {
@@ -257,6 +298,32 @@ pub async fn build_vm(
         ),
     };
 
+    // ROOTFS: resolve + unpack into staging. The staging holds the unpacked
+    // tree until either #17 writes it to the disk's ROOTFS partition (later
+    // PR) or the build finishes (current PR — staging is dropped unless
+    // `staging_keep_path` was set).
+    let (rootfs_source, staging_path) = match rootfs_directive {
+        Some(reference) => {
+            let art = resolve_rootfs(
+                reference,
+                registry,
+                layout,
+                options.rootfs_path_override.as_deref(),
+                options.rootfs_registry_ref.as_deref(),
+            )
+            .await?;
+            let mut staging = BuildStaging::new()?;
+            staging.unpack_tarball(&art.tarball_path)?;
+            let source = art.provenance.clone();
+            let staging_path = match &options.staging_keep_path {
+                Some(target) => Some(persist_staging(staging, target)?),
+                None => None,
+            };
+            (Some(source), staging_path)
+        }
+        None => (None, None),
+    };
+
     let (esp_first_lba, esp_size_lba) = write_gpt(disk_path, &plan)?;
 
     if let Some(artifact) = resolved.as_ref() {
@@ -283,7 +350,59 @@ pub async fn build_vm(
         firmware,
         bootloader,
         bootloader_source: resolved.map(|a| a.source),
+        rootfs_source,
+        staging_path,
     })
+}
+
+/// Persist a staging tree at the path the caller supplied: detach the
+/// tempdir from auto-cleanup and rename (or copy) its content into place.
+fn persist_staging(staging: BuildStaging, target: &Path) -> Result<PathBuf, DiskBuildError> {
+    if target.exists() {
+        std::fs::remove_dir_all(target)?;
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let detached = staging.into_path();
+    // rename is fine within a filesystem; fall back to a recursive copy when
+    // it crosses filesystem boundaries (e.g. tempdir on tmpfs, target on
+    // ext4).
+    if let Err(err) = std::fs::rename(&detached, target) {
+        if err.raw_os_error() == Some(libc_exdev_compat()) {
+            copy_dir_recursive(&detached, target)?;
+            std::fs::remove_dir_all(&detached)?;
+        } else {
+            return Err(DiskBuildError::Io(err));
+        }
+    }
+    Ok(target.to_path_buf())
+}
+
+const fn libc_exdev_compat() -> i32 {
+    // `EXDEV` — cross-device rename. Linux uses 18, but this is also the value
+    // on every other Unix we care about. Hard-coded so we don't pull in the
+    // libc crate just for one constant.
+    18
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if kind.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if kind.is_symlink() {
+            let target = std::fs::read_link(&src_path)?;
+            std::os::unix::fs::symlink(target, &dst_path)?;
+        } else {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
 }
 
 // ── AST validation ──────────────────────────────────────────────────────────
@@ -321,23 +440,35 @@ fn pick_bootloader(stage: &Stage) -> BootloaderKind {
     BootloaderKind::SystemdBoot
 }
 
+/// Pull the `ROOTFS <distribution>:<release>` directive out of the stage.
+///
+/// Returns `Some(reference)` for `ROOTFS <ref>`, and `None` for either an
+/// absent directive or the explicit `ROOTFS none` value (both mean "no L1
+/// userland", e.g. unikernel builds).
+fn pick_rootfs(stage: &Stage) -> Option<&str> {
+    for directive in &stage.directives {
+        if let Directive::Rootfs(r) = directive {
+            return match &r.source {
+                RootfsSource::Reference(spanned) => Some(spanned.value.as_str()),
+                RootfsSource::None => None,
+            };
+        }
+    }
+    None
+}
+
 fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildError> {
     for directive in &stage.directives {
         match directive {
             // Already handled or harmless metadata.
             Directive::Firmware(_)
             | Directive::Bootloader(_)
+            | Directive::Rootfs(_)
             | Directive::Label(_)
             | Directive::Env(_)
             | Directive::Arg(_) => {}
 
             // Boot-chain directives this PR doesn't wire — slated for #16/#17.
-            Directive::Rootfs(_) => {
-                return Err(DiskBuildError::DirectiveNotWired {
-                    directive: "ROOTFS",
-                    hint: "lands with KERNEL consumer + INITRD in #16",
-                });
-            }
             Directive::Kernel(_) => {
                 return Err(DiskBuildError::DirectiveNotWired {
                     directive: "KERNEL",
@@ -758,7 +889,7 @@ mod tests {
             disk_size_bytes: 64 * 1024, // 64 KiB — smaller than the ESP below
             esp_size_bytes: 512 * 1024, // 512 KiB
             bootloader_path_override: Some(efi),
-            bootloader_registry_ref: None,
+            ..DiskBuildOptions::default()
         };
         let err = build_vm(&ast, &layout, None, &disk, &opts)
             .await
@@ -827,6 +958,94 @@ mod tests {
         loader_conf.read_to_end(&mut conf_bytes).expect("read conf");
         conf.push_str(std::str::from_utf8(&conf_bytes).expect("utf-8"));
         assert!(conf.contains("timeout"));
+    }
+
+    #[tokio::test]
+    async fn rootfs_directive_resolves_and_unpacks_into_staging() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let ast = parse(
+            "FROM scratch\n\
+             FIRMWARE uefi\n\
+             BOOTLOADER systemd-boot\n\
+             ROOTFS alpine:3.21.0\n",
+        )
+        .expect("parse");
+        let disk = dir.path().join("disk.img");
+
+        // Synthetic rootfs tarball passed as the override — short-circuits
+        // the resolver chain so the test runs offline.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            builder.mode(tar::HeaderMode::Deterministic);
+            let payload = b"NAME=\"Alpine Linux\"\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(payload.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, "etc/os-release", &payload[..])
+                .expect("append");
+            builder.finish().expect("finish");
+        }
+        let tarball = dir.path().join("synthetic-rootfs.tar");
+        std::fs::write(&tarball, &tar_bytes).expect("seed tarball");
+
+        let efi = dir.path().join("fake.efi");
+        write_fake_efi_to(&efi).expect("seed efi");
+
+        let staging_keep = dir.path().join("kept-staging");
+        let opts = DiskBuildOptions {
+            bootloader_path_override: Some(efi),
+            rootfs_path_override: Some(tarball.clone()),
+            staging_keep_path: Some(staging_keep.clone()),
+            ..DiskBuildOptions::default()
+        };
+
+        let out = build_vm(&ast, &layout, None, &disk, &opts)
+            .await
+            .expect("build_vm");
+
+        // Provenance: override.
+        match out.rootfs_source {
+            Some(crate::resolver::RootfsProvenance::Override(p)) => assert_eq!(p, tarball),
+            other => panic!("expected RootfsProvenance::Override, got {other:?}"),
+        }
+        // Staging tree persisted at the kept path.
+        let kept = out.staging_path.expect("staging persisted");
+        assert_eq!(kept, staging_keep);
+        let os_release = kept.join("etc/os-release");
+        assert!(os_release.is_file(), "missing /etc/os-release in staging");
+        let content = std::fs::read_to_string(&os_release).expect("read");
+        assert!(content.contains("Alpine"));
+    }
+
+    #[tokio::test]
+    async fn rootfs_none_skips_staging() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let ast = parse(
+            "FROM scratch\n\
+             FIRMWARE uefi\n\
+             BOOTLOADER systemd-boot\n\
+             ROOTFS none\n",
+        )
+        .expect("parse");
+        let disk = dir.path().join("disk.img");
+
+        let out = build_vm(
+            &ast,
+            &layout,
+            None,
+            &disk,
+            &options_with_override(dir.path()),
+        )
+        .await
+        .expect("build_vm");
+
+        assert!(out.rootfs_source.is_none());
+        assert!(out.staging_path.is_none());
     }
 
     #[tokio::test]

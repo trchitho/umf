@@ -1,0 +1,4 @@
+FROM scratch
+FIRMWARE uefi
+BOOTLOADER systemd-boot
+ROOTFS alpine:3.21.0

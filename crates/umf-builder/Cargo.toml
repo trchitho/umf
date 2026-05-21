@@ -26,6 +26,7 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 gpt = { workspace = true }
 fatfs = { workspace = true }
+reqwest = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

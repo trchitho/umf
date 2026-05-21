@@ -5,20 +5,26 @@
 //! node must be able to produce any artifact from source alone — registries
 //! and caches are accelerators, never preconditions.
 //!
-//! This module currently exposes the BOOTLOADER resolver (issue #15). The
-//! other component resolvers (KERNEL consumer #16, ROOTFS, INITRD) will share
-//! the same registry / cache / fallback shape and live next to it as Round 3
-//! progresses.
+//! This module exposes:
+//!
+//! * [`resolve_bootloader`] (issue #15) — picks a UEFI bootloader binary.
+//! * [`resolve_rootfs`] (issue #48) — picks a distro rootfs tarball, with
+//!   an Alpine upstream-fetch fallback in addition to the shared registry +
+//!   cache chain.
+//!
+//! KERNEL consumer (#16) and INITRD will follow the same shape as they
+//! land.
 
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use oci_client::Reference;
 use oci_client::secrets::RegistryAuth;
+use tempfile::TempDir;
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use umf_core::ast::BootloaderKind;
 use umf_core::l0::{L0Kind, Payload};
 
@@ -283,6 +289,412 @@ fn host_paths(kind: BootloaderKind) -> Vec<PathBuf> {
     }
 }
 
+// ── ROOTFS resolver (issue #48) ─────────────────────────────────────────────
+
+/// Errors produced by the ROOTFS resolver.
+#[derive(Debug, Error)]
+pub enum RootfsResolveError {
+    /// The chain ran to the end without finding a usable rootfs.
+    #[error("no rootfs tarball found (tried {tried})")]
+    NotFound {
+        /// Comma-separated list of locations that were probed, in order.
+        tried: String,
+    },
+
+    /// The `ROOTFS <distribution>:<release>` reference didn't parse.
+    #[error("malformed ROOTFS reference {0:?}: expected `<distribution>:<release>`")]
+    MalformedReference(String),
+
+    /// The distribution is recognised but its release string isn't yet
+    /// supported by the upstream-fetch fallback. For Alpine, v1 requires
+    /// a full `X.Y.Z` patch version.
+    #[error("ROOTFS {distro}:{release} — {detail}")]
+    UnsupportedRelease {
+        /// Distribution name (e.g. `"alpine"`).
+        distro: String,
+        /// Release string as supplied in the directive.
+        release: String,
+        /// Why the release wasn't accepted.
+        detail: String,
+    },
+
+    /// The distribution name doesn't have an upstream-fetch implementation
+    /// yet. Only Alpine is supported in v1; Debian / Ubuntu / etc. ship
+    /// in follow-ups.
+    #[error(
+        "ROOTFS distribution {0:?} has no upstream-fetch fallback yet \
+         (registry / cache / override paths still work)"
+    )]
+    UnsupportedDistro(String),
+
+    /// The bootloader registry reference was malformed.
+    #[error("malformed registry reference {ref_name:?}: {detail}")]
+    MalformedRef {
+        /// The offending input.
+        ref_name: String,
+        /// Underlying parse failure.
+        detail: String,
+    },
+
+    /// A pulled artifact didn't carry the expected
+    /// `org.imagilux.umf.type=rootfs` shape, or no tarball layer was found.
+    #[error("rootfs artifact {ref_name:?} is malformed: {detail}")]
+    MalformedArtifact {
+        /// The artifact's ref name.
+        ref_name: String,
+        /// What went wrong.
+        detail: String,
+    },
+
+    /// Upstream-fetch HTTP error.
+    #[error("upstream fetch from {url}: {detail}")]
+    Upstream {
+        /// URL that was being fetched.
+        url: String,
+        /// Underlying transport error.
+        detail: String,
+    },
+
+    /// SHA-256 mismatch between the announced and computed digests.
+    #[error(
+        "rootfs tarball SHA-256 mismatch: expected {expected}, got {found} \
+         (URL: {url})"
+    )]
+    ChecksumMismatch {
+        /// SHA-256 hex string from the publisher's checksum file.
+        expected: String,
+        /// SHA-256 hex string we computed over the downloaded bytes.
+        found: String,
+        /// URL of the tarball.
+        url: String,
+    },
+
+    /// Registry / layout error.
+    #[error("registry: {0}")]
+    Registry(#[from] RegistryError),
+
+    /// JSON decode of an OCI manifest.
+    #[error("OCI manifest: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// Filesystem error.
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// Resolved rootfs: the path to a (possibly gzipped) tar archive plus
+/// provenance.
+///
+/// The artifact holds onto any temp-storage backing the tarball (for the
+/// upstream-fetch path) so the file stays alive while the caller unpacks
+/// it. Dropping the artifact deletes that storage; cache-hit and override
+/// paths point at long-lived files and are unaffected.
+#[derive(Debug)]
+pub struct RootfsArtifact {
+    /// Filesystem path to the rootfs tarball (gzipped or plain).
+    pub tarball_path: PathBuf,
+    /// Where the resolver found the tarball. Useful for logging and the
+    /// build log.
+    pub provenance: RootfsProvenance,
+    // Kept private so callers can't accidentally split the path from its
+    // backing storage. `Some` when the path lives in a tempdir owned by
+    // this artifact; `None` for cache / override paths.
+    _scratch: Option<TempDir>,
+}
+
+/// Provenance of a resolved rootfs tarball.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RootfsProvenance {
+    /// The caller passed an explicit `--rootfs-tarball` path.
+    Override(PathBuf),
+    /// Pulled fresh from a remote registry into the layout cache.
+    Registry(String),
+    /// Already cached in the on-disk OCI image-layout — no network access.
+    Cache(String),
+    /// Fetched from the distro's upstream HTTP mirror.
+    Upstream {
+        /// URL the tarball was downloaded from.
+        url: String,
+        /// Distribution slug (e.g. `"alpine"`).
+        distro: String,
+        /// Release identifier (e.g. `"3.21.0"`).
+        release: String,
+    },
+}
+
+/// Resolve a `ROOTFS <distribution>:<release>` reference, walking the
+/// standard chain:
+///
+/// 1. `override_path` — when supplied, returns immediately.
+/// 2. Cache — `registry_ref` looked up directly in `layout`.
+/// 3. Registry — only when a `registry` client is also supplied.
+/// 4. Upstream HTTP fetch — currently implemented for Alpine only; other
+///    distros return [`RootfsResolveError::UnsupportedDistro`].
+pub async fn resolve_rootfs(
+    reference: &str,
+    registry: Option<&RegistryClient>,
+    layout: &ImageLayout,
+    override_path: Option<&Path>,
+    registry_ref: Option<&str>,
+) -> Result<RootfsArtifact, RootfsResolveError> {
+    if let Some(path) = override_path {
+        debug!(path = %path.display(), "rootfs: using explicit override");
+        // Sanity: the path must exist; we want a clear error rather than a
+        // confusing tar-unpack failure later.
+        if !path.is_file() {
+            return Err(RootfsResolveError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("rootfs override path {} not found", path.display()),
+            )));
+        }
+        return Ok(RootfsArtifact {
+            tarball_path: path.to_path_buf(),
+            provenance: RootfsProvenance::Override(path.to_path_buf()),
+            _scratch: None,
+        });
+    }
+
+    let mut tried: Vec<String> = Vec::new();
+
+    if let Some(rref) = registry_ref {
+        tried.push(format!("cache {rref}"));
+        if layout.lookup_ref(rref)?.is_some() {
+            match read_rootfs_from_cache(layout, rref) {
+                Ok(art) => {
+                    debug!(rref, "rootfs: cache hit");
+                    return Ok(art);
+                }
+                Err(err) => warn!(?err, "rootfs: cache read failed, continuing"),
+            }
+        }
+
+        if let Some(client) = registry {
+            tried.push(format!("registry {rref}"));
+            match try_rootfs_registry(client, layout, rref).await {
+                Ok(art) => {
+                    debug!(rref, "rootfs: registry pull succeeded");
+                    return Ok(art);
+                }
+                Err(err) => warn!(?err, "rootfs: registry pull failed, continuing"),
+            }
+        }
+    }
+
+    let (distro, release) = parse_rootfs_reference(reference)?;
+    match distro.as_str() {
+        "alpine" => {
+            tried.push(format!("upstream alpine {release}"));
+            match fetch_alpine_minirootfs(&release).await {
+                Ok(art) => Ok(art),
+                Err(err) => {
+                    warn!(?err, "rootfs: upstream alpine fetch failed");
+                    Err(RootfsResolveError::NotFound {
+                        tried: tried.join(", "),
+                    })
+                }
+            }
+        }
+        _ => Err(RootfsResolveError::UnsupportedDistro(distro)),
+    }
+}
+
+fn parse_rootfs_reference(reference: &str) -> Result<(String, String), RootfsResolveError> {
+    let (distro, release) = reference
+        .split_once(':')
+        .ok_or_else(|| RootfsResolveError::MalformedReference(reference.into()))?;
+    if distro.is_empty() || release.is_empty() {
+        return Err(RootfsResolveError::MalformedReference(reference.into()));
+    }
+    Ok((distro.to_string(), release.to_string()))
+}
+
+async fn try_rootfs_registry(
+    client: &RegistryClient,
+    layout: &ImageLayout,
+    rref: &str,
+) -> Result<RootfsArtifact, RootfsResolveError> {
+    let reference: Reference =
+        rref.parse().map_err(
+            |e: oci_client::ParseError| RootfsResolveError::MalformedRef {
+                ref_name: rref.into(),
+                detail: e.to_string(),
+            },
+        )?;
+    client
+        .pull(&reference, &RegistryAuth::Anonymous, layout)
+        .await?;
+    let mut art = read_rootfs_from_cache(layout, &reference.whole())?;
+    art.provenance = RootfsProvenance::Registry(reference.whole());
+    Ok(art)
+}
+
+fn read_rootfs_from_cache(
+    layout: &ImageLayout,
+    ref_name: &str,
+) -> Result<RootfsArtifact, RootfsResolveError> {
+    let profile = introspect(layout, ref_name)?;
+    if profile.kind != L0Kind::Payload(Payload::Rootfs) {
+        return Err(RootfsResolveError::MalformedArtifact {
+            ref_name: ref_name.into(),
+            detail: format!(
+                "expected org.imagilux.umf.type=rootfs, got {:?}",
+                profile.kind
+            ),
+        });
+    }
+
+    let entry =
+        layout
+            .lookup_ref(ref_name)?
+            .ok_or_else(|| RootfsResolveError::MalformedArtifact {
+                ref_name: ref_name.into(),
+                detail: "ref vanished from layout during read".into(),
+            })?;
+    let manifest_bytes = layout.read_blob(&entry.digest)?;
+    let manifest: oci_client::manifest::OciImageManifest = serde_json::from_slice(&manifest_bytes)?;
+
+    // For a rootfs payload artifact we expect a single layer (the tarball);
+    // be lenient and grab the first one when there are multiple.
+    let layer = manifest
+        .layers
+        .first()
+        .ok_or_else(|| RootfsResolveError::MalformedArtifact {
+            ref_name: ref_name.into(),
+            detail: "no layers in manifest".into(),
+        })?;
+    let tarball_path = layout
+        .blob_path(&layer.digest)
+        .map_err(RootfsResolveError::Registry)?;
+
+    Ok(RootfsArtifact {
+        tarball_path,
+        provenance: RootfsProvenance::Cache(ref_name.into()),
+        _scratch: None,
+    })
+}
+
+/// Fetch the Alpine minirootfs tarball for `release` (e.g. `"3.21.0"`)
+/// from the official CDN.
+///
+/// v1 supports x86_64 only. The release must be a full `X.Y.Z` triple
+/// because the CDN URL embeds it verbatim — we don't query the directory
+/// listing yet, so shorthand like `"3.21"` returns
+/// [`RootfsResolveError::UnsupportedRelease`].
+async fn fetch_alpine_minirootfs(release: &str) -> Result<RootfsArtifact, RootfsResolveError> {
+    let parts: Vec<&str> = release.split('.').collect();
+    if parts.len() != 3 {
+        return Err(RootfsResolveError::UnsupportedRelease {
+            distro: "alpine".into(),
+            release: release.into(),
+            detail: "first cut requires the full X.Y.Z patch version \
+                     (e.g. `alpine:3.21.0`); shorthand like `alpine:3.21` \
+                     not yet supported"
+                .into(),
+        });
+    }
+    let arch = "x86_64";
+    let major_minor = format!("{}.{}", parts[0], parts[1]);
+    let url = format!(
+        "https://dl-cdn.alpinelinux.org/alpine/v{major_minor}/releases/{arch}/\
+         alpine-minirootfs-{release}-{arch}.tar.gz",
+    );
+    let sha_url = format!("{url}.sha256");
+
+    info!(url = %url, "rootfs: fetching alpine minirootfs");
+
+    let client = build_http_client()?;
+
+    // Fetch the SHA256 sidecar first so we know what to verify against.
+    let expected_sha = client
+        .get(&sha_url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| RootfsResolveError::Upstream {
+            url: sha_url.clone(),
+            detail: e.to_string(),
+        })?
+        .text()
+        .await
+        .map_err(|e| RootfsResolveError::Upstream {
+            url: sha_url.clone(),
+            detail: e.to_string(),
+        })?;
+    let expected_sha = expected_sha
+        .split_whitespace()
+        .next()
+        .ok_or_else(|| RootfsResolveError::Upstream {
+            url: sha_url.clone(),
+            detail: "empty sha256 file".into(),
+        })?
+        .to_lowercase();
+
+    // Stream the tarball to a tempfile so we don't hold ~5–50 MiB in memory.
+    let scratch = tempfile::Builder::new()
+        .prefix("umf-rootfs-")
+        .tempdir()
+        .map_err(RootfsResolveError::Io)?;
+    let tarball_path = scratch
+        .path()
+        .join(format!("alpine-minirootfs-{release}-{arch}.tar.gz"));
+
+    let mut response = client
+        .get(&url)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| RootfsResolveError::Upstream {
+            url: url.clone(),
+            detail: e.to_string(),
+        })?;
+
+    use sha2::{Digest as _, Sha256};
+    let mut hasher = Sha256::new();
+    let mut file = std::fs::File::create(&tarball_path).map_err(RootfsResolveError::Io)?;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| RootfsResolveError::Upstream {
+            url: url.clone(),
+            detail: e.to_string(),
+        })?
+    {
+        hasher.update(&chunk);
+        file.write_all(&chunk).map_err(RootfsResolveError::Io)?;
+    }
+    file.flush().map_err(RootfsResolveError::Io)?;
+    drop(file);
+
+    let computed = hex::encode(hasher.finalize());
+    if computed != expected_sha {
+        return Err(RootfsResolveError::ChecksumMismatch {
+            expected: expected_sha,
+            found: computed,
+            url,
+        });
+    }
+
+    Ok(RootfsArtifact {
+        tarball_path,
+        provenance: RootfsProvenance::Upstream {
+            url,
+            distro: "alpine".into(),
+            release: release.into(),
+        },
+        _scratch: Some(scratch),
+    })
+}
+
+fn build_http_client() -> Result<reqwest::Client, RootfsResolveError> {
+    reqwest::Client::builder()
+        .user_agent("umf-builder/0.1 (sovereign-build)")
+        .build()
+        .map_err(|e| RootfsResolveError::Upstream {
+            url: "<client-build>".into(),
+            detail: e.to_string(),
+        })
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
@@ -392,5 +804,153 @@ mod tests {
             builder.finish().expect("finish");
         }
         assert!(find_efi_in_layer(&tar_bytes).is_none());
+    }
+
+    // ── ROOTFS resolver tests ───────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn rootfs_override_short_circuits_chain() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let tarball = dir.path().join("custom-rootfs.tar.gz");
+        fs::write(&tarball, b"fake-tarball-bytes").expect("seed");
+
+        let art = resolve_rootfs("alpine:3.21.0", None, &layout, Some(&tarball), None)
+            .await
+            .expect("resolve");
+
+        assert_eq!(art.tarball_path, tarball);
+        assert_eq!(art.provenance, RootfsProvenance::Override(tarball));
+    }
+
+    #[tokio::test]
+    async fn rootfs_override_missing_file_errors() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let missing = dir.path().join("nope.tar.gz");
+
+        let err = resolve_rootfs("alpine:3.21.0", None, &layout, Some(&missing), None)
+            .await
+            .unwrap_err();
+        match err {
+            RootfsResolveError::Io(io_err) => {
+                assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
+            }
+            other => panic!("expected Io NotFound, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rootfs_parse_reference_splits_distro_release() {
+        assert_eq!(
+            parse_rootfs_reference("alpine:3.21.0").expect("parse"),
+            ("alpine".to_string(), "3.21.0".to_string()),
+        );
+        assert_eq!(
+            parse_rootfs_reference("debian:bookworm").expect("parse"),
+            ("debian".to_string(), "bookworm".to_string()),
+        );
+    }
+
+    #[test]
+    fn rootfs_parse_reference_rejects_malformed() {
+        let cases = ["", "alpine", "alpine:", ":3.21.0", ":"];
+        for c in cases {
+            match parse_rootfs_reference(c) {
+                Err(RootfsResolveError::MalformedReference(s)) => {
+                    assert_eq!(s, c);
+                }
+                other => panic!("expected MalformedReference for {c:?}, got {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rootfs_unsupported_distro_errors_without_network() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+
+        let err = resolve_rootfs("debian:bookworm", None, &layout, None, None)
+            .await
+            .unwrap_err();
+        match err {
+            RootfsResolveError::UnsupportedDistro(d) => assert_eq!(d, "debian"),
+            other => panic!("expected UnsupportedDistro, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn rootfs_alpine_shorthand_release_errors_without_network() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+
+        // `alpine:3.21` is 2-parts; first cut needs `alpine:3.21.0`. The
+        // resolver short-circuits before touching the network — so this
+        // test runs in any environment.
+        let err = resolve_rootfs("alpine:3.21", None, &layout, None, None)
+            .await
+            .unwrap_err();
+        // Wrapped in NotFound after the upstream fetch fallthrough warning.
+        match err {
+            RootfsResolveError::NotFound { tried } => {
+                assert!(
+                    tried.contains("upstream alpine 3.21"),
+                    "got tried={tried:?}"
+                );
+            }
+            RootfsResolveError::UnsupportedRelease { release, .. } => {
+                // Either route is fine; both signal the same root cause.
+                assert_eq!(release, "3.21");
+            }
+            other => panic!("expected NotFound or UnsupportedRelease, got {other:?}"),
+        }
+    }
+
+    /// Ignored — pulls a real ~5 MiB tarball from
+    /// `dl-cdn.alpinelinux.org`. Activate with `cargo test --workspace --
+    /// --ignored rootfs_alpine_real_fetch`.
+    #[tokio::test]
+    #[ignore = "fetches a real Alpine minirootfs from the network"]
+    async fn rootfs_alpine_real_fetch_and_sha_verification() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+
+        let art = resolve_rootfs("alpine:3.21.0", None, &layout, None, None)
+            .await
+            .expect("resolve real alpine");
+
+        match &art.provenance {
+            RootfsProvenance::Upstream {
+                distro, release, ..
+            } => {
+                assert_eq!(distro, "alpine");
+                assert_eq!(release, "3.21.0");
+            }
+            other => panic!("expected Upstream, got {other:?}"),
+        }
+        let meta = std::fs::metadata(&art.tarball_path).expect("tarball metadata");
+        assert!(
+            meta.len() > 1_000_000,
+            "tarball suspiciously small: {} bytes",
+            meta.len(),
+        );
+
+        // Smoke-test unpack into staging — confirms the archive is well-formed
+        // and gzip-detected correctly.
+        let mut staging = crate::staging::BuildStaging::new().expect("staging");
+        staging
+            .unpack_tarball(&art.tarball_path)
+            .expect("unpack alpine minirootfs");
+        // Alpine minirootfs always carries /etc/os-release.
+        let os_release = staging.path().join("etc/os-release");
+        assert!(
+            os_release.is_file(),
+            "missing /etc/os-release in unpacked staging"
+        );
+        let content = std::fs::read_to_string(&os_release).expect("read os-release");
+        assert!(
+            content.contains("Alpine"),
+            "/etc/os-release missing Alpine marker: {content}",
+        );
     }
 }

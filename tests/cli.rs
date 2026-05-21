@@ -199,6 +199,65 @@ fn build_vm_rejects_push_flag() {
 }
 
 #[test]
+fn build_vm_with_rootfs_override_succeeds() {
+    // Verifies the --rootfs-tarball flag short-circuits the resolver chain,
+    // the ROOTFS directive is no longer rejected as `DirectiveNotWired`,
+    // and the staging tree is persisted when --staging-keep is set.
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let efi = scratch.path().join("fake.efi");
+    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
+    bytes.extend_from_slice(&[0u8; 252]);
+    std::fs::write(&efi, &bytes).expect("seed efi");
+
+    // Synthetic rootfs tarball (just /etc/os-release).
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_bytes);
+        builder.mode(tar::HeaderMode::Deterministic);
+        let payload = b"NAME=\"Alpine Linux\"\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "etc/os-release", &payload[..])
+            .expect("append");
+        builder.finish().expect("finish");
+    }
+    let rootfs_tar = scratch.path().join("rootfs.tar");
+    std::fs::write(&rootfs_tar, &tar_bytes).expect("seed tarball");
+
+    let disk_out = scratch.path().join("vm.img");
+    let layout_dir = scratch.path().join("layout");
+    let staging_keep = scratch.path().join("staging");
+
+    umf()
+        .args([
+            "build",
+            "--disk-out",
+            disk_out.to_str().unwrap(),
+            "--bootloader-path",
+            efi.to_str().unwrap(),
+            "--rootfs-tarball",
+            rootfs_tar.to_str().unwrap(),
+            "--staging-keep",
+            staging_keep.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+            fixture("vm_with_rootfs.umf").to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(contains("rootfs: Override"))
+        .stdout(contains("staging:"));
+
+    assert!(
+        staging_keep.join("etc/os-release").is_file(),
+        "staging /etc/os-release missing after build",
+    );
+}
+
+#[test]
 fn build_vm_produces_a_disk_image() {
     let scratch = tempfile::tempdir().expect("scratch tempdir");
     let efi = scratch.path().join("fake.efi");

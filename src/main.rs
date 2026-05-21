@@ -109,6 +109,21 @@ enum Command {
         /// (per spec).
         #[arg(long, value_name = "BYTES")]
         esp_size: Option<u64>,
+        /// VM target: explicit path to a rootfs tarball (gzipped or plain),
+        /// short-circuiting the ROOTFS resolver chain. Useful for air-gapped
+        /// builds and tests.
+        #[arg(long, value_name = "PATH")]
+        rootfs_tarball: Option<PathBuf>,
+        /// VM target: OCI reference to a rootfs artifact (`type=rootfs`)
+        /// the resolver will try to pull when no override is given.
+        #[arg(long, value_name = "REF")]
+        rootfs_ref: Option<String>,
+        /// VM target: persist the unpacked ROOTFS staging tree at this path
+        /// after the build finishes (otherwise it's dropped with the
+        /// tempdir). Mostly a debugging aid until #17 lands the on-disk
+        /// ROOTFS partition.
+        #[arg(long, value_name = "PATH")]
+        staging_keep: Option<PathBuf>,
     },
     /// Inspect a resolved OCI artifact's UMF labels and shape.
     Inspect {
@@ -147,6 +162,9 @@ fn main() -> ExitCode {
             bootloader_ref,
             disk_size,
             esp_size,
+            rootfs_tarball,
+            rootfs_ref,
+            staging_keep,
         } => match run_build(BuildArgs {
             path: &path,
             tag: tag.as_deref(),
@@ -160,6 +178,9 @@ fn main() -> ExitCode {
             bootloader_ref: bootloader_ref.as_deref(),
             disk_size,
             esp_size,
+            rootfs_tarball: rootfs_tarball.as_deref(),
+            rootfs_ref: rootfs_ref.as_deref(),
+            staging_keep: staging_keep.as_deref(),
         }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -261,6 +282,9 @@ struct BuildArgs<'a> {
     bootloader_ref: Option<&'a str>,
     disk_size: Option<u64>,
     esp_size: Option<u64>,
+    rootfs_tarball: Option<&'a Path>,
+    rootfs_ref: Option<&'a str>,
+    staging_keep: Option<&'a Path>,
 }
 
 fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
@@ -409,26 +433,56 @@ fn run_vm_build(
     if let Some(s) = args.esp_size {
         options.esp_size_bytes = s;
     }
+    if let Some(p) = args.rootfs_tarball {
+        options.rootfs_path_override = Some(p.to_path_buf());
+    }
+    if let Some(r) = args.rootfs_ref {
+        options.rootfs_registry_ref = Some(r.to_string());
+    }
+    if let Some(p) = args.staging_keep {
+        options.staging_keep_path = Some(p.to_path_buf());
+    }
 
-    let registry = args.bootloader_ref.map(|_| RegistryClient::new());
+    // Spin up a registry client whenever any registry-shaped lookup is
+    // configured, so the resolvers can pull on demand.
+    let registry =
+        (args.bootloader_ref.is_some() || args.rootfs_ref.is_some()).then(RegistryClient::new);
 
     info!(disk = %disk_out.display(), "building VM disk image");
     let out = rt.block_on(build_vm(ast, layout, registry.as_ref(), disk_out, &options))?;
 
-    let source_descr = out
+    let bootloader_descr = out
         .bootloader_source
         .as_ref()
         .map(|s| format!("{s:?}"))
         .unwrap_or_else(|| "<none>".to_string());
+    let rootfs_descr = out
+        .rootfs_source
+        .as_ref()
+        .map(|s| format!("{s:?}"))
+        .unwrap_or_else(|| "<none>".to_string());
+    let staging_descr = out
+        .staging_path
+        .as_ref()
+        .map(|p| format!("{}", p.display()))
+        .unwrap_or_else(|| "<dropped>".to_string());
     println!(
-        "Built VM disk: {disk}\n  size: {size} bytes\n  ESP: {esp_start}..+{esp_size}\n  firmware: {fw:?}\n  bootloader: {bl:?} ({src})",
+        "Built VM disk: {disk}\n  \
+         size: {size} bytes\n  \
+         ESP: {esp_start}..+{esp_size}\n  \
+         firmware: {fw:?}\n  \
+         bootloader: {bl:?} ({bsrc})\n  \
+         rootfs: {rsrc}\n  \
+         staging: {staging}",
         disk = out.disk_path.display(),
         size = out.disk_size_bytes,
         esp_start = out.esp_start_bytes,
         esp_size = out.esp_size_bytes,
         fw = out.firmware,
         bl = out.bootloader,
-        src = source_descr,
+        bsrc = bootloader_descr,
+        rsrc = rootfs_descr,
+        staging = staging_descr,
     );
     Ok(())
 }
