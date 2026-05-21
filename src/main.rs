@@ -26,6 +26,10 @@ use thiserror::Error;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use umf_builder::disk::{DiskBuildError, DiskBuildOptions, build_vm};
+use umf_builder::host_requirements::{
+    DetectedRuntimes, KvmStatus, MissingRuntimeError, compute_requirements, detect_all,
+    verify_requirements,
+};
 use umf_builder::registry::{ImageLayout, RegistryClient, RegistryError};
 use umf_builder::runner::{ContainerRunner, RunnerError};
 use umf_builder::stage::{
@@ -139,6 +143,13 @@ enum Command {
         /// OCI reference (`registry/repo:tag` or `registry/repo@digest`).
         reference: String,
     },
+    /// Report which host runtimes UMF needs and what's actually
+    /// installed. Pass a `.umf` file to scope the report to a specific
+    /// build; without one, the full set of known runtimes is listed.
+    Doctor {
+        /// Optional `.umf` source whose requirements should be checked.
+        path: Option<PathBuf>,
+    },
 }
 
 /// AST output format for `umf parse`.
@@ -202,6 +213,7 @@ fn main() -> ExitCode {
             }
         },
         Command::Inspect { .. } => run_stub("inspect"),
+        Command::Doctor { path } => run_doctor(path.as_deref()),
     }
 }
 
@@ -246,6 +258,112 @@ fn run_stub(name: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+// ── `umf doctor` ────────────────────────────────────────────────────────────
+
+fn run_doctor(path: Option<&Path>) -> ExitCode {
+    let detected = detect_all();
+    print_doctor_report(&detected);
+
+    // When a source file is supplied, scope a per-build verdict.
+    if let Some(path) = path {
+        println!();
+        match std::fs::read_to_string(path) {
+            Err(err) => {
+                eprintln!("error: cannot read {}: {err}", path.display());
+                return ExitCode::FAILURE;
+            }
+            Ok(source) => match umf_parser::parse(&source) {
+                Err(diagnostics) => {
+                    let source_name = path.display().to_string();
+                    let mut stderr = std::io::stderr().lock();
+                    for diag in &diagnostics {
+                        let _ = umf_parser::diagnostics::report(
+                            diag,
+                            &mut stderr,
+                            &source_name,
+                            &source,
+                        );
+                    }
+                    return ExitCode::FAILURE;
+                }
+                Ok(ast) => {
+                    let required = compute_requirements(&ast);
+                    println!("This build needs:");
+                    if required.container_runtime {
+                        println!(
+                            "  - container runtime ({})",
+                            detected
+                                .container_runtime
+                                .as_ref()
+                                .map(|r| format!("FOUND: {}", r.kind.name()))
+                                .unwrap_or_else(|| "MISSING".into()),
+                        );
+                    }
+                    if required.qemu {
+                        println!(
+                            "  - qemu-system-x86_64 ({})",
+                            if detected.qemu_path.is_some() {
+                                "FOUND".to_string()
+                            } else {
+                                "MISSING".to_string()
+                            },
+                        );
+                    }
+                    if required.kvm {
+                        println!(
+                            "  - /dev/kvm ({})",
+                            match detected.kvm_status {
+                                KvmStatus::Accessible => "ACCESSIBLE".to_string(),
+                                KvmStatus::PresentNoPermission =>
+                                    "PRESENT BUT NO PERMISSION (add user to `kvm` group)".into(),
+                                KvmStatus::Absent => "ABSENT (TCG fallback will be slow)".into(),
+                            },
+                        );
+                    }
+                    if !required.container_runtime && !required.qemu && !required.kvm {
+                        println!("  - nothing! (pure-Rust pipeline covers this build)");
+                    }
+                    match verify_requirements(&required) {
+                        Ok(_) => println!("Status: ready to build."),
+                        Err(err) => {
+                            println!("Status: blocked");
+                            eprintln!("{err}");
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                }
+            },
+        }
+    }
+
+    ExitCode::SUCCESS
+}
+
+fn print_doctor_report(detected: &DetectedRuntimes) {
+    println!("Detected runtimes on this host:");
+    match &detected.container_runtime {
+        Some(r) => println!(
+            "  container runtime: {} at {}",
+            r.kind.name(),
+            r.path.display()
+        ),
+        None => println!("  container runtime: <none on PATH>"),
+    }
+    match &detected.qemu_path {
+        Some(p) => println!("  qemu-system-x86_64: {}", p.display()),
+        None => println!("  qemu-system-x86_64: <none on PATH>"),
+    }
+    println!(
+        "  /dev/kvm: {}",
+        match detected.kvm_status {
+            KvmStatus::Accessible => "accessible".to_string(),
+            KvmStatus::PresentNoPermission =>
+                "present, no permission (add user to `kvm` group)".into(),
+            KvmStatus::Absent => "absent (no hardware acceleration)".into(),
+        },
+    );
+}
+
 // ── `umf build` ─────────────────────────────────────────────────────────────
 
 #[derive(Debug, Error)]
@@ -268,6 +386,8 @@ enum CliBuildError {
     PushOnVm,
     #[error("--secret / --platform are only meaningful for container builds")]
     ContainerFlagsOnVm,
+    #[error("{0}")]
+    MissingRuntime(#[from] MissingRuntimeError),
     #[error("registry: {0}")]
     Registry(#[from] RegistryError),
     #[error("runtime: {0}")]
@@ -318,6 +438,19 @@ fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
             return Err(CliBuildError::Parse);
         }
     };
+
+    // Verify the host carries every runtime this build will exercise
+    // *before* we resolve / stage / write anything. Fast feedback when
+    // qemu / docker / podman is missing.
+    let required = compute_requirements(&ast);
+    let detected = verify_requirements(&required)?;
+    if required.qemu && !detected.kvm_status.is_accessible() {
+        eprintln!(
+            "warning: /dev/kvm is not accessible ({:?}); VM RUN steps will fall back to \
+             slow TCG software emulation",
+            detected.kvm_status,
+        );
+    }
 
     let layout_dir = match args.layout_dir_override {
         Some(p) => p.to_path_buf(),

@@ -10,6 +10,7 @@
 
 pub mod disk;
 pub mod filesystem;
+pub mod host_requirements;
 pub mod image;
 pub mod initrd;
 pub mod introspect;

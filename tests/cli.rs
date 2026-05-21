@@ -46,7 +46,32 @@ fn help_prints_subcommands() {
         .success()
         .stdout(contains("parse"))
         .stdout(contains("build"))
-        .stdout(contains("inspect"));
+        .stdout(contains("inspect"))
+        .stdout(contains("doctor"));
+}
+
+#[test]
+fn doctor_reports_host_state() {
+    umf()
+        .arg("doctor")
+        .assert()
+        .success()
+        .stdout(contains("Detected runtimes on this host:"))
+        .stdout(contains("container runtime:"))
+        .stdout(contains("qemu-system-x86_64:"))
+        .stdout(contains("/dev/kvm:"));
+}
+
+#[test]
+fn doctor_with_file_scopes_to_that_build() {
+    // The minimal VM fixture (FROM scratch + FIRMWARE + BOOTLOADER) needs
+    // nothing on the host — pure-Rust pipeline covers it.
+    umf()
+        .args(["doctor", fixture("vm_minimal.umf").to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(contains("This build needs:"))
+        .stdout(contains("Status: ready to build."));
 }
 
 #[test]
