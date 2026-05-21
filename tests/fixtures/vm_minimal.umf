@@ -1,0 +1,3 @@
+FROM scratch
+FIRMWARE uefi
+BOOTLOADER systemd-boot

@@ -167,6 +167,73 @@ fn build_requires_tag() {
 }
 
 #[test]
+fn build_vm_requires_disk_out() {
+    umf()
+        .args(["build", fixture("vm_minimal.umf").to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(contains("--disk-out"));
+}
+
+#[test]
+fn build_vm_rejects_push_flag() {
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let efi = scratch.path().join("fake.efi");
+    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
+    bytes.extend_from_slice(&[0u8; 252]);
+    std::fs::write(&efi, &bytes).expect("seed efi");
+
+    umf()
+        .args([
+            "build",
+            "--disk-out",
+            scratch.path().join("vm.img").to_str().unwrap(),
+            "--bootloader-path",
+            efi.to_str().unwrap(),
+            "--push",
+            fixture("vm_minimal.umf").to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("--push"));
+}
+
+#[test]
+fn build_vm_produces_a_disk_image() {
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let efi = scratch.path().join("fake.efi");
+    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
+    bytes.extend_from_slice(&[0u8; 252]);
+    std::fs::write(&efi, &bytes).expect("seed efi");
+
+    let disk_out = scratch.path().join("vm.img");
+    let layout_dir = scratch.path().join("layout");
+
+    umf()
+        .args([
+            "build",
+            "--disk-out",
+            disk_out.to_str().unwrap(),
+            "--bootloader-path",
+            efi.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+            fixture("vm_minimal.umf").to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(contains("Built VM disk"))
+        .stdout(contains("firmware: Uefi"))
+        .stdout(contains("bootloader: SystemdBoot"));
+
+    let disk = std::fs::read(&disk_out).expect("read disk");
+    // Protective MBR signature at LBA 0 (0x55, 0xAA at offset 510-511).
+    assert_eq!(&disk[510..512], &[0x55, 0xAA], "protective MBR missing");
+    // GPT header at LBA 1.
+    assert_eq!(&disk[512..520], b"EFI PART", "GPT signature missing");
+}
+
+#[test]
 fn build_rejects_unknown_secret_key() {
     // Even before docker runs, secret-spec parsing should fail clearly.
     umf()

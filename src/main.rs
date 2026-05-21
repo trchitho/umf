@@ -25,11 +25,13 @@ use oci_client::secrets::RegistryAuth;
 use thiserror::Error;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+use umf_builder::disk::{DiskBuildError, DiskBuildOptions, build_vm};
 use umf_builder::registry::{ImageLayout, RegistryClient, RegistryError};
 use umf_builder::runner::{ContainerRunner, RunnerError};
 use umf_builder::stage::{
     BuildError, BuilderOptions, SecretInput, SecretSource, build_multi_stage,
 };
+use umf_core::ast::{Ast, FromSource};
 
 /// Universal Machine Format command-line interface.
 #[derive(Debug, Parser)]
@@ -40,6 +42,10 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+// `Build` carries a dozen optional fields (container + VM target). The
+// resulting variant size dwarfs `Parse` / `Inspect`, but the enum lives for
+// a fraction of a second per process — boxing would just add ceremony.
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Parse a UMF source file and print the AST.
     Parse {
@@ -49,33 +55,60 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ParseFormat::Pretty)]
         format: ParseFormat,
     },
-    /// Build a UMF source file into an OCI artifact (container target).
+    /// Build a UMF source file into an OCI artifact (container target) or a
+    /// sparse disk image (VM target). The target is inferred from the source:
+    /// `FROM scratch` + a boot chain selects the VM target; any other `FROM`
+    /// selects the container target.
     Build {
         /// Path to a `.umf` source file.
         path: PathBuf,
-        /// Reference under which the built image is registered (e.g.
-        /// `registry.example.com/repo:tag`). The same value is used as the
-        /// runtime image tag, so `docker run <tag>` works after the build.
+        /// Container target: reference under which the built image is
+        /// registered (e.g. `registry.example.com/repo:tag`). Required for
+        /// container builds. The same value is used as the runtime image tag,
+        /// so `docker run <tag>` works after the build. VM builds ignore it
+        /// in this release (an OCI artifact for VM builds lands in a
+        /// follow-up).
         #[arg(long)]
-        tag: String,
-        /// Target platform in `os/arch` form (e.g. `linux/amd64`).
+        tag: Option<String>,
+        /// Container target: target platform in `os/arch` form (e.g.
+        /// `linux/amd64`).
         #[arg(long)]
         platform: Option<String>,
-        /// BuildKit secret in `id=<id>,src=<path>` or `id=<id>,env=<NAME>`
-        /// form. Repeatable.
+        /// Container target: BuildKit secret in `id=<id>,src=<path>` or
+        /// `id=<id>,env=<NAME>` form. Repeatable.
         #[arg(long, value_name = "SPEC")]
         secret: Vec<String>,
-        /// Push the built image to the registry implied by `--tag`.
+        /// Container target: push the built image to the registry implied
+        /// by `--tag`.
         #[arg(long)]
         push: bool,
         /// Override the OCI image-layout directory. Defaults to
         /// `$XDG_CACHE_HOME/umf/oci-layout` or `~/.cache/umf/oci-layout`.
         #[arg(long)]
         layout_dir: Option<PathBuf>,
-        /// Allow plain-HTTP push (e.g. for a local `registry:2` running on
-        /// `localhost:<port>`). Off by default.
+        /// Container target: allow plain-HTTP push (e.g. for a local
+        /// `registry:2` running on `localhost:<port>`). Off by default.
         #[arg(long)]
         insecure_registry: bool,
+        /// VM target: output path for the produced sparse raw disk image.
+        /// Required for VM builds.
+        #[arg(long, value_name = "PATH")]
+        disk_out: Option<PathBuf>,
+        /// VM target: explicit path to a `systemd-bootx64.efi` binary,
+        /// short-circuiting the bootloader resolver.
+        #[arg(long, value_name = "PATH")]
+        bootloader_path: Option<PathBuf>,
+        /// VM target: OCI reference to a bootloader artifact (`type=bootloader`)
+        /// the resolver will try to pull when no override is given.
+        #[arg(long, value_name = "REF")]
+        bootloader_ref: Option<String>,
+        /// VM target: total disk image size in bytes. Defaults to 512 MiB.
+        #[arg(long, value_name = "BYTES")]
+        disk_size: Option<u64>,
+        /// VM target: EFI System Partition size in bytes. Defaults to 500 MiB
+        /// (per spec).
+        #[arg(long, value_name = "BYTES")]
+        esp_size: Option<u64>,
     },
     /// Inspect a resolved OCI artifact's UMF labels and shape.
     Inspect {
@@ -109,15 +142,25 @@ fn main() -> ExitCode {
             push,
             layout_dir,
             insecure_registry,
-        } => match run_build(
-            &path,
-            &tag,
+            disk_out,
+            bootloader_path,
+            bootloader_ref,
+            disk_size,
+            esp_size,
+        } => match run_build(BuildArgs {
+            path: &path,
+            tag: tag.as_deref(),
             platform,
-            &secret,
+            secret_specs: &secret,
             push,
-            layout_dir.as_deref(),
+            layout_dir_override: layout_dir.as_deref(),
             insecure_registry,
-        ) {
+            disk_out: disk_out.as_deref(),
+            bootloader_path: bootloader_path.as_deref(),
+            bootloader_ref: bootloader_ref.as_deref(),
+            disk_size,
+            esp_size,
+        }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
@@ -183,31 +226,49 @@ enum CliBuildError {
     InvalidSecretSpec(String, String),
     #[error("cannot resolve layout directory: {0}")]
     LayoutDir(String),
+    #[error("--tag is required for container builds (got `FROM {0}`)")]
+    MissingContainerTag(String),
+    #[error("--disk-out is required for VM builds (FROM scratch)")]
+    MissingDiskOut,
+    #[error("--push is only meaningful for container builds")]
+    PushOnVm,
+    #[error("--secret / --platform are only meaningful for container builds")]
+    ContainerFlagsOnVm,
     #[error("registry: {0}")]
     Registry(#[from] RegistryError),
     #[error("runtime: {0}")]
     Runner(#[from] RunnerError),
-    #[error("build: {0}")]
+    #[error("build (container): {0}")]
     Build(#[from] BuildError),
+    #[error("build (vm): {0}")]
+    Disk(#[from] DiskBuildError),
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
 }
 
-#[allow(clippy::too_many_arguments)] // CLI surface; clarity > grouping
-fn run_build(
-    path: &Path,
-    tag: &str,
+/// Bundled `umf build` flags. Threaded through `run_build` to avoid an
+/// 11-argument function signature.
+struct BuildArgs<'a> {
+    path: &'a Path,
+    tag: Option<&'a str>,
     platform: Option<String>,
-    secret_specs: &[String],
+    secret_specs: &'a [String],
     push: bool,
-    layout_dir_override: Option<&Path>,
+    layout_dir_override: Option<&'a Path>,
     insecure_registry: bool,
-) -> Result<(), CliBuildError> {
-    let source = std::fs::read_to_string(path).map_err(|err| CliBuildError::ReadFile {
-        path: path.display().to_string(),
+    disk_out: Option<&'a Path>,
+    bootloader_path: Option<&'a Path>,
+    bootloader_ref: Option<&'a str>,
+    disk_size: Option<u64>,
+    esp_size: Option<u64>,
+}
+
+fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
+    let source = std::fs::read_to_string(args.path).map_err(|err| CliBuildError::ReadFile {
+        path: args.path.display().to_string(),
         err,
     })?;
-    let source_name = path.display().to_string();
+    let source_name = args.path.display().to_string();
     let ast = match umf_parser::parse(&source) {
         Ok(ast) => ast,
         Err(diagnostics) => {
@@ -219,46 +280,79 @@ fn run_build(
         }
     };
 
-    // Validate the tag now so we don't waste a multi-minute build on a typo.
-    let reference: Reference = tag
-        .parse()
-        .map_err(|e: oci_client::ParseError| CliBuildError::InvalidTag(e.to_string()))?;
-
-    let secrets = secret_specs
-        .iter()
-        .map(|s| parse_secret_spec(s).map_err(|e| CliBuildError::InvalidSecretSpec(s.clone(), e)))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let context_dir = path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-
-    let layout_dir = match layout_dir_override {
+    let layout_dir = match args.layout_dir_override {
         Some(p) => p.to_path_buf(),
         None => default_layout_dir()?,
     };
     let layout = ImageLayout::init(&layout_dir)?;
     info!(layout = %layout_dir.display(), "layout ready");
 
+    let rt = tokio::runtime::Runtime::new()?;
+
+    if is_vm_build(&ast) {
+        run_vm_build(&args, &ast, &layout, &layout_dir, &rt)
+    } else {
+        run_container_build(&args, &ast, &layout, &layout_dir, &rt)
+    }
+}
+
+fn is_vm_build(ast: &Ast) -> bool {
+    ast.stages
+        .first()
+        .map(|s| matches!(s.from.source, FromSource::Scratch))
+        .unwrap_or(false)
+}
+
+fn run_container_build(
+    args: &BuildArgs<'_>,
+    ast: &Ast,
+    layout: &ImageLayout,
+    layout_dir: &Path,
+    rt: &tokio::runtime::Runtime,
+) -> Result<(), CliBuildError> {
+    let tag = args.tag.ok_or_else(|| {
+        // First-stage FROM is non-scratch — surface it for context.
+        let from = ast
+            .stages
+            .first()
+            .and_then(|s| match &s.from.source {
+                FromSource::Reference(r) => Some(r.value.clone()),
+                FromSource::Scratch => None,
+            })
+            .unwrap_or_else(|| "<unknown>".into());
+        CliBuildError::MissingContainerTag(from)
+    })?;
+
+    let reference: Reference = tag
+        .parse()
+        .map_err(|e: oci_client::ParseError| CliBuildError::InvalidTag(e.to_string()))?;
+
+    let secrets = args
+        .secret_specs
+        .iter()
+        .map(|s| parse_secret_spec(s).map_err(|e| CliBuildError::InvalidSecretSpec(s.clone(), e)))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let context_dir = args
+        .path
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+
     let runner = ContainerRunner::detect()?;
     info!(runtime = runner.name(), binary = %runner.binary().display(), "runtime detected");
 
     let options = BuilderOptions {
         secrets,
-        platform,
+        platform: args.platform.clone(),
         keep_runtime_tag: true,
     };
 
-    // We need a tokio runtime to drive the async builder; building the
-    // runtime here keeps `main` synchronous and side-steps the
-    // `#[tokio::main]` cascade through clap derive output.
-    let rt = tokio::runtime::Runtime::new()?;
     let entry = rt.block_on(build_multi_stage(
         &runner,
-        &layout,
+        layout,
         &context_dir,
-        &ast,
+        ast,
         tag,
         &options,
     ))?;
@@ -269,10 +363,10 @@ fn run_build(
     );
     println!("Built {tag} -> {digest}", digest = entry.digest);
 
-    if push {
-        let client = registry_client_for(&reference, insecure_registry);
+    if args.push {
+        let client = registry_client_for(&reference, args.insecure_registry);
         info!(reference = %tag, "pushing to registry");
-        rt.block_on(client.push(&reference, tag, &layout, &RegistryAuth::Anonymous))?;
+        rt.block_on(client.push(&reference, tag, layout, &RegistryAuth::Anonymous))?;
         println!("Pushed {tag}");
     } else {
         println!(
@@ -281,6 +375,61 @@ fn run_build(
         );
     }
 
+    Ok(())
+}
+
+fn run_vm_build(
+    args: &BuildArgs<'_>,
+    ast: &Ast,
+    layout: &ImageLayout,
+    _layout_dir: &Path,
+    rt: &tokio::runtime::Runtime,
+) -> Result<(), CliBuildError> {
+    let disk_out = args.disk_out.ok_or(CliBuildError::MissingDiskOut)?;
+
+    // Container-only flags don't apply to the VM target — flag clearly rather
+    // than silently dropping them.
+    if args.push {
+        return Err(CliBuildError::PushOnVm);
+    }
+    if args.platform.is_some() || !args.secret_specs.is_empty() {
+        return Err(CliBuildError::ContainerFlagsOnVm);
+    }
+
+    let mut options = DiskBuildOptions::default();
+    if let Some(p) = args.bootloader_path {
+        options.bootloader_path_override = Some(p.to_path_buf());
+    }
+    if let Some(r) = args.bootloader_ref {
+        options.bootloader_registry_ref = Some(r.to_string());
+    }
+    if let Some(s) = args.disk_size {
+        options.disk_size_bytes = s;
+    }
+    if let Some(s) = args.esp_size {
+        options.esp_size_bytes = s;
+    }
+
+    let registry = args.bootloader_ref.map(|_| RegistryClient::new());
+
+    info!(disk = %disk_out.display(), "building VM disk image");
+    let out = rt.block_on(build_vm(ast, layout, registry.as_ref(), disk_out, &options))?;
+
+    let source_descr = out
+        .bootloader_source
+        .as_ref()
+        .map(|s| format!("{s:?}"))
+        .unwrap_or_else(|| "<none>".to_string());
+    println!(
+        "Built VM disk: {disk}\n  size: {size} bytes\n  ESP: {esp_start}..+{esp_size}\n  firmware: {fw:?}\n  bootloader: {bl:?} ({src})",
+        disk = out.disk_path.display(),
+        size = out.disk_size_bytes,
+        esp_start = out.esp_start_bytes,
+        esp_size = out.esp_size_bytes,
+        fw = out.firmware,
+        bl = out.bootloader,
+        src = source_descr,
+    );
     Ok(())
 }
 

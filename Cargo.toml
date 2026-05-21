@@ -69,6 +69,10 @@ sha2 = "0.10"
 hex = "0.4"
 tar = "0.4"
 tempfile = "3"
+# VM target — GPT partition tables + FAT32 filesystem, pure-Rust so the
+# builder does not require host-side `sgdisk` / `mkfs.fat` utilities.
+gpt = "4"
+fatfs = "0.3"
 # Dev-only — CLI integration tests + builder integration tests.
 assert_cmd = "2"
 insta = { version = "1", features = ["json"] }

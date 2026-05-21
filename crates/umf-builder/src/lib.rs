@@ -8,6 +8,7 @@
 //! Depends on `umf-core`; deliberately does **not** depend on `umf-parser` —
 //! the AST is the shared interface between the two.
 
+pub mod disk;
 pub mod image;
 pub mod introspect;
 pub mod registry;
