@@ -1,0 +1,427 @@
+//! INITRD generation — pack a minimal initramfs that the kernel can pivot
+//! into the squashfs ROOTFS at boot.
+//!
+//! Round 3, issue #50. After [`crate::kernel::install_into_staging`] has
+//! placed `vmlinuz-<release>` + `lib/modules/<release>/` into the staging
+//! tree, this module emits a gzipped CPIO newc archive carrying:
+//!
+//! * `/init` — a shell script that loads `virtio_blk` + `squashfs` modules,
+//!   mounts `/dev/vda2` (the disk's second partition) as the rootfs, and
+//!   `switch_root`s into it.
+//! * `/bin/busybox` — copied from the staging rootfs. Provides `sh`,
+//!   `mount`, `insmod`, `switch_root`, etc. via the multi-call binary.
+//! * `/bin/sh` and friends — symlinks into `/bin/busybox`.
+//! * Essential kernel modules from the staging modules tree.
+//! * `/sysroot` — empty mountpoint for the final rootfs.
+//!
+//! The CPIO writer is a self-contained ~200-line implementation of the
+//! newc format ([`cpio_newc`]) — no crate dependency beyond `flate2` for
+//! gzip compression, which umf-builder already pulls in.
+//!
+//! The init script is intentionally minimal and Alpine-shaped: it assumes
+//! `/bin/busybox` exists in the rootfs and that the kernel's virtio block
+//! and SquashFS modules are present at conventional paths under
+//! `/lib/modules/<release>/kernel/`. Other distros work in principle but
+//! may need a different module set — when that day comes, the script
+//! becomes a per-distro template.
+
+use std::io::{self, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use thiserror::Error;
+use tracing::{debug, info};
+
+use crate::kernel::KernelLayout;
+use crate::staging::BuildStaging;
+
+mod cpio_newc;
+pub use cpio_newc::{CpioEntry, CpioKind, CpioWriter};
+
+// ── Errors ──────────────────────────────────────────────────────────────────
+
+/// Errors produced by [`generate_initramfs`].
+#[derive(Debug, Error)]
+pub enum InitrdError {
+    /// The staging tree didn't carry the host binaries the init script
+    /// needs (`/bin/busybox`). Without a usable shell-and-utilities
+    /// binary the produced initramfs would panic on `exec` of `/init`.
+    #[error(
+        "staging rootfs is missing `{0}` — initramfs needs busybox (or an \
+         equivalent multi-call binary) to bring up the kernel's userland"
+    )]
+    MissingBusybox(PathBuf),
+
+    /// Underlying I/O error.
+    #[error("I/O: {0}")]
+    Io(#[from] io::Error),
+}
+
+// ── Result ──────────────────────────────────────────────────────────────────
+
+/// Description of a successfully generated initramfs.
+#[derive(Debug, Clone)]
+pub struct InitrdReport {
+    /// Final filename used on the ESP (e.g. `"initramfs-6.6.79.img"`).
+    pub filename: String,
+    /// Uncompressed CPIO size, in bytes.
+    pub cpio_size_bytes: usize,
+    /// Compressed (`gzip`) size, in bytes — this is what the firmware
+    /// reads.
+    pub compressed_size_bytes: usize,
+    /// Number of modules embedded in the initramfs.
+    pub modules_count: usize,
+}
+
+// ── Public entry ────────────────────────────────────────────────────────────
+
+/// Generate a minimal initramfs from `staging` + `kernel`. Returns the
+/// gzipped CPIO image as bytes alongside a report describing what's in it.
+///
+/// The caller is responsible for writing the bytes onto the ESP and
+/// referencing them from a systemd-boot entry — that happens in
+/// [`crate::disk::build_vm`] right after the kernel itself is copied.
+pub fn generate_initramfs(
+    staging: &BuildStaging,
+    kernel: &KernelLayout,
+) -> Result<(Vec<u8>, InitrdReport), InitrdError> {
+    info!(
+        release = %kernel.release,
+        "initrd: generating minimal initramfs",
+    );
+
+    let busybox_src = staging.path().join("bin").join("busybox");
+    if !busybox_src.is_file() {
+        return Err(InitrdError::MissingBusybox(busybox_src));
+    }
+    let busybox_bytes = std::fs::read(&busybox_src)?;
+    let busybox_perms = std::fs::metadata(&busybox_src)?.permissions().mode();
+
+    let modules_root = &kernel.modules;
+    let embedded_modules = collect_essential_modules(modules_root)?;
+
+    // Build the CPIO archive.
+    let mut cpio = CpioWriter::new();
+    cpio.push(top_level_dir("."));
+    cpio.push(top_level_dir("bin"));
+    cpio.push(top_level_dir("sbin"));
+    cpio.push(top_level_dir("dev"));
+    cpio.push(top_level_dir("proc"));
+    cpio.push(top_level_dir("sys"));
+    cpio.push(top_level_dir("sysroot"));
+    cpio.push(top_level_dir("lib"));
+    cpio.push(top_level_dir("lib/modules"));
+
+    // busybox + symlinks.
+    cpio.push(CpioEntry {
+        path: PathBuf::from("bin/busybox"),
+        kind: CpioKind::File(busybox_bytes),
+        mode: busybox_perms & 0o7777,
+        ..CpioEntry::default()
+    });
+    for applet in ["sh", "mount", "umount", "modprobe", "insmod", "switch_root"] {
+        cpio.push(CpioEntry {
+            path: PathBuf::from(format!("bin/{applet}")),
+            kind: CpioKind::Symlink(PathBuf::from("busybox")),
+            mode: 0o755,
+            ..CpioEntry::default()
+        });
+    }
+
+    // Modules: ship them under their original layout so insmod can find them
+    // by absolute path.
+    let modules_prefix = PathBuf::from("lib/modules").join(&kernel.release);
+    cpio.push(top_level_dir_path(&modules_prefix));
+    let mut ancestors_added: Vec<PathBuf> = vec![modules_prefix.clone()];
+    for entry in &embedded_modules {
+        let rel = entry.strip_prefix(modules_root).unwrap_or(entry);
+        let dest = modules_prefix.join(rel);
+        if let Some(parent) = dest.parent() {
+            for ancestor in walk_ancestors(parent, &modules_prefix) {
+                if !ancestors_added.contains(&ancestor) {
+                    cpio.push(top_level_dir_path(&ancestor));
+                    ancestors_added.push(ancestor);
+                }
+            }
+        }
+        let bytes = std::fs::read(entry)?;
+        cpio.push(CpioEntry {
+            path: dest,
+            kind: CpioKind::File(bytes),
+            mode: 0o644,
+            ..CpioEntry::default()
+        });
+    }
+
+    // /init shell script.
+    let init_body = build_init_script(&kernel.release, &embedded_modules, modules_root);
+    cpio.push(CpioEntry {
+        path: PathBuf::from("init"),
+        kind: CpioKind::File(init_body.into_bytes()),
+        mode: 0o755,
+        ..CpioEntry::default()
+    });
+
+    let cpio_bytes = cpio.finish();
+    let cpio_size_bytes = cpio_bytes.len();
+
+    // gzip the archive — Linux's initramfs decoder accepts gzip, xz, lz4, …;
+    // gzip is the universal default and we already depend on `flate2`.
+    let mut gz = GzEncoder::new(Vec::new(), Compression::best());
+    gz.write_all(&cpio_bytes)?;
+    let compressed = gz.finish()?;
+
+    let filename = format!("initramfs-{}.img", kernel.release);
+    debug!(
+        filename = %filename,
+        cpio = cpio_size_bytes,
+        compressed = compressed.len(),
+        modules = embedded_modules.len(),
+        "initrd: ready to copy onto ESP",
+    );
+
+    Ok((
+        compressed.clone(),
+        InitrdReport {
+            filename,
+            cpio_size_bytes,
+            compressed_size_bytes: compressed.len(),
+            modules_count: embedded_modules.len(),
+        },
+    ))
+}
+
+// ── Internals ───────────────────────────────────────────────────────────────
+
+fn top_level_dir(name: &str) -> CpioEntry {
+    CpioEntry {
+        path: PathBuf::from(name),
+        kind: CpioKind::Directory,
+        mode: 0o755,
+        ..CpioEntry::default()
+    }
+}
+
+fn top_level_dir_path(path: &Path) -> CpioEntry {
+    CpioEntry {
+        path: path.to_path_buf(),
+        kind: CpioKind::Directory,
+        mode: 0o755,
+        ..CpioEntry::default()
+    }
+}
+
+/// Walk the ancestor chain from `path` (exclusive) up to (but not
+/// including) `root_prefix`, yielding the ancestors in root-first order
+/// so the CPIO archive carries parent directories before their children.
+fn walk_ancestors(path: &Path, root_prefix: &Path) -> Vec<PathBuf> {
+    let mut chain: Vec<PathBuf> = Vec::new();
+    let mut cur = Some(path.to_path_buf());
+    while let Some(p) = cur {
+        if p == root_prefix {
+            break;
+        }
+        chain.push(p.clone());
+        cur = p.parent().map(Path::to_path_buf);
+    }
+    chain.reverse();
+    chain
+}
+
+/// Pick essential kernel modules from `<staging>/lib/modules/<release>/`
+/// — the bare minimum to bring up virtio-blk + SquashFS so the init script
+/// can mount the rootfs partition.
+///
+/// Walks `modules_root/kernel/` looking for module files (`*.ko` or
+/// `*.ko.gz` or `*.ko.xz`) matching a small allowlist of basenames.
+fn collect_essential_modules(modules_root: &Path) -> Result<Vec<PathBuf>, InitrdError> {
+    const ESSENTIAL_MODULE_STEMS: &[&str] = &[
+        "virtio",
+        "virtio_ring",
+        "virtio_pci",
+        "virtio_pci_modern_dev",
+        "virtio_blk",
+        "squashfs",
+    ];
+
+    let kernel_dir = modules_root.join("kernel");
+    if !kernel_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+
+    let mut out: Vec<PathBuf> = Vec::new();
+    for entry in walkdir::WalkDir::new(&kernel_dir).into_iter().flatten() {
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let stem = module_stem(&name);
+        if ESSENTIAL_MODULE_STEMS.contains(&stem.as_str()) {
+            out.push(entry.path().to_path_buf());
+        }
+    }
+    // Stable order: virtio bases first, then virtio_blk, then squashfs.
+    out.sort();
+    Ok(out)
+}
+
+fn module_stem(filename: &str) -> String {
+    // Strip a single `.ko` / `.ko.gz` / `.ko.xz` / `.ko.zst` suffix.
+    let trimmed = filename
+        .strip_suffix(".ko.zst")
+        .or_else(|| filename.strip_suffix(".ko.xz"))
+        .or_else(|| filename.strip_suffix(".ko.gz"))
+        .or_else(|| filename.strip_suffix(".ko"))
+        .unwrap_or(filename);
+    trimmed.to_string()
+}
+
+fn build_init_script(release: &str, modules: &[PathBuf], modules_root: &Path) -> String {
+    let mut s = String::new();
+    s.push_str("#!/bin/sh\n");
+    s.push_str("# UMF initramfs init — minimal squashfs rootfs pivot.\n");
+    s.push_str("set -eu\n");
+    s.push_str("export PATH=/bin:/sbin\n");
+    s.push('\n');
+    s.push_str("# Early mounts.\n");
+    s.push_str("mount -t proc proc /proc\n");
+    s.push_str("mount -t sysfs sysfs /sys\n");
+    s.push_str("mount -t devtmpfs devtmpfs /dev\n");
+    s.push('\n');
+    s.push_str("# Bring up the kernel modules we need to see the rootfs disk.\n");
+    s.push_str("# `insmod` ignores missing files so a kernel that has these\n");
+    s.push_str("# compiled-in (no .ko present) still boots.\n");
+    for m in modules {
+        let rel = m.strip_prefix(modules_root).unwrap_or(m);
+        let in_initrd = PathBuf::from("/lib/modules").join(release).join(rel);
+        s.push_str(&format!(
+            "insmod {} 2>/dev/null || true\n",
+            in_initrd.display()
+        ));
+    }
+    s.push('\n');
+    s.push_str("# Mount the squashfs rootfs (the second partition of the disk).\n");
+    s.push_str("# `vda` for virtio-blk; `sda` if running on plain IDE/AHCI.\n");
+    s.push_str("ROOT=/dev/vda2\n");
+    s.push_str("[ -b /dev/sda2 ] && ROOT=/dev/sda2\n");
+    s.push_str("mount -t squashfs -o ro \"$ROOT\" /sysroot\n");
+    s.push('\n');
+    s.push_str("# Pivot.\n");
+    s.push_str("exec switch_root /sysroot /sbin/init\n");
+    s
+}
+
+// ── Tests ───────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn seed_staging_alpine_shape(release: &str) -> BuildStaging {
+        let staging = BuildStaging::new().expect("staging");
+        let root = staging.path();
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        std::fs::write(root.join("bin/busybox"), b"#fake-busybox-ELF").unwrap();
+        // Modules tree.
+        let modules_dir = root
+            .join("lib")
+            .join("modules")
+            .join(release)
+            .join("kernel");
+        std::fs::create_dir_all(modules_dir.join("drivers/block")).unwrap();
+        std::fs::create_dir_all(modules_dir.join("drivers/virtio")).unwrap();
+        std::fs::create_dir_all(modules_dir.join("fs/squashfs")).unwrap();
+        std::fs::write(modules_dir.join("drivers/block/virtio_blk.ko"), b"VBLK").unwrap();
+        std::fs::write(modules_dir.join("drivers/virtio/virtio.ko"), b"VRTO").unwrap();
+        std::fs::write(modules_dir.join("drivers/virtio/virtio_ring.ko"), b"VRNG").unwrap();
+        std::fs::write(modules_dir.join("drivers/virtio/virtio_pci.ko"), b"VPCI").unwrap();
+        std::fs::write(modules_dir.join("fs/squashfs/squashfs.ko"), b"SQFS").unwrap();
+        // Some random non-essential module we must not pick up.
+        std::fs::write(modules_dir.join("drivers/virtio/virtio_net.ko"), b"NETP").unwrap();
+        staging
+    }
+
+    fn synthetic_kernel_layout(staging_root: &Path, release: &str) -> KernelLayout {
+        KernelLayout {
+            release: release.into(),
+            vmlinuz: staging_root.join("boot").join(format!("vmlinuz-{release}")),
+            modules: staging_root.join("lib").join("modules").join(release),
+        }
+    }
+
+    #[test]
+    fn rejects_staging_without_busybox() {
+        let staging = BuildStaging::new().expect("staging");
+        let kernel = synthetic_kernel_layout(staging.path(), "6.6.79");
+        let err = generate_initramfs(&staging, &kernel).unwrap_err();
+        match err {
+            InitrdError::MissingBusybox(p) => assert!(p.to_string_lossy().ends_with("bin/busybox")),
+            other => panic!("expected MissingBusybox, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn picks_only_essential_modules() {
+        let release = "6.6.79";
+        let staging = seed_staging_alpine_shape(release);
+        let kernel = synthetic_kernel_layout(staging.path(), release);
+        let (_, report) = generate_initramfs(&staging, &kernel).expect("generate");
+        // 5 essential modules (virtio, virtio_ring, virtio_pci, virtio_blk,
+        // squashfs); virtio_net is intentionally excluded.
+        assert_eq!(report.modules_count, 5, "report: {report:?}");
+    }
+
+    #[test]
+    fn produces_valid_gzip_cpio() {
+        let release = "6.6.79";
+        let staging = seed_staging_alpine_shape(release);
+        let kernel = synthetic_kernel_layout(staging.path(), release);
+        let (bytes, report) = generate_initramfs(&staging, &kernel).expect("generate");
+
+        // First two bytes are gzip's 0x1f 0x8b magic.
+        assert_eq!(&bytes[..2], &[0x1f, 0x8b], "missing gzip magic");
+        assert_eq!(bytes.len(), report.compressed_size_bytes);
+
+        // Decompress and confirm CPIO magic.
+        use flate2::read::GzDecoder;
+        use std::io::Read as _;
+        let mut decoder = GzDecoder::new(&bytes[..]);
+        let mut decompressed = Vec::new();
+        decoder
+            .read_to_end(&mut decompressed)
+            .expect("gunzip initramfs");
+        assert_eq!(decompressed.len(), report.cpio_size_bytes);
+        // CPIO newc archives start with the ASCII string `070701`.
+        assert_eq!(&decompressed[..6], b"070701", "missing CPIO newc magic");
+    }
+
+    #[test]
+    fn init_script_references_modules_and_squashfs_mount() {
+        let release = "6.6.79";
+        let staging = seed_staging_alpine_shape(release);
+        let kernel = synthetic_kernel_layout(staging.path(), release);
+        let (bytes, _) = generate_initramfs(&staging, &kernel).expect("generate");
+
+        use flate2::read::GzDecoder;
+        use std::io::Read as _;
+        let mut decoder = GzDecoder::new(&bytes[..]);
+        let mut decompressed = Vec::new();
+        decoder.read_to_end(&mut decompressed).expect("gunzip");
+        let text = String::from_utf8_lossy(&decompressed);
+        assert!(
+            text.contains("insmod /lib/modules/6.6.79/"),
+            "init missing insmod lines"
+        );
+        assert!(
+            text.contains("mount -t squashfs"),
+            "init missing squashfs mount"
+        );
+        assert!(
+            text.contains("switch_root /sysroot"),
+            "init missing switch_root"
+        );
+    }
+}

@@ -29,10 +29,12 @@ use gpt::{GptConfig, partition_types};
 use thiserror::Error;
 use tracing::{debug, info};
 use umf_core::ast::{
-    Ast, BootloaderKind, Directive, FirmwareKind, FromSource, KernelSource, RootfsSource, Stage,
+    Ast, BootloaderKind, Directive, FirmwareKind, FromSource, InitrdGenerator, KernelSource,
+    RootfsSource, Stage,
 };
 
 use crate::filesystem::FilesystemError;
+use crate::initrd::{InitrdError, InitrdReport, generate_initramfs};
 use crate::kernel::{KernelInstallError, KernelLayout, install_into_staging};
 use crate::registry::{ImageLayout, RegistryClient};
 use crate::resolver::{
@@ -158,6 +160,16 @@ pub enum DiskBuildError {
     #[error("rootfs filesystem: {0}")]
     Filesystem(#[from] FilesystemError),
 
+    /// INITRD generation error.
+    #[error("initrd: {0}")]
+    Initrd(#[from] InitrdError),
+
+    /// An INITRD generator other than `auto`/`none` was selected — `dracut`
+    /// and `mkinitramfs` require distro-specific tooling that the v1
+    /// pure-Rust generator deliberately doesn't ship.
+    #[error("INITRD {0} is not implemented in this release (only `auto` and `none`)")]
+    UnsupportedInitrdGenerator(&'static str),
+
     /// Underlying GPT-write error from the `gpt` crate.
     #[error("GPT: {0}")]
     Gpt(#[from] gpt::GptError),
@@ -265,9 +277,12 @@ pub struct DiskBuildOutput {
     pub kernel_source: Option<KernelProvenance>,
     /// Kernel layout in staging — release identifier + on-disk paths for
     /// `vmlinuz` and the modules tree, set when a kernel was installed.
-    /// Consumers (INITRD generator #50, ESP populator) read this to find
-    /// what to ship onward.
+    /// Consumers (INITRD generator, ESP populator) read this to find what
+    /// to ship onward.
     pub kernel_layout: Option<KernelLayout>,
+    /// Summary of the generated initramfs (`None` when no kernel was
+    /// staged or `INITRD none` was explicit).
+    pub initrd_report: Option<InitrdReport>,
     /// First byte of the ROOTFS partition within the disk file (`None`
     /// when no L1+ staging needed a partition).
     pub rootfs_start_bytes: Option<u64>,
@@ -305,7 +320,20 @@ pub async fn build_vm(
     let bootloader = pick_bootloader(stage);
     let rootfs_directive = pick_rootfs(stage);
     let kernel_directive = pick_kernel(stage);
+    let initrd_directive = pick_initrd(stage);
     check_unwired_directives(stage)?;
+
+    // Validate INITRD generator selection up-front so we don't waste
+    // resolver effort on something we'd reject anyway.
+    match initrd_directive {
+        Some(InitrdGenerator::Dracut) => {
+            return Err(DiskBuildError::UnsupportedInitrdGenerator("dracut"));
+        }
+        Some(InitrdGenerator::Mkinitramfs) => {
+            return Err(DiskBuildError::UnsupportedInitrdGenerator("mkinitramfs"));
+        }
+        _ => {}
+    }
 
     if firmware == FirmwareKind::UefiSecure {
         return Err(DiskBuildError::SecureBootNotImplemented);
@@ -380,6 +408,22 @@ pub async fn build_vm(
         (None, None)
     };
 
+    // INITRD generation. Builds a minimal initramfs when a kernel is staged
+    // and the directive isn't `INITRD none`. The actual bytes are passed to
+    // `populate_esp` below so they end up on the ESP alongside the kernel.
+    let (initrd_report, initrd_bytes) = match (&kernel_layout, initrd_directive) {
+        (Some(_), Some(InitrdGenerator::None)) => {
+            debug!("initrd: `INITRD none` explicit — skipping generation");
+            (None, None)
+        }
+        (Some(klayout), _) => {
+            let (bytes, report) = generate_initramfs(&staging, klayout)?;
+            (Some(report), Some(bytes))
+        }
+        // No kernel → no initramfs makes sense (nothing to boot from).
+        _ => (None, None),
+    };
+
     let part_layout = write_gpt(disk_path, &plan, needs_staging)?;
     let esp_start = part_layout.esp_first_lba * LOGICAL_BLOCK_SIZE;
     let esp_size = part_layout.esp_size_lba * LOGICAL_BLOCK_SIZE;
@@ -390,6 +434,9 @@ pub async fn build_vm(
         esp_size,
         resolved.as_ref(),
         kernel_layout.as_ref(),
+        initrd_bytes
+            .as_deref()
+            .zip(initrd_report.as_ref().map(|r| r.filename.as_str())),
     )?;
 
     let (rootfs_start_bytes, rootfs_size_bytes) =
@@ -421,6 +468,7 @@ pub async fn build_vm(
         rootfs_source,
         kernel_source,
         kernel_layout,
+        initrd_report,
         rootfs_start_bytes,
         rootfs_size_bytes,
         staging_path,
@@ -548,6 +596,20 @@ fn pick_kernel(stage: &Stage) -> Option<&str> {
     None
 }
 
+/// Pull the `INITRD <generator>` directive out of the stage.
+///
+/// Returns `Some(generator)` for any explicit value, `None` when the
+/// directive is absent (default behaviour: build a minimal initramfs when
+/// a kernel is staged).
+fn pick_initrd(stage: &Stage) -> Option<InitrdGenerator> {
+    for directive in &stage.directives {
+        if let Directive::Initrd(i) = directive {
+            return Some(i.generator);
+        }
+    }
+    None
+}
+
 fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildError> {
     for directive in &stage.directives {
         match directive {
@@ -556,17 +618,10 @@ fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildError> {
             | Directive::Bootloader(_)
             | Directive::Rootfs(_)
             | Directive::Kernel(_)
+            | Directive::Initrd(_)
             | Directive::Label(_)
             | Directive::Env(_)
             | Directive::Arg(_) => {}
-
-            // Boot-chain directives this PR doesn't wire — slated for #50/#17.
-            Directive::Initrd(_) => {
-                return Err(DiskBuildError::DirectiveNotWired {
-                    directive: "INITRD",
-                    hint: "lands with INITRD generation in #50",
-                });
-            }
 
             // Build-step / runtime-config directives — wired in #18 (RUN
             // micro-VM backend) and #19 (runtime config).
@@ -754,15 +809,17 @@ fn write_gpt(
 
 /// Format the ESP as FAT32 and populate it: install the bootloader at
 /// `/EFI/BOOT/BOOTX64.EFI` (when supplied), copy `vmlinuz-<release>` from
-/// the staging tree into the ESP root, and write the systemd-boot
-/// `loader/loader.conf` + `loader/entries/umf.conf` so the firmware boots
-/// the staged kernel.
+/// the staging tree into the ESP root, write the initramfs alongside it
+/// (when supplied), and emit the systemd-boot `loader/loader.conf` +
+/// `loader/entries/umf.conf` so the firmware boots the staged kernel
+/// referencing the initrd.
 fn populate_esp(
     disk_path: &Path,
     esp_start_bytes: u64,
     esp_size_bytes: u64,
     bootloader: Option<&BootloaderArtifact>,
     kernel: Option<&KernelLayout>,
+    initrd: Option<(&[u8], &str)>,
 ) -> Result<(), DiskBuildError> {
     let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
     let mut view = PartitionView::new(file, esp_start_bytes, esp_size_bytes);
@@ -814,14 +871,24 @@ fn populate_esp(
             std::io::copy(&mut src, &mut dst)?;
             dst.flush()?;
 
-            // Write a systemd-boot entry referring to the kernel by its
-            // ESP-relative path. INITRD is omitted in this release — when #50
-            // lands, an `initrd /initramfs-<release>` line will be added here.
+            // Copy the initramfs into the ESP root (when one was generated)
+            // so the systemd-boot entry can reference it on the same volume.
+            let initrd_line = if let Some((initrd_bytes, initrd_name)) = initrd {
+                let mut initrd_dst = root.create_file(initrd_name)?;
+                initrd_dst.write_all(initrd_bytes)?;
+                initrd_dst.flush()?;
+                format!("initrd /{initrd_name}\n")
+            } else {
+                String::new()
+            };
+
+            // Write a systemd-boot entry referring to the kernel + initrd
+            // by their ESP-relative paths.
             let entries_dir = loader_dir.create_dir("entries")?;
             let mut entry = entries_dir.create_file("umf.conf")?;
             let entry_body = format!(
-                "title UMF\nversion {release}\nlinux /{vmlinuz}\noptions \
-                 root=/dev/sda2 rootfstype=squashfs ro console=ttyS0,115200n8\n",
+                "title UMF\nversion {release}\nlinux /{vmlinuz}\n{initrd_line}options \
+                 root=/dev/vda2 rootfstype=squashfs ro console=ttyS0,115200n8\n",
                 release = k.release,
                 vmlinuz = vmlinuz_name,
             );
@@ -1063,9 +1130,9 @@ mod tests {
     async fn rejects_unwired_directive() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
-        // KERNEL is wired as of #16; INITRD still pending (#50). Use INITRD
-        // as the marker that the unwired-directive guard still fires.
-        let ast = parse("FROM scratch\nFIRMWARE uefi\nINITRD auto\n").expect("parse");
+        // L0..L3 directives are wired through #50; HOSTNAME is the simplest
+        // still-pending directive (#19's runtime-config scope).
+        let ast = parse("FROM scratch\nFIRMWARE uefi\nHOSTNAME example\n").expect("parse");
         let disk = dir.path().join("disk.img");
         let err = build_vm(
             &ast,
@@ -1077,7 +1144,9 @@ mod tests {
         .await
         .unwrap_err();
         match err {
-            DiskBuildError::DirectiveNotWired { directive, .. } => assert_eq!(directive, "INITRD"),
+            DiskBuildError::DirectiveNotWired { directive, .. } => {
+                assert_eq!(directive, "HOSTNAME")
+            }
             other => panic!("expected DirectiveNotWired, got {other:?}"),
         }
     }
@@ -1264,12 +1333,15 @@ mod tests {
     async fn kernel_directive_resolves_and_installs_into_staging() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
+        // `INITRD none` so this test doesn't require busybox in the
+        // synthetic rootfs (initrd generation is exercised separately).
         let ast = parse(
             "FROM scratch\n\
              FIRMWARE uefi\n\
              BOOTLOADER systemd-boot\n\
              ROOTFS alpine:3.21.0\n\
-             KERNEL linux:6.6.79\n",
+             KERNEL linux:6.6.79\n\
+             INITRD none\n",
         )
         .expect("parse");
         let disk = dir.path().join("disk.img");
@@ -1331,12 +1403,15 @@ mod tests {
     async fn rootfs_kernel_build_produces_two_partition_disk() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
+        // `INITRD none` so this test doesn't require busybox in the
+        // synthetic rootfs.
         let ast = parse(
             "FROM scratch\n\
              FIRMWARE uefi\n\
              BOOTLOADER systemd-boot\n\
              ROOTFS alpine:3.21.0\n\
-             KERNEL linux:6.6.79\n",
+             KERNEL linux:6.6.79\n\
+             INITRD none\n",
         )
         .expect("parse");
         let disk = dir.path().join("disk.img");
@@ -1415,6 +1490,115 @@ mod tests {
             "entry: {entry_str}"
         );
         assert!(entry_str.contains("rootfstype=squashfs"));
+    }
+
+    #[tokio::test]
+    async fn initrd_lands_on_esp_with_loader_entry_referencing_it() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let ast = parse(
+            "FROM scratch\n\
+             FIRMWARE uefi\n\
+             BOOTLOADER systemd-boot\n\
+             ROOTFS alpine:3.21.0\n\
+             KERNEL linux:6.6.79\n",
+        )
+        .expect("parse");
+        let disk = dir.path().join("disk.img");
+
+        // ROOTFS-shaped tarball that includes /bin/busybox so the initramfs
+        // generator finds the multi-call binary it copies into the cpio.
+        let release = "6.6.79";
+        let mut rootfs_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut rootfs_bytes);
+            b.mode(tar::HeaderMode::Deterministic);
+            for (path, payload) in [
+                ("etc/os-release", &b"NAME=\"Alpine Linux\"\n"[..]),
+                ("bin/busybox", &b"#fake-busybox-ELF"[..]),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(payload.len() as u64);
+                h.set_mode(0o755);
+                h.set_cksum();
+                b.append_data(&mut h, path, payload).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let rootfs_tarball = dir.path().join("rootfs.tar");
+        std::fs::write(&rootfs_tarball, &rootfs_bytes).unwrap();
+
+        // Kernel tarball that carries an essential module so the initrd
+        // generator has something to embed.
+        let mut kernel_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut kernel_bytes);
+            b.mode(tar::HeaderMode::Deterministic);
+            for (path, payload) in [
+                (format!("boot/vmlinuz-{release}"), &b"fake-kernel"[..]),
+                (
+                    format!("lib/modules/{release}/kernel/fs/squashfs/squashfs.ko"),
+                    &b"SQFS"[..],
+                ),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(payload.len() as u64);
+                h.set_mode(0o644);
+                h.set_cksum();
+                b.append_data(&mut h, &path, payload).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        let kernel_tarball = dir.path().join("kernel.tar");
+        std::fs::write(&kernel_tarball, &kernel_bytes).unwrap();
+
+        let efi = dir.path().join("fake.efi");
+        write_fake_efi_to(&efi).unwrap();
+
+        let opts = DiskBuildOptions {
+            bootloader_path_override: Some(efi),
+            rootfs_path_override: Some(rootfs_tarball),
+            kernel_path_override: Some(kernel_tarball),
+            ..DiskBuildOptions::default()
+        };
+
+        let out = build_vm(&ast, &layout, None, &disk, &opts)
+            .await
+            .expect("build_vm");
+
+        let report = out.initrd_report.expect("initrd_report present");
+        assert_eq!(report.filename, format!("initramfs-{release}.img"));
+        assert!(report.modules_count >= 1, "report: {report:?}");
+
+        // Inspect the ESP: vmlinuz, initramfs, and the loader entry that
+        // references both.
+        let esp_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disk)
+            .expect("reopen esp");
+        let view = PartitionView::new(esp_file, out.esp_start_bytes, out.esp_size_bytes);
+        let fs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
+        let root = fs.root_dir();
+
+        let mut initrd_file = root.open_file(&report.filename).expect("initramfs on ESP");
+        let mut initrd_bytes = Vec::new();
+        initrd_file.read_to_end(&mut initrd_bytes).expect("read");
+        // The cpio is gzipped; expect the gzip magic.
+        assert_eq!(&initrd_bytes[..2], &[0x1f, 0x8b], "initramfs not gzip");
+
+        let loader_dir = root.open_dir("loader").expect("loader");
+        let entries_dir = loader_dir.open_dir("entries").expect("entries");
+        let mut entry = entries_dir.open_file("umf.conf").expect("umf.conf");
+        let mut entry_bytes = Vec::new();
+        entry.read_to_end(&mut entry_bytes).expect("read entry");
+        let entry_str = std::str::from_utf8(&entry_bytes).expect("utf-8");
+        assert!(
+            entry_str.contains(&format!("initrd /{}", report.filename)),
+            "entry missing initrd reference: {entry_str}",
+        );
+        assert!(entry_str.contains("linux /vmlinuz-6.6.79"));
+        assert!(entry_str.contains("root=/dev/vda2"));
     }
 
     #[tokio::test]

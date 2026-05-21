@@ -11,6 +11,7 @@
 pub mod disk;
 pub mod filesystem;
 pub mod image;
+pub mod initrd;
 pub mod introspect;
 pub mod kernel;
 pub mod registry;
