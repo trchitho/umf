@@ -17,5 +17,6 @@ pub mod kernel;
 pub mod registry;
 pub mod resolver;
 pub mod runner;
+pub mod runtime_config;
 pub mod stage;
 pub mod staging;

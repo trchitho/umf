@@ -41,6 +41,7 @@ use crate::resolver::{
     BootloaderArtifact, BootloaderResolveError, KernelProvenance, KernelResolveError,
     RootfsProvenance, RootfsResolveError, resolve_bootloader, resolve_kernel, resolve_rootfs,
 };
+use crate::runtime_config::{RuntimeConfigError, RuntimeConfigReport, apply_runtime_config};
 use crate::staging::{BuildStaging, StagingError};
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -170,6 +171,11 @@ pub enum DiskBuildError {
     #[error("INITRD {0} is not implemented in this release (only `auto` and `none`)")]
     UnsupportedInitrdGenerator(&'static str),
 
+    /// Runtime-config (EXPOSE / ENABLE / DISABLE / HOSTNAME / LOCALE /
+    /// TIMEZONE) emission failed.
+    #[error("runtime config: {0}")]
+    RuntimeConfig(#[from] RuntimeConfigError),
+
     /// Underlying GPT-write error from the `gpt` crate.
     #[error("GPT: {0}")]
     Gpt(#[from] gpt::GptError),
@@ -283,6 +289,10 @@ pub struct DiskBuildOutput {
     /// Summary of the generated initramfs (`None` when no kernel was
     /// staged or `INITRD none` was explicit).
     pub initrd_report: Option<InitrdReport>,
+    /// Summary of the runtime-config directives that wrote into staging
+    /// (HOSTNAME / LOCALE / TIMEZONE / EXPOSE / ENABLE / DISABLE). `None`
+    /// when no staging tree was created (no ROOTFS / KERNEL).
+    pub runtime_config: Option<RuntimeConfigReport>,
     /// First byte of the ROOTFS partition within the disk file (`None`
     /// when no L1+ staging needed a partition).
     pub rootfs_start_bytes: Option<u64>,
@@ -408,6 +418,16 @@ pub async fn build_vm(
         (None, None)
     };
 
+    // Runtime config (HOSTNAME / LOCALE / TIMEZONE / EXPOSE / ENABLE /
+    // DISABLE / ENTRYPOINT) — only applied when a staging tree was built
+    // (those directives all write files into /etc, which only makes sense
+    // when there's a rootfs).
+    let runtime_config_report = if needs_staging {
+        Some(apply_runtime_config(stage, &mut staging)?)
+    } else {
+        None
+    };
+
     // INITRD generation. Builds a minimal initramfs when a kernel is staged
     // and the directive isn't `INITRD none`. The actual bytes are passed to
     // `populate_esp` below so they end up on the ESP alongside the kernel.
@@ -469,6 +489,7 @@ pub async fn build_vm(
         kernel_source,
         kernel_layout,
         initrd_report,
+        runtime_config: runtime_config_report,
         rootfs_start_bytes,
         rootfs_size_bytes,
         staging_path,
@@ -621,25 +642,25 @@ fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildError> {
             | Directive::Initrd(_)
             | Directive::Label(_)
             | Directive::Env(_)
-            | Directive::Arg(_) => {}
-
-            // Build-step / runtime-config directives — wired in #18 (RUN
-            // micro-VM backend) and #19 (runtime config).
-            Directive::Run(_)
-            | Directive::Add(_)
-            | Directive::Shell(_)
-            | Directive::User(_)
-            | Directive::Workdir(_)
+            | Directive::Arg(_)
             | Directive::Entrypoint(_)
             | Directive::Expose(_)
             | Directive::Enable(_)
             | Directive::Disable(_)
             | Directive::Hostname(_)
             | Directive::Locale(_)
-            | Directive::Timezone(_) => {
+            | Directive::Timezone(_) => {}
+
+            // Build-step directives — still pending the #18 micro-VM RUN
+            // backend.
+            Directive::Run(_)
+            | Directive::Add(_)
+            | Directive::Shell(_)
+            | Directive::User(_)
+            | Directive::Workdir(_) => {
                 return Err(DiskBuildError::DirectiveNotWired {
                     directive: directive_name(directive),
-                    hint: "lands with RUN micro-VM backend (#18) / runtime config (#19)",
+                    hint: "lands with the RUN micro-VM backend (#18)",
                 });
             }
         }
@@ -1130,9 +1151,9 @@ mod tests {
     async fn rejects_unwired_directive() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
-        // L0..L3 directives are wired through #50; HOSTNAME is the simplest
-        // still-pending directive (#19's runtime-config scope).
-        let ast = parse("FROM scratch\nFIRMWARE uefi\nHOSTNAME example\n").expect("parse");
+        // L0..L3 + runtime config are wired through #19; RUN still belongs to
+        // #18 (micro-VM RUN backend).
+        let ast = parse("FROM scratch\nFIRMWARE uefi\nRUN echo hi\n").expect("parse");
         let disk = dir.path().join("disk.img");
         let err = build_vm(
             &ast,
@@ -1145,7 +1166,7 @@ mod tests {
         .unwrap_err();
         match err {
             DiskBuildError::DirectiveNotWired { directive, .. } => {
-                assert_eq!(directive, "HOSTNAME")
+                assert_eq!(directive, "RUN")
             }
             other => panic!("expected DirectiveNotWired, got {other:?}"),
         }
