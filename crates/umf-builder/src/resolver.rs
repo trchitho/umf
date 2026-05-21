@@ -25,6 +25,7 @@ use oci_client::secrets::RegistryAuth;
 use tempfile::TempDir;
 use thiserror::Error;
 use tracing::{debug, info, warn};
+use umf_core::architecture::Architecture;
 use umf_core::ast::BootloaderKind;
 use umf_core::l0::{L0Kind, Payload};
 
@@ -119,6 +120,7 @@ pub enum BootloaderSource {
 /// bootloaders either.
 pub async fn resolve_bootloader(
     kind: BootloaderKind,
+    architecture: Architecture,
     registry: Option<&RegistryClient>,
     layout: &ImageLayout,
     override_path: Option<&Path>,
@@ -160,7 +162,7 @@ pub async fn resolve_bootloader(
         }
     }
 
-    for host in host_paths(kind) {
+    for host in host_paths(kind, architecture) {
         tried.push(format!("host {}", host.display()));
         if host.is_file() {
             debug!(path = %host.display(), "bootloader: host fallback hit");
@@ -271,16 +273,17 @@ fn find_efi_in_layer(layer_bytes: &[u8]) -> Option<Vec<u8>> {
     None
 }
 
-fn host_paths(kind: BootloaderKind) -> Vec<PathBuf> {
+fn host_paths(kind: BootloaderKind, architecture: Architecture) -> Vec<PathBuf> {
+    let efi_name = architecture.systemd_boot_filename();
     match kind {
         BootloaderKind::SystemdBoot => vec![
             // Debian, Ubuntu, Arch — installed by the `systemd` (or
             // `systemd-boot`) package.
-            PathBuf::from("/usr/lib/systemd/boot/efi/systemd-bootx64.efi"),
+            PathBuf::from(format!("/usr/lib/systemd/boot/efi/{efi_name}")),
             // Fedora, RHEL — split into the `systemd-boot-unsigned` package.
-            PathBuf::from("/usr/lib/systemd-boot/systemd-bootx64.efi"),
+            PathBuf::from(format!("/usr/lib/systemd-boot/{efi_name}")),
             // Alternate path some distros use under /lib instead of /usr/lib.
-            PathBuf::from("/lib/systemd/boot/efi/systemd-bootx64.efi"),
+            PathBuf::from(format!("/lib/systemd/boot/efi/{efi_name}")),
         ],
         // GRUB is not wired in this release — disk.rs rejects it earlier — but
         // the host-path table exists so future expansion lands here cleanly.
@@ -432,6 +435,7 @@ pub enum RootfsProvenance {
 ///    distros return [`RootfsResolveError::UnsupportedDistro`].
 pub async fn resolve_rootfs(
     reference: &str,
+    architecture: Architecture,
     registry: Option<&RegistryClient>,
     layout: &ImageLayout,
     override_path: Option<&Path>,
@@ -484,7 +488,7 @@ pub async fn resolve_rootfs(
     match distro.as_str() {
         "alpine" => {
             tried.push(format!("upstream alpine {release}"));
-            match fetch_alpine_minirootfs(&release).await {
+            match fetch_alpine_minirootfs(&release, architecture).await {
                 Ok(art) => Ok(art),
                 Err(err) => {
                     warn!(?err, "rootfs: upstream alpine fetch failed");
@@ -573,14 +577,21 @@ fn read_rootfs_from_cache(
     })
 }
 
+/// Base URL of the Alpine package CDN (without trailing slash). Defining
+/// it as a constant means future mirror support is a one-line override
+/// + an env-var hook, not a search-and-replace across the codebase.
+const ALPINE_CDN_BASE_URL: &str = "https://dl-cdn.alpinelinux.org/alpine";
+
 /// Fetch the Alpine minirootfs tarball for `release` (e.g. `"3.21.0"`)
-/// from the official CDN.
+/// from the official CDN, for the requested CPU architecture.
 ///
-/// v1 supports x86_64 only. The release must be a full `X.Y.Z` triple
-/// because the CDN URL embeds it verbatim — we don't query the directory
-/// listing yet, so shorthand like `"3.21"` returns
-/// [`RootfsResolveError::UnsupportedRelease`].
-async fn fetch_alpine_minirootfs(release: &str) -> Result<RootfsArtifact, RootfsResolveError> {
+/// The release must be a full `X.Y.Z` triple because the CDN URL embeds
+/// it verbatim — we don't query the directory listing yet, so shorthand
+/// like `"3.21"` returns [`RootfsResolveError::UnsupportedRelease`].
+async fn fetch_alpine_minirootfs(
+    release: &str,
+    architecture: Architecture,
+) -> Result<RootfsArtifact, RootfsResolveError> {
     let parts: Vec<&str> = release.split('.').collect();
     if parts.len() != 3 {
         return Err(RootfsResolveError::UnsupportedRelease {
@@ -592,10 +603,10 @@ async fn fetch_alpine_minirootfs(release: &str) -> Result<RootfsArtifact, Rootfs
                 .into(),
         });
     }
-    let arch = "x86_64";
+    let arch = architecture.linux_arch_string();
     let major_minor = format!("{}.{}", parts[0], parts[1]);
     let url = format!(
-        "https://dl-cdn.alpinelinux.org/alpine/v{major_minor}/releases/{arch}/\
+        "{ALPINE_CDN_BASE_URL}/v{major_minor}/releases/{arch}/\
          alpine-minirootfs-{release}-{arch}.tar.gz",
     );
     let sha_url = format!("{url}.sha256");
@@ -685,9 +696,18 @@ async fn fetch_alpine_minirootfs(release: &str) -> Result<RootfsArtifact, Rootfs
     })
 }
 
+/// User-Agent string sent on every HTTPS request the resolver makes.
+/// Version pulled from `CARGO_PKG_VERSION` at build time so it tracks the
+/// crate's release without manual edits.
+const UMF_USER_AGENT: &str = concat!(
+    "umf-builder/",
+    env!("CARGO_PKG_VERSION"),
+    " (sovereign-build)"
+);
+
 fn build_http_client() -> Result<reqwest::Client, RootfsResolveError> {
     reqwest::Client::builder()
-        .user_agent("umf-builder/0.1 (sovereign-build)")
+        .user_agent(UMF_USER_AGENT)
         .build()
         .map_err(|e| RootfsResolveError::Upstream {
             url: "<client-build>".into(),
@@ -955,6 +975,7 @@ mod tests {
 
         let art = resolve_bootloader(
             BootloaderKind::SystemdBoot,
+            Architecture::host(),
             None,
             &layout,
             Some(&efi_path),
@@ -983,6 +1004,7 @@ mod tests {
         // `None` for kind via the `None` variant which yields no host paths.
         let result = resolve_bootloader(
             BootloaderKind::None,
+            Architecture::host(),
             None,
             &layout,
             None,
@@ -1060,9 +1082,16 @@ mod tests {
         let tarball = dir.path().join("custom-rootfs.tar.gz");
         fs::write(&tarball, b"fake-tarball-bytes").expect("seed");
 
-        let art = resolve_rootfs("alpine:3.21.0", None, &layout, Some(&tarball), None)
-            .await
-            .expect("resolve");
+        let art = resolve_rootfs(
+            "alpine:3.21.0",
+            Architecture::host(),
+            None,
+            &layout,
+            Some(&tarball),
+            None,
+        )
+        .await
+        .expect("resolve");
 
         assert_eq!(art.tarball_path, tarball);
         assert_eq!(art.provenance, RootfsProvenance::Override(tarball));
@@ -1074,9 +1103,16 @@ mod tests {
         let layout = ImageLayout::init(dir.path()).expect("init");
         let missing = dir.path().join("nope.tar.gz");
 
-        let err = resolve_rootfs("alpine:3.21.0", None, &layout, Some(&missing), None)
-            .await
-            .unwrap_err();
+        let err = resolve_rootfs(
+            "alpine:3.21.0",
+            Architecture::host(),
+            None,
+            &layout,
+            Some(&missing),
+            None,
+        )
+        .await
+        .unwrap_err();
         match err {
             RootfsResolveError::Io(io_err) => {
                 assert_eq!(io_err.kind(), std::io::ErrorKind::NotFound);
@@ -1115,9 +1151,16 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("init");
 
-        let err = resolve_rootfs("debian:bookworm", None, &layout, None, None)
-            .await
-            .unwrap_err();
+        let err = resolve_rootfs(
+            "debian:bookworm",
+            Architecture::host(),
+            None,
+            &layout,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
         match err {
             RootfsResolveError::UnsupportedDistro(d) => assert_eq!(d, "debian"),
             other => panic!("expected UnsupportedDistro, got {other:?}"),
@@ -1132,9 +1175,16 @@ mod tests {
         // `alpine:3.21` is 2-parts; first cut needs `alpine:3.21.0`. The
         // resolver short-circuits before touching the network — so this
         // test runs in any environment.
-        let err = resolve_rootfs("alpine:3.21", None, &layout, None, None)
-            .await
-            .unwrap_err();
+        let err = resolve_rootfs(
+            "alpine:3.21",
+            Architecture::host(),
+            None,
+            &layout,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
         // Wrapped in NotFound after the upstream fetch fallthrough warning.
         match err {
             RootfsResolveError::NotFound { tried } => {
@@ -1263,9 +1313,16 @@ mod tests {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("init");
 
-        let art = resolve_rootfs("alpine:3.21.0", None, &layout, None, None)
-            .await
-            .expect("resolve real alpine");
+        let art = resolve_rootfs(
+            "alpine:3.21.0",
+            Architecture::host(),
+            None,
+            &layout,
+            None,
+            None,
+        )
+        .await
+        .expect("resolve real alpine");
 
         match &art.provenance {
             RootfsProvenance::Upstream {

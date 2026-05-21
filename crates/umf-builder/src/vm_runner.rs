@@ -303,8 +303,9 @@ fn build_qemu_args(
     // 9p share for the staging dir.
     args.push("-virtfs".into());
     args.push(format!(
-        "local,path={},mount_tag=umfstage,security_model=mapped-xattr,id=stage",
+        "local,path={},mount_tag={},security_model=mapped-xattr,id=stage",
         staging_dir.display(),
+        crate::disk::MOUNT_TAG_STAGING,
     ));
 
     // User-mode networking — no bridge or root needed, the guest gets

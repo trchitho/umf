@@ -28,13 +28,14 @@ use tracing_subscriber::EnvFilter;
 use umf_builder::disk::{DiskBuildError, DiskBuildOptions, build_vm};
 use umf_builder::host_requirements::{
     DetectedRuntimes, KvmStatus, MissingRuntimeError, compute_requirements, detect_all,
-    verify_requirements,
+    detect_all_for, verify_requirements, verify_requirements_for,
 };
 use umf_builder::registry::{ImageLayout, RegistryClient, RegistryError};
 use umf_builder::runner::{ContainerRunner, RunnerError};
 use umf_builder::stage::{
     BuildError, BuilderOptions, SecretInput, SecretSource, build_multi_stage,
 };
+use umf_core::architecture::Architecture;
 use umf_core::ast::{Ast, FromSource};
 
 /// Universal Machine Format command-line interface.
@@ -301,7 +302,8 @@ fn run_doctor(path: Option<&Path>) -> ExitCode {
                     }
                     if required.qemu {
                         println!(
-                            "  - qemu-system-x86_64 ({})",
+                            "  - {} ({})",
+                            Architecture::host().qemu_binary_name(),
                             if detected.qemu_path.is_some() {
                                 "FOUND".to_string()
                             } else {
@@ -349,9 +351,10 @@ fn print_doctor_report(detected: &DetectedRuntimes) {
         ),
         None => println!("  container runtime: <none on PATH>"),
     }
+    let qemu_name = Architecture::host().qemu_binary_name();
     match &detected.qemu_path {
-        Some(p) => println!("  qemu-system-x86_64: {}", p.display()),
-        None => println!("  qemu-system-x86_64: <none on PATH>"),
+        Some(p) => println!("  {qemu_name}: {}", p.display()),
+        None => println!("  {qemu_name}: <none on PATH>"),
     }
     println!(
         "  /dev/kvm: {}",
@@ -384,8 +387,10 @@ enum CliBuildError {
     MissingDiskOut,
     #[error("--push is only meaningful for container builds")]
     PushOnVm,
-    #[error("--secret / --platform are only meaningful for container builds")]
-    ContainerFlagsOnVm,
+    #[error("--secret is only meaningful for container builds")]
+    SecretOnVm,
+    #[error("--platform {0:?}: {1}")]
+    BadPlatform(String, String),
     #[error("{0}")]
     MissingRuntime(#[from] MissingRuntimeError),
     #[error("registry: {0}")]
@@ -441,9 +446,16 @@ fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
 
     // Verify the host carries every runtime this build will exercise
     // *before* we resolve / stage / write anything. Fast feedback when
-    // qemu / docker / podman is missing.
+    // qemu / docker / podman is missing. Detection uses the target
+    // architecture (from --platform when supplied) so cross-arch builds
+    // look up `qemu-system-aarch64` not `qemu-system-x86_64`.
+    let preflight_architecture = match &args.platform {
+        Some(p) => Architecture::from_platform_str(p)
+            .map_err(|e| CliBuildError::BadPlatform(p.clone(), e.to_string()))?,
+        None => Architecture::host(),
+    };
     let required = compute_requirements(&ast);
-    let detected = verify_requirements(&required)?;
+    let detected = verify_requirements_for(&required, preflight_architecture)?;
     if required.qemu && !detected.kvm_status.is_accessible() {
         eprintln!(
             "warning: /dev/kvm is not accessible ({:?}); VM RUN steps will fall back to \
@@ -559,14 +571,18 @@ fn run_vm_build(
 ) -> Result<(), CliBuildError> {
     let disk_out = args.disk_out.ok_or(CliBuildError::MissingDiskOut)?;
 
-    // Container-only flags don't apply to the VM target — flag clearly rather
-    // than silently dropping them.
+    // Container-only flags don't apply to the VM target.
     if args.push {
         return Err(CliBuildError::PushOnVm);
     }
-    if args.platform.is_some() || !args.secret_specs.is_empty() {
-        return Err(CliBuildError::ContainerFlagsOnVm);
+    if !args.secret_specs.is_empty() {
+        return Err(CliBuildError::SecretOnVm);
     }
+    let architecture = match &args.platform {
+        Some(p) => Architecture::from_platform_str(p)
+            .map_err(|e| CliBuildError::BadPlatform(p.clone(), e.to_string()))?,
+        None => Architecture::host(),
+    };
 
     let mut options = DiskBuildOptions::default();
     if let Some(p) = args.bootloader_path {
@@ -598,8 +614,11 @@ fn run_vm_build(
     }
     // Thread detected QEMU + KVM through so VM RUN steps know how to
     // spawn the micro-VM. The host-requirements preflight has already
-    // confirmed they're present when RUNs are involved.
-    let detected = detect_all();
+    // confirmed they're present when RUNs are involved. Detection is
+    // scoped to the target architecture so cross-arch builds pick up
+    // `qemu-system-aarch64` rather than `qemu-system-x86_64`.
+    options.architecture = architecture;
+    let detected = detect_all_for(architecture);
     options.qemu_path = detected.qemu_path.clone();
     options.kvm_available = detected.kvm_status.is_accessible();
 

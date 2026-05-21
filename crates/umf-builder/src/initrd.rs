@@ -403,10 +403,11 @@ fn build_run_init_script(release: &str, modules: &[PathBuf], modules_root: &Path
     s.push('\n');
     s.push_str("# Mount the host's staging directory over 9p.\n");
     s.push_str("mkdir -p /sysroot\n");
-    s.push_str(
+    s.push_str(&format!(
         "mount -t 9p -o trans=virtio,version=9p2000.L,access=any \
-                 umfstage /sysroot\n",
-    );
+         {} /sysroot\n",
+        crate::disk::MOUNT_TAG_STAGING,
+    ));
     s.push('\n');
     s.push_str(
         "# Bring up loopback + DHCP on virtio-net for outbound \

@@ -5,6 +5,7 @@
 //! `umf-builder` depend on this crate and nothing more — keeping the dependency
 //! graph a strict tree with the AST as the shared contract.
 
+pub mod architecture;
 pub mod ast;
 pub mod error;
 pub mod l0;

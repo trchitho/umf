@@ -23,6 +23,7 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 use tracing::debug;
+use umf_core::architecture::Architecture;
 use umf_core::ast::{Ast, Directive, FromSource};
 
 // ── What the AST needs ──────────────────────────────────────────────────────
@@ -150,21 +151,27 @@ impl KvmStatus {
 pub enum MissingRuntime {
     /// No container runtime found.
     ContainerRuntime,
-    /// `qemu-system-x86_64` (or arch-equivalent) absent.
-    Qemu,
+    /// `qemu-system-<arch>` absent. The architecture variant records
+    /// which arch the build is targeting so the hint can name the right
+    /// binary.
+    Qemu(Architecture),
 }
 
 impl MissingRuntime {
     /// One-line human-readable installation hint.
-    pub fn hint(self) -> &'static str {
+    pub fn hint(self) -> String {
         match self {
             Self::ContainerRuntime => {
                 "install `docker` (Moby) or `podman` — both expose the runc/containerd \
                  stack the container target needs"
+                    .into()
             }
-            Self::Qemu => {
-                "install `qemu-system-x86_64` — required by VM-target `RUN` directives \
-                 (the micro-VM backend boots the in-progress disk to execute the command)"
+            Self::Qemu(arch) => {
+                format!(
+                    "install `{}` — required by VM-target `RUN` directives \
+                     (the micro-VM backend boots the in-progress disk to execute the command)",
+                    arch.qemu_binary_name(),
+                )
             }
         }
     }
@@ -198,13 +205,23 @@ pub struct MissingRuntimeError {
 pub fn verify_requirements(
     req: &RequiredRuntimes,
 ) -> Result<DetectedRuntimes, MissingRuntimeError> {
-    let detected = detect_all();
+    verify_requirements_for(req, Architecture::host())
+}
+
+/// Variant of [`verify_requirements`] that detects the QEMU binary for
+/// a specific target architecture rather than the build host's. Use
+/// when the AST sets a cross-arch `--platform`.
+pub fn verify_requirements_for(
+    req: &RequiredRuntimes,
+    architecture: Architecture,
+) -> Result<DetectedRuntimes, MissingRuntimeError> {
+    let detected = detect_all_for(architecture);
     let mut missing: Vec<MissingRuntime> = Vec::new();
     if req.container_runtime && detected.container_runtime.is_none() {
         missing.push(MissingRuntime::ContainerRuntime);
     }
     if req.qemu && detected.qemu_path.is_none() {
-        missing.push(MissingRuntime::Qemu);
+        missing.push(MissingRuntime::Qemu(architecture));
     }
     if missing.is_empty() {
         Ok(detected)
@@ -216,10 +233,20 @@ pub fn verify_requirements(
 /// Detect every known runtime, regardless of what `RequiredRuntimes`
 /// asked for. Useful for `umf doctor` and CLI introspection — the full
 /// snapshot regardless of what a specific build needs.
+///
+/// Shorthand for [`detect_all_for`] with [`Architecture::host`] — i.e.
+/// detection probes the QEMU binary matching the build host's CPU.
 pub fn detect_all() -> DetectedRuntimes {
+    detect_all_for(Architecture::host())
+}
+
+/// Detect every known runtime, looking up the QEMU binary appropriate
+/// for `architecture` (so a host building `linux/arm64` VMs detects
+/// `qemu-system-aarch64` rather than `qemu-system-x86_64`).
+pub fn detect_all_for(architecture: Architecture) -> DetectedRuntimes {
     DetectedRuntimes {
         container_runtime: detect_container_runtime(),
-        qemu_path: which_on_path("qemu-system-x86_64"),
+        qemu_path: which_on_path(architecture.qemu_binary_name()),
         kvm_status: probe_kvm(),
     }
 }
@@ -340,15 +367,24 @@ ADD --from=builder /work/output /usr/local/bin/output
         let _ = detected.kvm_status;
     }
 
-    /// Asking for a runtime that isn't present produces a NamedError
-    /// whose `Display` includes both the missing list and a hint.
+    /// Asking for a runtime that isn't present produces an error whose
+    /// `Display` names the missing runtime + a per-architecture hint.
     #[test]
     fn missing_runtime_error_displays_helpfully() {
         let err = MissingRuntimeError {
-            missing: vec![MissingRuntime::Qemu],
+            missing: vec![MissingRuntime::Qemu(Architecture::X86_64)],
         };
         let rendered = format!("{err}");
         assert!(rendered.contains("Qemu"));
         assert!(rendered.contains("install `qemu-system-x86_64`"));
+    }
+
+    #[test]
+    fn missing_qemu_hint_adapts_to_target_architecture() {
+        let err = MissingRuntimeError {
+            missing: vec![MissingRuntime::Qemu(Architecture::Aarch64)],
+        };
+        let rendered = format!("{err}");
+        assert!(rendered.contains("install `qemu-system-aarch64`"));
     }
 }

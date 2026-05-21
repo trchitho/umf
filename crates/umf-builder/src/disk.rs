@@ -28,6 +28,7 @@ use gpt::mbr::ProtectiveMBR;
 use gpt::{GptConfig, partition_types};
 use thiserror::Error;
 use tracing::{debug, info};
+use umf_core::architecture::Architecture;
 use umf_core::ast::{
     Ast, BootloaderKind, Directive, FirmwareKind, FromSource, InitrdGenerator, KernelSource,
     RootfsSource, Stage,
@@ -71,6 +72,24 @@ pub const DEFAULT_DISK_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// primary header, LBA 2..=33 for the primary entry array, and the same
 /// shape mirrored at end-of-disk for the backup. 34 LBAs ≈ 17 KiB per side.
 const GPT_RESERVED_LBA: u64 = 34;
+
+/// Minimum disk-too-small threshold for the ROOTFS partition. Set just
+/// large enough to fit a SquashFS header + a small rootfs (~32 MiB).
+const DEFAULT_ROOTFS_MIN_SIZE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// FAT volume label written into the ESP. FAT32 volume labels are
+/// exactly 11 bytes (padded with spaces) — adjusting requires an
+/// equally-long replacement.
+const ESP_VOLUME_LABEL: &[u8; 11] = b"UMF-ESP    ";
+
+/// systemd-boot entry filename UMF emits under `<ESP>/loader/entries/`.
+/// `loader.conf`'s `default` key references this name (minus the `.conf`
+/// suffix).
+const LOADER_ENTRY_NAME: &str = "umf.conf";
+
+/// Mount tag the host advertises for the 9p staging-dir share to VM RUN
+/// guests. Mirrored in the run-flavour initramfs's mount command.
+pub(crate) const MOUNT_TAG_STAGING: &str = "umfstage";
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
@@ -276,6 +295,12 @@ pub struct DiskBuildOptions {
     /// Whether `/dev/kvm` is accessible — picks between hardware
     /// acceleration and TCG software emulation for VM RUN steps.
     pub kvm_available: bool,
+    /// CPU architecture the produced disk targets. Drives the UEFI
+    /// fallback filename (`BOOTX64.EFI` vs `BOOTAA64.EFI`), the QEMU
+    /// binary name for RUN steps, the systemd-boot binary's name on the
+    /// host-fallback path, and the Alpine CDN URL's arch component.
+    /// Defaults to [`Architecture::host`].
+    pub architecture: Architecture,
 }
 
 impl Default for DiskBuildOptions {
@@ -292,6 +317,7 @@ impl Default for DiskBuildOptions {
             staging_keep_path: None,
             qemu_path: None,
             kvm_available: false,
+            architecture: Architecture::host(),
         }
     }
 }
@@ -415,6 +441,7 @@ pub async fn build_vm(
         kind => Some(
             resolve_bootloader(
                 kind.clone(),
+                options.architecture,
                 registry,
                 layout,
                 options.bootloader_path_override.as_deref(),
@@ -436,6 +463,7 @@ pub async fn build_vm(
     let rootfs_source = if let Some(reference) = rootfs_directive {
         let art = resolve_rootfs(
             reference,
+            options.architecture,
             registry,
             layout,
             options.rootfs_path_override.as_deref(),
@@ -510,6 +538,7 @@ pub async fn build_vm(
         initrd_bytes
             .as_deref()
             .zip(initrd_report.as_ref().map(|r| r.filename.as_str())),
+        options.architecture,
     )?;
 
     let (rootfs_start_bytes, rootfs_size_bytes) =
@@ -848,7 +877,7 @@ fn compute_disk_plan(options: &DiskBuildOptions) -> Result<DiskPlan, DiskBuildEr
     Ok(DiskPlan {
         disk_size_bytes: options.disk_size_bytes,
         esp_size_bytes: options.esp_size_bytes,
-        rootfs_min_size_bytes: 32 * 1024 * 1024,
+        rootfs_min_size_bytes: DEFAULT_ROOTFS_MIN_SIZE_BYTES,
     })
 }
 
@@ -961,11 +990,12 @@ fn write_gpt(
 // ── ESP install ─────────────────────────────────────────────────────────────
 
 /// Format the ESP as FAT32 and populate it: install the bootloader at
-/// `/EFI/BOOT/BOOTX64.EFI` (when supplied), copy `vmlinuz-<release>` from
-/// the staging tree into the ESP root, write the initramfs alongside it
-/// (when supplied), and emit the systemd-boot `loader/loader.conf` +
-/// `loader/entries/umf.conf` so the firmware boots the staged kernel
-/// referencing the initrd.
+/// the architecture's UEFI fallback path (`/EFI/BOOT/BOOTX64.EFI` for
+/// x86_64, `/EFI/BOOT/BOOTAA64.EFI` for aarch64), copy
+/// `vmlinuz-<release>` from the staging tree into the ESP root, write
+/// the initramfs alongside it (when supplied), and emit the systemd-boot
+/// `loader/loader.conf` + `loader/entries/umf.conf` so the firmware
+/// boots the staged kernel referencing the initrd.
 fn populate_esp(
     disk_path: &Path,
     esp_start_bytes: u64,
@@ -973,6 +1003,7 @@ fn populate_esp(
     bootloader: Option<&BootloaderArtifact>,
     kernel: Option<&KernelLayout>,
     initrd: Option<(&[u8], &str)>,
+    architecture: Architecture,
 ) -> Result<(), DiskBuildError> {
     let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
     let mut view = PartitionView::new(file, esp_start_bytes, esp_size_bytes);
@@ -981,7 +1012,7 @@ fn populate_esp(
         &mut view,
         FormatVolumeOptions::new()
             .fat_type(FatType::Fat32)
-            .volume_label(*b"UMF-ESP    "),
+            .volume_label(*ESP_VOLUME_LABEL),
     )?;
     view.seek(SeekFrom::Start(0))?;
 
@@ -996,7 +1027,7 @@ fn populate_esp(
         if let Some(artifact) = bootloader {
             let efi = root.create_dir("EFI")?;
             let boot = efi.create_dir("BOOT")?;
-            let mut bootx = boot.create_file("BOOTX64.EFI")?;
+            let mut bootx = boot.create_file(architecture.uefi_fallback_filename())?;
             bootx.write_all(&artifact.bytes)?;
             bootx.flush()?;
         }
@@ -1038,7 +1069,7 @@ fn populate_esp(
             // Write a systemd-boot entry referring to the kernel + initrd
             // by their ESP-relative paths.
             let entries_dir = loader_dir.create_dir("entries")?;
-            let mut entry = entries_dir.create_file("umf.conf")?;
+            let mut entry = entries_dir.create_file(LOADER_ENTRY_NAME)?;
             let entry_body = format!(
                 "title UMF\nversion {release}\nlinux /{vmlinuz}\n{initrd_line}options \
                  root=/dev/vda2 rootfstype=squashfs ro console=ttyS0,115200n8\n",
