@@ -9,6 +9,7 @@
 //! the AST is the shared interface between the two.
 
 pub mod disk;
+pub mod filesystem;
 pub mod image;
 pub mod introspect;
 pub mod kernel;

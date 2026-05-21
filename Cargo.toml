@@ -74,6 +74,14 @@ tempfile = "3"
 # builder does not require host-side `sgdisk` / `mkfs.fat` utilities.
 gpt = "4"
 fatfs = "0.3"
+# ROOTFS partition: squashfs writer. No pure-Rust ext4 writer exists yet,
+# and shell-out to mkfs.ext4 deviates from the sovereignty pattern. Squashfs
+# is mainstream for immutable rootfs images, well-supported by every Linux
+# kernel, and `backhand` is the canonical pure-Rust read/write library.
+backhand = { version = "0.25", default-features = false, features = ["gzip", "xz"] }
+# Recursive directory walking for the squashfs packer (preserves sort order
+# and handles symlinks without resolving them).
+walkdir = "2"
 # ROOTFS resolver upstream-fetch fallback (Alpine minirootfs tarball over
 # HTTPS for v1). default-features off + rustls-tls shares the TLS stack
 # already pulled in by oci-client, so no second TLS dependency lands.

@@ -41,6 +41,10 @@ allow = [
     # Apache-2.0 distribution.
     "CDLA-Permissive-2.0",
     "MPL-2.0",
+    # Boost Software License 1.0 — OSI-approved, FSF-free, compatible with
+    # Apache-2.0 distribution. Pulled in transitively via `xxhash-rust`
+    # (squashfs ROOTFS writer via `backhand`).
+    "BSL-1.0",
 ]
 confidence-threshold = 0.93
 

@@ -32,6 +32,7 @@ use umf_core::ast::{
     Ast, BootloaderKind, Directive, FirmwareKind, FromSource, KernelSource, RootfsSource, Stage,
 };
 
+use crate::filesystem::FilesystemError;
 use crate::kernel::{KernelInstallError, KernelLayout, install_into_staging};
 use crate::registry::{ImageLayout, RegistryClient};
 use crate::resolver::{
@@ -52,11 +53,14 @@ pub const LOGICAL_BLOCK_SIZE: u64 = 512;
 /// [`DiskBuildOptions::esp_size_bytes`].
 pub const DEFAULT_ESP_SIZE_BYTES: u64 = 500 * 1024 * 1024;
 
-/// Default overall disk image size. ESP (500 MiB) + a 12 MiB cushion for
-/// the protective MBR, the GPT primary table, the GPT backup table, and any
-/// non-ESP partitions a follow-up issue (#16 / #17) may carve out. Override
-/// via [`DiskBuildOptions::disk_size_bytes`].
-pub const DEFAULT_DISK_SIZE_BYTES: u64 = 512 * 1024 * 1024;
+/// Default overall disk image size: 2 GiB. Covers the ESP (500 MiB), a
+/// ROOTFS partition (~1.5 GiB, ample for an Alpine minirootfs plus kernel
+/// plus modules), and GPT overhead. Override via
+/// [`DiskBuildOptions::disk_size_bytes`].
+///
+/// Sparse — only blocks actually written consume backing storage, so the
+/// on-disk footprint is closer to a few tens of MiB for a typical build.
+pub const DEFAULT_DISK_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Reserved sectors per GPT header + partition table (in 512-byte LBAs).
 /// The on-disk GPT spec uses LBA 0 for the protective MBR, LBA 1 for the
@@ -149,6 +153,10 @@ pub enum DiskBuildError {
     /// Staging error (tempdir creation, tar unpack, …).
     #[error("staging: {0}")]
     Staging(#[from] StagingError),
+
+    /// ROOTFS partition (squashfs) emit error.
+    #[error("rootfs filesystem: {0}")]
+    Filesystem(#[from] FilesystemError),
 
     /// Underlying GPT-write error from the `gpt` crate.
     #[error("GPT: {0}")]
@@ -257,9 +265,14 @@ pub struct DiskBuildOutput {
     pub kernel_source: Option<KernelProvenance>,
     /// Kernel layout in staging — release identifier + on-disk paths for
     /// `vmlinuz` and the modules tree, set when a kernel was installed.
-    /// Consumers (INITRD generator #50, ESP populator #17) read this to
-    /// find what to ship onward.
+    /// Consumers (INITRD generator #50, ESP populator) read this to find
+    /// what to ship onward.
     pub kernel_layout: Option<KernelLayout>,
+    /// First byte of the ROOTFS partition within the disk file (`None`
+    /// when no L1+ staging needed a partition).
+    pub rootfs_start_bytes: Option<u64>,
+    /// Length of the ROOTFS partition in bytes.
+    pub rootfs_size_bytes: Option<u64>,
     /// Filesystem path the unpacked rootfs staging tree was persisted at,
     /// when [`DiskBuildOptions::staging_keep_path`] was set. `None` means
     /// the staging was dropped at the end of the build (default behaviour).
@@ -367,40 +380,49 @@ pub async fn build_vm(
         (None, None)
     };
 
+    let part_layout = write_gpt(disk_path, &plan, needs_staging)?;
+    let esp_start = part_layout.esp_first_lba * LOGICAL_BLOCK_SIZE;
+    let esp_size = part_layout.esp_size_lba * LOGICAL_BLOCK_SIZE;
+
+    populate_esp(
+        disk_path,
+        esp_start,
+        esp_size,
+        resolved.as_ref(),
+        kernel_layout.as_ref(),
+    )?;
+
+    let (rootfs_start_bytes, rootfs_size_bytes) =
+        match (part_layout.rootfs_first_lba, part_layout.rootfs_size_lba) {
+            (Some(first), Some(size)) => {
+                let start = first * LOGICAL_BLOCK_SIZE;
+                let length = size * LOGICAL_BLOCK_SIZE;
+                if needs_staging {
+                    write_rootfs_partition(disk_path, start, length, &staging)?;
+                }
+                (Some(start), Some(length))
+            }
+            _ => (None, None),
+        };
+
     let staging_path = match (&options.staging_keep_path, needs_staging) {
         (Some(target), true) => Some(persist_staging(staging, target)?),
         _ => None,
     };
 
-    let (esp_first_lba, esp_size_lba) = write_gpt(disk_path, &plan)?;
-
-    if let Some(artifact) = resolved.as_ref() {
-        install_systemd_boot(
-            disk_path,
-            esp_first_lba * LOGICAL_BLOCK_SIZE,
-            esp_size_lba * LOGICAL_BLOCK_SIZE,
-            artifact,
-        )?;
-    } else {
-        // BOOTLOADER none: ESP is created and formatted FAT32 but left empty.
-        format_empty_esp(
-            disk_path,
-            esp_first_lba * LOGICAL_BLOCK_SIZE,
-            esp_size_lba * LOGICAL_BLOCK_SIZE,
-        )?;
-    }
-
     Ok(DiskBuildOutput {
         disk_path: disk_path.to_path_buf(),
         disk_size_bytes: plan.disk_size_bytes,
-        esp_start_bytes: esp_first_lba * LOGICAL_BLOCK_SIZE,
-        esp_size_bytes: esp_size_lba * LOGICAL_BLOCK_SIZE,
+        esp_start_bytes: esp_start,
+        esp_size_bytes: esp_size,
         firmware,
         bootloader,
         bootloader_source: resolved.map(|a| a.source),
         rootfs_source,
         kernel_source,
         kernel_layout,
+        rootfs_start_bytes,
+        rootfs_size_bytes,
         staging_path,
     })
 }
@@ -601,6 +623,10 @@ fn directive_name(d: &Directive) -> &'static str {
 struct DiskPlan {
     disk_size_bytes: u64,
     esp_size_bytes: u64,
+    /// Minimum reasonable ROOTFS size — used for the disk-too-small check
+    /// when we're about to allocate a second partition. Set just large
+    /// enough to fit a SquashFS header + a small rootfs (~32 MiB).
+    rootfs_min_size_bytes: u64,
 }
 
 fn compute_disk_plan(options: &DiskBuildOptions) -> Result<DiskPlan, DiskBuildError> {
@@ -614,17 +640,31 @@ fn compute_disk_plan(options: &DiskBuildOptions) -> Result<DiskPlan, DiskBuildEr
     Ok(DiskPlan {
         disk_size_bytes: options.disk_size_bytes,
         esp_size_bytes: options.esp_size_bytes,
+        rootfs_min_size_bytes: 32 * 1024 * 1024,
     })
 }
 
 // ── GPT emission ────────────────────────────────────────────────────────────
 
+/// Where each partition ended up after [`write_gpt`].
+#[derive(Debug, Clone, Copy)]
+struct PartitionLayout {
+    esp_first_lba: u64,
+    esp_size_lba: u64,
+    rootfs_first_lba: Option<u64>,
+    rootfs_size_lba: Option<u64>,
+}
+
 /// Create the disk file with the requested sparse length and lay down a
-/// protective MBR (LBA 0), GPT primary header (LBA 1) + partition table
-/// (LBA 2..=33), the ESP entry, and the GPT backup at the end-of-disk.
-/// Returns the ESP's first LBA and length in LBAs as resolved by the `gpt`
-/// crate's allocator.
-fn write_gpt(disk_path: &Path, plan: &DiskPlan) -> Result<(u64, u64), DiskBuildError> {
+/// protective MBR (LBA 0), GPT primary header + table, ESP, and (when
+/// `with_rootfs` is true) a ROOTFS partition filling the remaining space
+/// up to the GPT backup. The `gpt` crate handles backup-header placement
+/// at end-of-disk.
+fn write_gpt(
+    disk_path: &Path,
+    plan: &DiskPlan,
+    with_rootfs: bool,
+) -> Result<PartitionLayout, DiskBuildError> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -647,53 +687,85 @@ fn write_gpt(disk_path: &Path, plan: &DiskPlan) -> Result<(u64, u64), DiskBuildE
         .change_partition_count(true)
         .create_from_device(file, None)?;
 
-    let part_id = disk.add_partition("ESP", plan.esp_size_bytes, partition_types::EFI, 0, None)?;
-    let part = disk
+    let esp_id = disk.add_partition("ESP", plan.esp_size_bytes, partition_types::EFI, 0, None)?;
+    let esp = disk
         .partitions()
-        .get(&part_id)
+        .get(&esp_id)
         .ok_or_else(|| io::Error::other("gpt crate did not record the ESP it just added"))?
         .clone();
-    let esp_first_lba = part.first_lba;
-    let esp_size_lba = part.last_lba - part.first_lba + 1;
+    let esp_first_lba = esp.first_lba;
+    let esp_size_lba = esp.last_lba - esp.first_lba + 1;
     debug!(
         first_lba = esp_first_lba,
         size_lba = esp_size_lba,
         "ESP placed by GPT allocator",
     );
 
+    let (rootfs_first_lba, rootfs_size_lba) = if with_rootfs {
+        // Use whatever the GPT allocator says is free after the ESP, minus
+        // the 33-sector cushion the backup needs at end-of-disk. The crate's
+        // `find_free_sectors` reports `(start, length_in_lba)` tuples sorted
+        // by `start`; take the largest after the ESP.
+        let free = disk.find_free_sectors();
+        let largest =
+            free.into_iter()
+                .max_by_key(|(_, len)| *len)
+                .ok_or(DiskBuildError::DiskTooSmall {
+                    disk: plan.disk_size_bytes,
+                    required: plan.esp_size_bytes + plan.rootfs_min_size_bytes,
+                })?;
+        let rootfs_bytes = largest.1 * LOGICAL_BLOCK_SIZE;
+        if rootfs_bytes < plan.rootfs_min_size_bytes {
+            return Err(DiskBuildError::DiskTooSmall {
+                disk: plan.disk_size_bytes,
+                required: plan.esp_size_bytes + plan.rootfs_min_size_bytes,
+            });
+        }
+        let rootfs_id =
+            disk.add_partition("ROOTFS", rootfs_bytes, partition_types::LINUX_FS, 0, None)?;
+        let rootfs = disk
+            .partitions()
+            .get(&rootfs_id)
+            .ok_or_else(|| io::Error::other("gpt crate did not record the ROOTFS partition"))?
+            .clone();
+        debug!(
+            first_lba = rootfs.first_lba,
+            size_lba = rootfs.last_lba - rootfs.first_lba + 1,
+            "ROOTFS placed by GPT allocator",
+        );
+        (
+            Some(rootfs.first_lba),
+            Some(rootfs.last_lba - rootfs.first_lba + 1),
+        )
+    } else {
+        (None, None)
+    };
+
     disk.write()?;
-    Ok((esp_first_lba, esp_size_lba))
+    Ok(PartitionLayout {
+        esp_first_lba,
+        esp_size_lba,
+        rootfs_first_lba,
+        rootfs_size_lba,
+    })
 }
 
 // ── ESP install ─────────────────────────────────────────────────────────────
 
-fn install_systemd_boot(
+/// Format the ESP as FAT32 and populate it: install the bootloader at
+/// `/EFI/BOOT/BOOTX64.EFI` (when supplied), copy `vmlinuz-<release>` from
+/// the staging tree into the ESP root, and write the systemd-boot
+/// `loader/loader.conf` + `loader/entries/umf.conf` so the firmware boots
+/// the staged kernel.
+fn populate_esp(
     disk_path: &Path,
     esp_start_bytes: u64,
     esp_size_bytes: u64,
-    artifact: &BootloaderArtifact,
+    bootloader: Option<&BootloaderArtifact>,
+    kernel: Option<&KernelLayout>,
 ) -> Result<(), DiskBuildError> {
     let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
-    let view = PartitionView::new(file, esp_start_bytes, esp_size_bytes);
-    format_then_populate_esp(view, Some(&artifact.bytes))?;
-    Ok(())
-}
-
-fn format_empty_esp(
-    disk_path: &Path,
-    esp_start_bytes: u64,
-    esp_size_bytes: u64,
-) -> Result<(), DiskBuildError> {
-    let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
-    let view = PartitionView::new(file, esp_start_bytes, esp_size_bytes);
-    format_then_populate_esp(view, None)?;
-    Ok(())
-}
-
-fn format_then_populate_esp(
-    mut view: PartitionView,
-    bootloader: Option<&[u8]>,
-) -> Result<(), DiskBuildError> {
+    let mut view = PartitionView::new(file, esp_start_bytes, esp_size_bytes);
     view.seek(SeekFrom::Start(0))?;
     fatfs::format_volume(
         &mut view,
@@ -704,35 +776,102 @@ fn format_then_populate_esp(
     view.seek(SeekFrom::Start(0))?;
 
     let fs = FileSystem::new(view, FsOptions::new())?;
-    if let Some(efi_bytes) = bootloader {
+
+    // Borrow all the directory handles within an inner scope so they drop
+    // before `fs.unmount()` runs — `unmount` consumes `fs` by value and
+    // can't coexist with outstanding `Dir<'_>` borrows.
+    {
         let root = fs.root_dir();
-        let efi = root.create_dir("EFI")?;
-        let boot = efi.create_dir("BOOT")?;
-        let mut bootx = boot.create_file("BOOTX64.EFI")?;
-        bootx.write_all(efi_bytes)?;
-        bootx.flush()?;
-        drop(bootx);
+
+        if let Some(artifact) = bootloader {
+            let efi = root.create_dir("EFI")?;
+            let boot = efi.create_dir("BOOT")?;
+            let mut bootx = boot.create_file("BOOTX64.EFI")?;
+            bootx.write_all(&artifact.bytes)?;
+            bootx.flush()?;
+        }
 
         let loader_dir = root.create_dir("loader")?;
         let mut loader_conf = loader_dir.create_file("loader.conf")?;
-        loader_conf.write_all(DEFAULT_LOADER_CONF.as_bytes())?;
+        let conf = match kernel {
+            Some(_) => DEFAULT_LOADER_CONF_WITH_ENTRY,
+            None => DEFAULT_LOADER_CONF_EMPTY,
+        };
+        loader_conf.write_all(conf.as_bytes())?;
         loader_conf.flush()?;
-        drop(loader_conf);
+
+        if let Some(k) = kernel {
+            let vmlinuz_name = k
+                .vmlinuz
+                .file_name()
+                .ok_or_else(|| io::Error::other("kernel vmlinuz path has no filename"))?
+                .to_string_lossy()
+                .into_owned();
+
+            // Copy vmlinuz from staging into the ESP root.
+            let mut src = std::fs::File::open(&k.vmlinuz)?;
+            let mut dst = root.create_file(&vmlinuz_name)?;
+            std::io::copy(&mut src, &mut dst)?;
+            dst.flush()?;
+
+            // Write a systemd-boot entry referring to the kernel by its
+            // ESP-relative path. INITRD is omitted in this release — when #50
+            // lands, an `initrd /initramfs-<release>` line will be added here.
+            let entries_dir = loader_dir.create_dir("entries")?;
+            let mut entry = entries_dir.create_file("umf.conf")?;
+            let entry_body = format!(
+                "title UMF\nversion {release}\nlinux /{vmlinuz}\noptions \
+                 root=/dev/sda2 rootfstype=squashfs ro console=ttyS0,115200n8\n",
+                release = k.release,
+                vmlinuz = vmlinuz_name,
+            );
+            entry.write_all(entry_body.as_bytes())?;
+            entry.flush()?;
+        }
     }
     fs.unmount()?;
     Ok(())
 }
 
-/// Default `loader/loader.conf` written into the ESP next to systemd-boot.
-/// No boot entries are emitted in this release — the ESP is bootable but
-/// systemd-boot will land on its "no entries found" prompt. Entries are
-/// produced later, by KERNEL/INITRD/ENTRYPOINT in #16 / #19.
-const DEFAULT_LOADER_CONF: &str = "\
+/// `loader/loader.conf` written when there's a kernel entry — pick the UMF
+/// entry by default with a short countdown.
+const DEFAULT_LOADER_CONF_WITH_ENTRY: &str = "\
 # loader.conf — installed by UMF builder.
-# Boot entries are written by KERNEL / ENTRYPOINT directives in later phases.
+default umf
+timeout 3
+console-mode max
+";
+
+/// `loader/loader.conf` written when there's no kernel entry — systemd-boot
+/// will land on its menu (currently empty) until #50/#19 add entries.
+const DEFAULT_LOADER_CONF_EMPTY: &str = "\
+# loader.conf — installed by UMF builder.
+# Boot entries land when KERNEL + INITRD are staged.
 timeout 5
 console-mode max
 ";
+
+// ── ROOTFS partition write ──────────────────────────────────────────────────
+
+fn write_rootfs_partition(
+    disk_path: &Path,
+    partition_start: u64,
+    partition_size: u64,
+    staging: &BuildStaging,
+) -> Result<(), DiskBuildError> {
+    let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
+    let mut view = PartitionView::new(file, partition_start, partition_size);
+    view.seek(SeekFrom::Start(0))?;
+    let report = crate::filesystem::write_squashfs_from_staging(staging, &mut view)?;
+    info!(
+        files = report.files,
+        dirs = report.directories,
+        symlinks = report.symlinks,
+        skipped = report.skipped_special_nodes,
+        "ROOTFS partition populated (squashfs)",
+    );
+    Ok(())
+}
 
 // ── PartitionView (Read + Write + Seek over an ESP slice of the disk) ───────
 
@@ -1186,6 +1325,96 @@ mod tests {
                 .join("lib/modules/6.6.79/kernel/fs/ext4.ko")
                 .is_file(),
         );
+    }
+
+    #[tokio::test]
+    async fn rootfs_kernel_build_produces_two_partition_disk() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let ast = parse(
+            "FROM scratch\n\
+             FIRMWARE uefi\n\
+             BOOTLOADER systemd-boot\n\
+             ROOTFS alpine:3.21.0\n\
+             KERNEL linux:6.6.79\n",
+        )
+        .expect("parse");
+        let disk = dir.path().join("disk.img");
+
+        // Synthetic rootfs tarball.
+        let mut rootfs_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut rootfs_bytes);
+            b.mode(tar::HeaderMode::Deterministic);
+            let payload = b"NAME=\"Alpine Linux\"\n";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(payload.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "etc/os-release", &payload[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let rootfs_tarball = dir.path().join("rootfs.tar");
+        std::fs::write(&rootfs_tarball, &rootfs_bytes).unwrap();
+
+        let kernel_tarball = dir.path().join("kernel.tar");
+        std::fs::write(&kernel_tarball, synthetic_kernel_tarball("6.6.79")).unwrap();
+
+        let efi = dir.path().join("fake.efi");
+        write_fake_efi_to(&efi).unwrap();
+
+        let opts = DiskBuildOptions {
+            bootloader_path_override: Some(efi),
+            rootfs_path_override: Some(rootfs_tarball),
+            kernel_path_override: Some(kernel_tarball),
+            ..DiskBuildOptions::default()
+        };
+
+        let out = build_vm(&ast, &layout, None, &disk, &opts)
+            .await
+            .expect("build_vm");
+
+        // ROOTFS partition was allocated.
+        let rootfs_start = out.rootfs_start_bytes.expect("rootfs partition exists");
+        let rootfs_size = out.rootfs_size_bytes.expect("rootfs size exists");
+        assert!(rootfs_size > 0);
+        // ROOTFS sits after the ESP.
+        assert!(rootfs_start > out.esp_start_bytes + out.esp_size_bytes - LOGICAL_BLOCK_SIZE);
+
+        // The ROOTFS partition's first bytes are a squashfs superblock
+        // (magic 0x73717368, little-endian "hsqs").
+        let mut disk_file = std::fs::File::open(&disk).expect("open disk");
+        disk_file.seek(SeekFrom::Start(rootfs_start)).expect("seek");
+        let mut magic = [0u8; 4];
+        disk_file.read_exact(&mut magic).expect("read magic");
+        assert_eq!(&magic, &[0x68, 0x73, 0x71, 0x73], "missing squashfs magic");
+
+        // The ESP carries /vmlinuz-6.6.79 + /loader/entries/umf.conf.
+        let esp_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disk)
+            .expect("reopen esp");
+        let view = PartitionView::new(esp_file, out.esp_start_bytes, out.esp_size_bytes);
+        let fs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
+        let root = fs.root_dir();
+        let mut vmlinuz = root.open_file("vmlinuz-6.6.79").expect("vmlinuz");
+        let mut bytes = Vec::new();
+        vmlinuz.read_to_end(&mut bytes).expect("read vmlinuz");
+        assert_eq!(bytes, b"fake-kernel-image");
+
+        let loader_dir = root.open_dir("loader").expect("loader");
+        let entries_dir = loader_dir.open_dir("entries").expect("entries");
+        let mut entry = entries_dir.open_file("umf.conf").expect("umf.conf");
+        let mut entry_bytes = Vec::new();
+        entry.read_to_end(&mut entry_bytes).expect("read entry");
+        let entry_str = std::str::from_utf8(&entry_bytes).expect("utf-8");
+        assert!(
+            entry_str.contains("linux /vmlinuz-6.6.79"),
+            "entry: {entry_str}"
+        );
+        assert!(entry_str.contains("rootfstype=squashfs"));
     }
 
     #[tokio::test]
