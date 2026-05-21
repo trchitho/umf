@@ -118,10 +118,19 @@ enum Command {
         /// the resolver will try to pull when no override is given.
         #[arg(long, value_name = "REF")]
         rootfs_ref: Option<String>,
-        /// VM target: persist the unpacked ROOTFS staging tree at this path
-        /// after the build finishes (otherwise it's dropped with the
-        /// tempdir). Mostly a debugging aid until #17 lands the on-disk
-        /// ROOTFS partition.
+        /// VM target: explicit path to a kernel tarball (gzipped or plain),
+        /// short-circuiting the KERNEL resolver chain. The tarball must
+        /// carry `boot/vmlinuz-<release>` + `lib/modules/<release>/`.
+        #[arg(long, value_name = "PATH")]
+        kernel_path: Option<PathBuf>,
+        /// VM target: OCI reference to a kernel artifact (`type=kernel`)
+        /// the resolver will try to pull when no override is given.
+        #[arg(long, value_name = "REF")]
+        kernel_ref: Option<String>,
+        /// VM target: persist the unpacked ROOTFS+KERNEL staging tree at
+        /// this path after the build finishes (otherwise it's dropped
+        /// with the tempdir). Mostly a debugging aid until #17 lands the
+        /// on-disk ROOTFS partition.
         #[arg(long, value_name = "PATH")]
         staging_keep: Option<PathBuf>,
     },
@@ -164,6 +173,8 @@ fn main() -> ExitCode {
             esp_size,
             rootfs_tarball,
             rootfs_ref,
+            kernel_path,
+            kernel_ref,
             staging_keep,
         } => match run_build(BuildArgs {
             path: &path,
@@ -180,6 +191,8 @@ fn main() -> ExitCode {
             esp_size,
             rootfs_tarball: rootfs_tarball.as_deref(),
             rootfs_ref: rootfs_ref.as_deref(),
+            kernel_path: kernel_path.as_deref(),
+            kernel_ref: kernel_ref.as_deref(),
             staging_keep: staging_keep.as_deref(),
         }) {
             Ok(()) => ExitCode::SUCCESS,
@@ -284,6 +297,8 @@ struct BuildArgs<'a> {
     esp_size: Option<u64>,
     rootfs_tarball: Option<&'a Path>,
     rootfs_ref: Option<&'a str>,
+    kernel_path: Option<&'a Path>,
+    kernel_ref: Option<&'a str>,
     staging_keep: Option<&'a Path>,
 }
 
@@ -439,6 +454,12 @@ fn run_vm_build(
     if let Some(r) = args.rootfs_ref {
         options.rootfs_registry_ref = Some(r.to_string());
     }
+    if let Some(p) = args.kernel_path {
+        options.kernel_path_override = Some(p.to_path_buf());
+    }
+    if let Some(r) = args.kernel_ref {
+        options.kernel_registry_ref = Some(r.to_string());
+    }
     if let Some(p) = args.staging_keep {
         options.staging_keep_path = Some(p.to_path_buf());
     }
@@ -446,7 +467,8 @@ fn run_vm_build(
     // Spin up a registry client whenever any registry-shaped lookup is
     // configured, so the resolvers can pull on demand.
     let registry =
-        (args.bootloader_ref.is_some() || args.rootfs_ref.is_some()).then(RegistryClient::new);
+        (args.bootloader_ref.is_some() || args.rootfs_ref.is_some() || args.kernel_ref.is_some())
+            .then(RegistryClient::new);
 
     info!(disk = %disk_out.display(), "building VM disk image");
     let out = rt.block_on(build_vm(ast, layout, registry.as_ref(), disk_out, &options))?;
@@ -461,6 +483,10 @@ fn run_vm_build(
         .as_ref()
         .map(|s| format!("{s:?}"))
         .unwrap_or_else(|| "<none>".to_string());
+    let kernel_descr = match (out.kernel_source.as_ref(), out.kernel_layout.as_ref()) {
+        (Some(src), Some(layout)) => format!("{src:?} (release {})", layout.release),
+        _ => "<none>".to_string(),
+    };
     let staging_descr = out
         .staging_path
         .as_ref()
@@ -473,6 +499,7 @@ fn run_vm_build(
          firmware: {fw:?}\n  \
          bootloader: {bl:?} ({bsrc})\n  \
          rootfs: {rsrc}\n  \
+         kernel: {ksrc}\n  \
          staging: {staging}",
         disk = out.disk_path.display(),
         size = out.disk_size_bytes,
@@ -482,6 +509,7 @@ fn run_vm_build(
         bl = out.bootloader,
         bsrc = bootloader_descr,
         rsrc = rootfs_descr,
+        ksrc = kernel_descr,
         staging = staging_descr,
     );
     Ok(())

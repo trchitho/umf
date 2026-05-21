@@ -29,13 +29,14 @@ use gpt::{GptConfig, partition_types};
 use thiserror::Error;
 use tracing::{debug, info};
 use umf_core::ast::{
-    Ast, BootloaderKind, Directive, FirmwareKind, FromSource, RootfsSource, Stage,
+    Ast, BootloaderKind, Directive, FirmwareKind, FromSource, KernelSource, RootfsSource, Stage,
 };
 
+use crate::kernel::{KernelInstallError, KernelLayout, install_into_staging};
 use crate::registry::{ImageLayout, RegistryClient};
 use crate::resolver::{
-    BootloaderArtifact, BootloaderResolveError, RootfsProvenance, RootfsResolveError,
-    resolve_bootloader, resolve_rootfs,
+    BootloaderArtifact, BootloaderResolveError, KernelProvenance, KernelResolveError,
+    RootfsProvenance, RootfsResolveError, resolve_bootloader, resolve_kernel, resolve_rootfs,
 };
 use crate::staging::{BuildStaging, StagingError};
 
@@ -135,6 +136,16 @@ pub enum DiskBuildError {
     #[error("rootfs resolution: {0}")]
     RootfsResolve(#[from] RootfsResolveError),
 
+    /// Kernel resolution failed (registry, cache, and override all
+    /// missed; upstream-fetch deferred to a follow-up).
+    #[error("kernel resolution: {0}")]
+    KernelResolve(#[from] KernelResolveError),
+
+    /// Kernel artifact unpacked but didn't carry the expected
+    /// `boot/vmlinuz-*` or `lib/modules/<release>/` layout.
+    #[error("kernel install: {0}")]
+    KernelInstall(#[from] KernelInstallError),
+
     /// Staging error (tempdir creation, tar unpack, …).
     #[error("staging: {0}")]
     Staging(#[from] StagingError),
@@ -184,6 +195,14 @@ pub struct DiskBuildOptions {
     /// `"ghcr.io/imagilux/rootfs-alpine:3.21.0"`. `None` skips the registry
     /// step of the chain (cache + upstream still run).
     pub rootfs_registry_ref: Option<String>,
+    /// Explicit path to a kernel tarball (gzipped or plain). The tarball
+    /// is expected to expose `boot/vmlinuz-<release>` and
+    /// `lib/modules/<release>/`. Short-circuits the KERNEL resolver chain.
+    pub kernel_path_override: Option<PathBuf>,
+    /// Registry reference to try when resolving the kernel, e.g.
+    /// `"ghcr.io/imagilux/kernel-linux:6.6.79"`. `None` skips the registry
+    /// step (cache + override still work).
+    pub kernel_registry_ref: Option<String>,
     /// When `Some`, the unpacked rootfs staging directory is persisted at
     /// the given path after the build finishes (otherwise it's dropped
     /// with the tempdir). Useful for inspection and for follow-up phases
@@ -202,6 +221,8 @@ impl Default for DiskBuildOptions {
             bootloader_registry_ref: None,
             rootfs_path_override: None,
             rootfs_registry_ref: None,
+            kernel_path_override: None,
+            kernel_registry_ref: None,
             staging_keep_path: None,
         }
     }
@@ -231,6 +252,14 @@ pub struct DiskBuildOutput {
     /// Where the rootfs tarball came from (`None` when ROOTFS was absent
     /// or `ROOTFS none`).
     pub rootfs_source: Option<RootfsProvenance>,
+    /// Where the kernel artifact came from (`None` when KERNEL was absent
+    /// or `KERNEL none`).
+    pub kernel_source: Option<KernelProvenance>,
+    /// Kernel layout in staging — release identifier + on-disk paths for
+    /// `vmlinuz` and the modules tree, set when a kernel was installed.
+    /// Consumers (INITRD generator #50, ESP populator #17) read this to
+    /// find what to ship onward.
+    pub kernel_layout: Option<KernelLayout>,
     /// Filesystem path the unpacked rootfs staging tree was persisted at,
     /// when [`DiskBuildOptions::staging_keep_path`] was set. `None` means
     /// the staging was dropped at the end of the build (default behaviour).
@@ -262,6 +291,7 @@ pub async fn build_vm(
     let firmware = require_firmware(stage)?;
     let bootloader = pick_bootloader(stage);
     let rootfs_directive = pick_rootfs(stage);
+    let kernel_directive = pick_kernel(stage);
     check_unwired_directives(stage)?;
 
     if firmware == FirmwareKind::UefiSecure {
@@ -298,30 +328,48 @@ pub async fn build_vm(
         ),
     };
 
-    // ROOTFS: resolve + unpack into staging. The staging holds the unpacked
-    // tree until either #17 writes it to the disk's ROOTFS partition (later
-    // PR) or the build finishes (current PR — staging is dropped unless
-    // `staging_keep_path` was set).
-    let (rootfs_source, staging_path) = match rootfs_directive {
-        Some(reference) => {
-            let art = resolve_rootfs(
-                reference,
-                registry,
-                layout,
-                options.rootfs_path_override.as_deref(),
-                options.rootfs_registry_ref.as_deref(),
-            )
-            .await?;
-            let mut staging = BuildStaging::new()?;
-            staging.unpack_tarball(&art.tarball_path)?;
-            let source = art.provenance.clone();
-            let staging_path = match &options.staging_keep_path {
-                Some(target) => Some(persist_staging(staging, target)?),
-                None => None,
-            };
-            (Some(source), staging_path)
-        }
-        None => (None, None),
+    // ROOTFS + KERNEL: resolve + unpack into a shared staging. ROOTFS first
+    // (L1), KERNEL second (L2) — KERNEL's `boot/vmlinuz-*` and
+    // `lib/modules/<release>/` layer on top of L1's filesystem tree. The
+    // staging is always allocated (cheap: a single `mkdtemp`) but only
+    // populated when one of the L1+ directives is present; the empty case
+    // is dropped at the end without writing anywhere.
+    let mut staging = BuildStaging::new()?;
+    let needs_staging = rootfs_directive.is_some() || kernel_directive.is_some();
+
+    let rootfs_source = if let Some(reference) = rootfs_directive {
+        let art = resolve_rootfs(
+            reference,
+            registry,
+            layout,
+            options.rootfs_path_override.as_deref(),
+            options.rootfs_registry_ref.as_deref(),
+        )
+        .await?;
+        staging.unpack_tarball(&art.tarball_path)?;
+        Some(art.provenance.clone())
+    } else {
+        None
+    };
+
+    let (kernel_source, kernel_layout) = if let Some(reference) = kernel_directive {
+        let art = resolve_kernel(
+            reference,
+            registry,
+            layout,
+            options.kernel_path_override.as_deref(),
+            options.kernel_registry_ref.as_deref(),
+        )
+        .await?;
+        let layout_out = install_into_staging(&art, &mut staging)?;
+        (Some(art.provenance.clone()), Some(layout_out))
+    } else {
+        (None, None)
+    };
+
+    let staging_path = match (&options.staging_keep_path, needs_staging) {
+        (Some(target), true) => Some(persist_staging(staging, target)?),
+        _ => None,
     };
 
     let (esp_first_lba, esp_size_lba) = write_gpt(disk_path, &plan)?;
@@ -351,6 +399,8 @@ pub async fn build_vm(
         bootloader,
         bootloader_source: resolved.map(|a| a.source),
         rootfs_source,
+        kernel_source,
+        kernel_layout,
         staging_path,
     })
 }
@@ -457,6 +507,25 @@ fn pick_rootfs(stage: &Stage) -> Option<&str> {
     None
 }
 
+/// Pull the `KERNEL <source>:<release>` directive out of the stage.
+///
+/// Returns `Some(reference)` for `KERNEL <ref>`, and `None` for either an
+/// absent directive or the explicit `KERNEL none` value (both mean "no L2
+/// kernel layer", which is legal for container-shaped builds but not for
+/// the VM target — `build_vm` doesn't fail on `KERNEL none` directly, but
+/// any downstream consumer expecting a kernel will).
+fn pick_kernel(stage: &Stage) -> Option<&str> {
+    for directive in &stage.directives {
+        if let Directive::Kernel(k) = directive {
+            return match &k.source {
+                KernelSource::Reference(spanned) => Some(spanned.value.as_str()),
+                KernelSource::None => None,
+            };
+        }
+    }
+    None
+}
+
 fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildError> {
     for directive in &stage.directives {
         match directive {
@@ -464,21 +533,16 @@ fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildError> {
             Directive::Firmware(_)
             | Directive::Bootloader(_)
             | Directive::Rootfs(_)
+            | Directive::Kernel(_)
             | Directive::Label(_)
             | Directive::Env(_)
             | Directive::Arg(_) => {}
 
-            // Boot-chain directives this PR doesn't wire — slated for #16/#17.
-            Directive::Kernel(_) => {
-                return Err(DiskBuildError::DirectiveNotWired {
-                    directive: "KERNEL",
-                    hint: "lands with KERNEL consumer + INITRD in #16",
-                });
-            }
+            // Boot-chain directives this PR doesn't wire — slated for #50/#17.
             Directive::Initrd(_) => {
                 return Err(DiskBuildError::DirectiveNotWired {
                     directive: "INITRD",
-                    hint: "lands with KERNEL consumer + INITRD in #16",
+                    hint: "lands with INITRD generation in #50",
                 });
             }
 
@@ -860,7 +924,9 @@ mod tests {
     async fn rejects_unwired_directive() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse("FROM scratch\nFIRMWARE uefi\nKERNEL linux:v7.0\n").expect("parse");
+        // KERNEL is wired as of #16; INITRD still pending (#50). Use INITRD
+        // as the marker that the unwired-directive guard still fires.
+        let ast = parse("FROM scratch\nFIRMWARE uefi\nINITRD auto\n").expect("parse");
         let disk = dir.path().join("disk.img");
         let err = build_vm(
             &ast,
@@ -872,7 +938,7 @@ mod tests {
         .await
         .unwrap_err();
         match err {
-            DiskBuildError::DirectiveNotWired { directive, .. } => assert_eq!(directive, "KERNEL"),
+            DiskBuildError::DirectiveNotWired { directive, .. } => assert_eq!(directive, "INITRD"),
             other => panic!("expected DirectiveNotWired, got {other:?}"),
         }
     }
@@ -1019,6 +1085,107 @@ mod tests {
         assert!(os_release.is_file(), "missing /etc/os-release in staging");
         let content = std::fs::read_to_string(&os_release).expect("read");
         assert!(content.contains("Alpine"));
+    }
+
+    /// Build a kernel-shaped tarball for the disk-level tests.
+    fn synthetic_kernel_tarball(release: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut bytes);
+            builder.mode(tar::HeaderMode::Deterministic);
+
+            let vmlinuz = b"fake-kernel-image";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(vmlinuz.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            builder
+                .append_data(&mut h, format!("boot/vmlinuz-{release}"), &vmlinuz[..])
+                .unwrap();
+
+            let module = b"fake-module";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(module.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            builder
+                .append_data(
+                    &mut h,
+                    format!("lib/modules/{release}/kernel/fs/ext4.ko"),
+                    &module[..],
+                )
+                .unwrap();
+
+            builder.finish().unwrap();
+        }
+        bytes
+    }
+
+    #[tokio::test]
+    async fn kernel_directive_resolves_and_installs_into_staging() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let ast = parse(
+            "FROM scratch\n\
+             FIRMWARE uefi\n\
+             BOOTLOADER systemd-boot\n\
+             ROOTFS alpine:3.21.0\n\
+             KERNEL linux:6.6.79\n",
+        )
+        .expect("parse");
+        let disk = dir.path().join("disk.img");
+
+        // ROOTFS-shaped tarball with /etc/os-release.
+        let mut rootfs_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut rootfs_bytes);
+            b.mode(tar::HeaderMode::Deterministic);
+            let payload = b"NAME=\"Alpine Linux\"\n";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(payload.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "etc/os-release", &payload[..])
+                .unwrap();
+            b.finish().unwrap();
+        }
+        let rootfs_tarball = dir.path().join("rootfs.tar");
+        std::fs::write(&rootfs_tarball, &rootfs_bytes).expect("seed rootfs");
+
+        let kernel_tarball = dir.path().join("kernel.tar");
+        std::fs::write(&kernel_tarball, synthetic_kernel_tarball("6.6.79")).expect("seed kernel");
+
+        let efi = dir.path().join("fake.efi");
+        write_fake_efi_to(&efi).expect("seed efi");
+
+        let staging_keep = dir.path().join("kept");
+        let opts = DiskBuildOptions {
+            bootloader_path_override: Some(efi),
+            rootfs_path_override: Some(rootfs_tarball),
+            kernel_path_override: Some(kernel_tarball),
+            staging_keep_path: Some(staging_keep.clone()),
+            ..DiskBuildOptions::default()
+        };
+
+        let out = build_vm(&ast, &layout, None, &disk, &opts)
+            .await
+            .expect("build_vm");
+
+        match out.kernel_source {
+            Some(crate::resolver::KernelProvenance::Override(_)) => {}
+            other => panic!("expected KernelProvenance::Override, got {other:?}"),
+        }
+        let layout_out = out.kernel_layout.expect("kernel_layout present");
+        assert_eq!(layout_out.release, "6.6.79");
+
+        // Staging carries both rootfs and kernel contents layered.
+        assert!(staging_keep.join("etc/os-release").is_file());
+        assert!(staging_keep.join("boot/vmlinuz-6.6.79").is_file());
+        assert!(
+            staging_keep
+                .join("lib/modules/6.6.79/kernel/fs/ext4.ko")
+                .is_file(),
+        );
     }
 
     #[tokio::test]

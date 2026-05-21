@@ -11,6 +11,7 @@
 pub mod disk;
 pub mod image;
 pub mod introspect;
+pub mod kernel;
 pub mod registry;
 pub mod resolver;
 pub mod runner;

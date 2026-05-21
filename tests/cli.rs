@@ -199,6 +199,109 @@ fn build_vm_rejects_push_flag() {
 }
 
 #[test]
+fn build_vm_with_kernel_override_succeeds() {
+    // Verifies --kernel-path short-circuits the resolver chain, the
+    // KERNEL directive is no longer rejected as DirectiveNotWired, and
+    // the staging tree carries both rootfs and kernel content after the
+    // build.
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let efi = scratch.path().join("fake.efi");
+    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
+    bytes.extend_from_slice(&[0u8; 252]);
+    std::fs::write(&efi, &bytes).expect("seed efi");
+
+    // Synthetic rootfs tarball (etc/os-release only).
+    let mut rootfs_tar = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut rootfs_tar);
+        builder.mode(tar::HeaderMode::Deterministic);
+        let payload = b"NAME=\"Alpine Linux\"\n";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "etc/os-release", &payload[..])
+            .expect("append");
+        builder.finish().expect("finish");
+    }
+    let rootfs_path = scratch.path().join("rootfs.tar");
+    std::fs::write(&rootfs_path, &rootfs_tar).expect("seed rootfs");
+
+    // Synthetic kernel tarball: boot/vmlinuz-6.6.79 + lib/modules/6.6.79/.
+    let release = "6.6.79";
+    let mut kernel_tar = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut kernel_tar);
+        builder.mode(tar::HeaderMode::Deterministic);
+
+        let vmlinuz = b"fake-kernel";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(vmlinuz.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, format!("boot/vmlinuz-{release}"), &vmlinuz[..])
+            .expect("append vmlinuz");
+
+        let module = b"fake-mod";
+        let mut header = tar::Header::new_gnu();
+        header.set_size(module.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(
+                &mut header,
+                format!("lib/modules/{release}/kernel/fs/ext4.ko"),
+                &module[..],
+            )
+            .expect("append module");
+        builder.finish().expect("finish");
+    }
+    let kernel_path = scratch.path().join("kernel.tar");
+    std::fs::write(&kernel_path, &kernel_tar).expect("seed kernel");
+
+    let disk_out = scratch.path().join("vm.img");
+    let layout_dir = scratch.path().join("layout");
+    let staging_keep = scratch.path().join("staging");
+
+    umf()
+        .args([
+            "build",
+            "--disk-out",
+            disk_out.to_str().unwrap(),
+            "--bootloader-path",
+            efi.to_str().unwrap(),
+            "--rootfs-tarball",
+            rootfs_path.to_str().unwrap(),
+            "--kernel-path",
+            kernel_path.to_str().unwrap(),
+            "--staging-keep",
+            staging_keep.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+            fixture("vm_with_kernel.umf").to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(contains("kernel: Override"))
+        .stdout(contains("release 6.6.79"));
+
+    // Staging carries rootfs + kernel files layered.
+    assert!(staging_keep.join("etc/os-release").is_file());
+    assert!(
+        staging_keep.join("boot/vmlinuz-6.6.79").is_file(),
+        "missing vmlinuz in staging",
+    );
+    assert!(
+        staging_keep
+            .join("lib/modules/6.6.79/kernel/fs/ext4.ko")
+            .is_file(),
+        "missing kernel module in staging",
+    );
+}
+
+#[test]
 fn build_vm_with_rootfs_override_succeeds() {
     // Verifies the --rootfs-tarball flag short-circuits the resolver chain,
     // the ROOTFS directive is no longer rejected as `DirectiveNotWired`,
