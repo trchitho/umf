@@ -7,16 +7,18 @@
 //!
 //! This module exposes:
 //!
-//! * [`resolve_bootloader`] (issue #15) — picks a UEFI bootloader binary.
-//! * [`resolve_rootfs`] (issue #48) — picks a distro rootfs tarball, with
-//!   an Alpine upstream-fetch fallback in addition to the shared registry +
-//!   cache chain.
+//! * [`resolve_bootloader`] — picks a UEFI bootloader binary.
+//! * [`resolve_rootfs`] — picks a distro rootfs tarball. The upstream-fetch
+//!   step is delegated to a per-distro sub-module (e.g. [`alpine`]); UMF
+//!   has no architecturally-preferred distro, every supported one is just
+//!   another sibling module.
+//! * [`resolve_kernel`] — picks a pre-built kernel artifact.
 //!
-//! KERNEL consumer (#16) and INITRD will follow the same shape as they
-//! land.
+//! INITRD assembly happens in [`crate::initrd`], not here — it operates on
+//! a staged kernel rather than on a network-resolved artifact.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
@@ -24,7 +26,7 @@ use oci_client::Reference;
 use oci_client::secrets::RegistryAuth;
 use tempfile::TempDir;
 use thiserror::Error;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 use umf_core::architecture::Architecture;
 use umf_core::ast::BootloaderKind;
 use umf_core::l0::{L0Kind, Payload};
@@ -32,6 +34,17 @@ use umf_core::l0::{L0Kind, Payload};
 use crate::introspect::introspect;
 use crate::registry::error::RegistryError;
 use crate::registry::{ImageLayout, RegistryClient};
+
+/// Per-distro upstream-fetch implementations. UMF ships with no
+/// architecturally-preferred distro — each one lives in its own
+/// sub-module so adding new ones is a self-contained change.
+///
+/// Currently only [`alpine`] is implemented because its publishing
+/// model (single CDN URL + SHA-256 sidecar) is by far the simplest;
+/// other distros (Debian, Ubuntu, Fedora) need debootstrap-style
+/// construction or per-package extraction, which is its own follow-up
+/// scope per distro.
+pub mod alpine;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
@@ -308,12 +321,13 @@ pub enum RootfsResolveError {
     #[error("malformed ROOTFS reference {0:?}: expected `<distribution>:<release>`")]
     MalformedReference(String),
 
-    /// The distribution is recognised but its release string isn't yet
-    /// supported by the upstream-fetch fallback. For Alpine, v1 requires
-    /// a full `X.Y.Z` patch version.
+    /// The distribution is recognised but its release string isn't in a
+    /// shape its upstream fetcher accepts. Each distro has its own
+    /// publishing model and the resolver respects whatever the
+    /// per-distro module mandates.
     #[error("ROOTFS {distro}:{release} — {detail}")]
     UnsupportedRelease {
-        /// Distribution name (e.g. `"alpine"`).
+        /// Distribution slug as supplied in the directive.
         distro: String,
         /// Release string as supplied in the directive.
         release: String,
@@ -322,8 +336,10 @@ pub enum RootfsResolveError {
     },
 
     /// The distribution name doesn't have an upstream-fetch implementation
-    /// yet. Only Alpine is supported in v1; Debian / Ubuntu / etc. ship
-    /// in follow-ups.
+    /// available in this build of `umf-builder`. Different distros have
+    /// different publishing models and each lands as its own sibling
+    /// module — see `crate::resolver::*`. Registry / cache / override
+    /// paths work regardless of the distro.
     #[error(
         "ROOTFS distribution {0:?} has no upstream-fetch fallback yet \
          (registry / cache / override paths still work)"
@@ -418,9 +434,9 @@ pub enum RootfsProvenance {
     Upstream {
         /// URL the tarball was downloaded from.
         url: String,
-        /// Distribution slug (e.g. `"alpine"`).
+        /// Distribution slug as supplied in the directive.
         distro: String,
-        /// Release identifier (e.g. `"3.21.0"`).
+        /// Release identifier as supplied in the directive.
         release: String,
     },
 }
@@ -431,8 +447,9 @@ pub enum RootfsProvenance {
 /// 1. `override_path` — when supplied, returns immediately.
 /// 2. Cache — `registry_ref` looked up directly in `layout`.
 /// 3. Registry — only when a `registry` client is also supplied.
-/// 4. Upstream HTTP fetch — currently implemented for Alpine only; other
-///    distros return [`RootfsResolveError::UnsupportedDistro`].
+/// 4. Upstream HTTP fetch — handled by the per-distro module under
+///    `crate::resolver`. Distros without a sub-module return
+///    [`RootfsResolveError::UnsupportedDistro`].
 pub async fn resolve_rootfs(
     reference: &str,
     architecture: Architecture,
@@ -485,13 +502,16 @@ pub async fn resolve_rootfs(
     }
 
     let (distro, release) = parse_rootfs_reference(reference)?;
+    // Per-distro upstream-fetch dispatch. Each `match` arm hands off to
+    // a sibling `crate::resolver::<distro>` sub-module; the resolver
+    // itself stays distro-agnostic.
     match distro.as_str() {
-        "alpine" => {
-            tried.push(format!("upstream alpine {release}"));
-            match fetch_alpine_minirootfs(&release, architecture).await {
+        alpine::DISTRO_SLUG => {
+            tried.push(format!("upstream {distro} {release}"));
+            match alpine::fetch_minirootfs(&release, architecture).await {
                 Ok(art) => Ok(art),
                 Err(err) => {
-                    warn!(?err, "rootfs: upstream alpine fetch failed");
+                    warn!(?err, distro = %distro, "rootfs: upstream fetch failed");
                     Err(RootfsResolveError::NotFound {
                         tried: tried.join(", "),
                     })
@@ -577,125 +597,6 @@ fn read_rootfs_from_cache(
     })
 }
 
-/// Base URL of the Alpine package CDN (without trailing slash). Defining
-/// it as a constant means future mirror support is a one-line override
-/// + an env-var hook, not a search-and-replace across the codebase.
-const ALPINE_CDN_BASE_URL: &str = "https://dl-cdn.alpinelinux.org/alpine";
-
-/// Fetch the Alpine minirootfs tarball for `release` (e.g. `"3.21.0"`)
-/// from the official CDN, for the requested CPU architecture.
-///
-/// The release must be a full `X.Y.Z` triple because the CDN URL embeds
-/// it verbatim — we don't query the directory listing yet, so shorthand
-/// like `"3.21"` returns [`RootfsResolveError::UnsupportedRelease`].
-async fn fetch_alpine_minirootfs(
-    release: &str,
-    architecture: Architecture,
-) -> Result<RootfsArtifact, RootfsResolveError> {
-    let parts: Vec<&str> = release.split('.').collect();
-    if parts.len() != 3 {
-        return Err(RootfsResolveError::UnsupportedRelease {
-            distro: "alpine".into(),
-            release: release.into(),
-            detail: "first cut requires the full X.Y.Z patch version \
-                     (e.g. `alpine:3.21.0`); shorthand like `alpine:3.21` \
-                     not yet supported"
-                .into(),
-        });
-    }
-    let arch = architecture.linux_arch_string();
-    let major_minor = format!("{}.{}", parts[0], parts[1]);
-    let url = format!(
-        "{ALPINE_CDN_BASE_URL}/v{major_minor}/releases/{arch}/\
-         alpine-minirootfs-{release}-{arch}.tar.gz",
-    );
-    let sha_url = format!("{url}.sha256");
-
-    info!(url = %url, "rootfs: fetching alpine minirootfs");
-
-    let client = build_http_client()?;
-
-    // Fetch the SHA256 sidecar first so we know what to verify against.
-    let expected_sha = client
-        .get(&sha_url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| RootfsResolveError::Upstream {
-            url: sha_url.clone(),
-            detail: e.to_string(),
-        })?
-        .text()
-        .await
-        .map_err(|e| RootfsResolveError::Upstream {
-            url: sha_url.clone(),
-            detail: e.to_string(),
-        })?;
-    let expected_sha = expected_sha
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| RootfsResolveError::Upstream {
-            url: sha_url.clone(),
-            detail: "empty sha256 file".into(),
-        })?
-        .to_lowercase();
-
-    // Stream the tarball to a tempfile so we don't hold ~5–50 MiB in memory.
-    let scratch = tempfile::Builder::new()
-        .prefix("umf-rootfs-")
-        .tempdir()
-        .map_err(RootfsResolveError::Io)?;
-    let tarball_path = scratch
-        .path()
-        .join(format!("alpine-minirootfs-{release}-{arch}.tar.gz"));
-
-    let mut response = client
-        .get(&url)
-        .send()
-        .await
-        .and_then(|r| r.error_for_status())
-        .map_err(|e| RootfsResolveError::Upstream {
-            url: url.clone(),
-            detail: e.to_string(),
-        })?;
-
-    use sha2::{Digest as _, Sha256};
-    let mut hasher = Sha256::new();
-    let mut file = std::fs::File::create(&tarball_path).map_err(RootfsResolveError::Io)?;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| RootfsResolveError::Upstream {
-            url: url.clone(),
-            detail: e.to_string(),
-        })?
-    {
-        hasher.update(&chunk);
-        file.write_all(&chunk).map_err(RootfsResolveError::Io)?;
-    }
-    file.flush().map_err(RootfsResolveError::Io)?;
-    drop(file);
-
-    let computed = hex::encode(hasher.finalize());
-    if computed != expected_sha {
-        return Err(RootfsResolveError::ChecksumMismatch {
-            expected: expected_sha,
-            found: computed,
-            url,
-        });
-    }
-
-    Ok(RootfsArtifact {
-        tarball_path,
-        provenance: RootfsProvenance::Upstream {
-            url,
-            distro: "alpine".into(),
-            release: release.into(),
-        },
-        _scratch: Some(scratch),
-    })
-}
-
 /// User-Agent string sent on every HTTPS request the resolver makes.
 /// Version pulled from `CARGO_PKG_VERSION` at build time so it tracks the
 /// crate's release without manual edits.
@@ -705,7 +606,10 @@ const UMF_USER_AGENT: &str = concat!(
     " (sovereign-build)"
 );
 
-fn build_http_client() -> Result<reqwest::Client, RootfsResolveError> {
+/// Build the HTTPS client used by every per-distro upstream fetcher
+/// — same TLS stack, same user agent, same timeouts. Surfaced to the
+/// `crate::resolver::*` per-distro sub-modules but not externally.
+pub(crate) fn build_http_client() -> Result<reqwest::Client, RootfsResolveError> {
     reqwest::Client::builder()
         .user_agent(UMF_USER_AGENT)
         .build()

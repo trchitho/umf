@@ -18,12 +18,15 @@
 //! newc format ([`cpio_newc`]) — no crate dependency beyond `flate2` for
 //! gzip compression, which umf-builder already pulls in.
 //!
-//! The init script is intentionally minimal and Alpine-shaped: it assumes
-//! `/bin/busybox` exists in the rootfs and that the kernel's virtio block
-//! and SquashFS modules are present at conventional paths under
-//! `/lib/modules/<release>/kernel/`. Other distros work in principle but
-//! may need a different module set — when that day comes, the script
-//! becomes a per-distro template.
+//! The init script is intentionally minimal and busybox-shaped: it
+//! assumes a multi-call `/bin/busybox` exists in the rootfs (a wide
+//! range of minimal distros satisfy this — Alpine, Buildroot, custom
+//! immutable images) and that the kernel's virtio-blk + SquashFS
+//! modules are present under `/lib/modules/<release>/kernel/`. Distros
+//! that don't ship a busybox-style binary or place modules elsewhere
+//! will eventually need their own init-script template — the script
+//! emission is the per-distro extension point, not the wider initramfs
+//! assembly.
 
 use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -461,7 +464,7 @@ fn build_run_init_script(release: &str, modules: &[PathBuf], modules_root: &Path
 mod tests {
     use super::*;
 
-    fn seed_staging_alpine_shape(release: &str) -> BuildStaging {
+    fn seed_busybox_shaped_staging(release: &str) -> BuildStaging {
         let staging = BuildStaging::new().expect("staging");
         let root = staging.path();
         std::fs::create_dir_all(root.join("bin")).unwrap();
@@ -507,7 +510,7 @@ mod tests {
     #[test]
     fn picks_only_essential_modules() {
         let release = "6.6.79";
-        let staging = seed_staging_alpine_shape(release);
+        let staging = seed_busybox_shaped_staging(release);
         let kernel = synthetic_kernel_layout(staging.path(), release);
         let (_, report) = generate_initramfs(&staging, &kernel).expect("generate");
         // 5 essential modules (virtio, virtio_ring, virtio_pci, virtio_blk,
@@ -518,7 +521,7 @@ mod tests {
     #[test]
     fn produces_valid_gzip_cpio() {
         let release = "6.6.79";
-        let staging = seed_staging_alpine_shape(release);
+        let staging = seed_busybox_shaped_staging(release);
         let kernel = synthetic_kernel_layout(staging.path(), release);
         let (bytes, report) = generate_initramfs(&staging, &kernel).expect("generate");
 
@@ -542,7 +545,7 @@ mod tests {
     #[test]
     fn init_script_references_modules_and_squashfs_mount() {
         let release = "6.6.79";
-        let staging = seed_staging_alpine_shape(release);
+        let staging = seed_busybox_shaped_staging(release);
         let kernel = synthetic_kernel_layout(staging.path(), release);
         let (bytes, _) = generate_initramfs(&staging, &kernel).expect("generate");
 

@@ -105,7 +105,7 @@ Bootloaders follow the same shape: a UMF build whose output is the bootloader bi
 ```dockerfile
 # myorg-grub-2.12.umf
 FROM scratch
-ROOTFS alpine:3.21
+ROOTFS debian:bookworm
 BOOTLOADER grub
 
 ADD ./grub.cfg /etc/default/grub
@@ -115,6 +115,8 @@ LABEL org.imagilux.umf.type=bootloader
 LABEL org.imagilux.umf.bootloader.flavor=grub
 LABEL org.imagilux.umf.bootloader.version=2.12
 ```
+
+The choice of `ROOTFS debian:bookworm` here isn't preferential — it just happens to ship `grub-mkconfig`. The same build with `ROOTFS fedora:42 / RUN dnf install -y grub2 / grub2-mkconfig` would publish an equally-valid GRUB artifact. UMF doesn't favour any distro; every ROOTFS value is just a slug the resolver looks up.
 
 ---
 
