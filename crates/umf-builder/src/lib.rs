@@ -21,3 +21,4 @@ pub mod runner;
 pub mod runtime_config;
 pub mod stage;
 pub mod staging;
+pub mod vm_runner;

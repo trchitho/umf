@@ -596,6 +596,12 @@ fn run_vm_build(
     if let Some(p) = args.staging_keep {
         options.staging_keep_path = Some(p.to_path_buf());
     }
+    // Thread detected QEMU + KVM through so VM RUN steps know how to
+    // spawn the micro-VM. The host-requirements preflight has already
+    // confirmed they're present when RUNs are involved.
+    let detected = detect_all();
+    options.qemu_path = detected.qemu_path.clone();
+    options.kvm_available = detected.kvm_status.is_accessible();
 
     // Spin up a registry client whenever any registry-shaped lookup is
     // configured, so the resolvers can pull on demand.

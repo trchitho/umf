@@ -43,6 +43,7 @@ use crate::resolver::{
 };
 use crate::runtime_config::{RuntimeConfigError, RuntimeConfigReport, apply_runtime_config};
 use crate::staging::{BuildStaging, StagingError};
+use crate::vm_runner::{RunStepConfig, RunStepResult, run_step_vm};
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -176,6 +177,37 @@ pub enum DiskBuildError {
     #[error("runtime config: {0}")]
     RuntimeConfig(#[from] RuntimeConfigError),
 
+    /// One of the AST's `RUN` directives failed to execute in the
+    /// micro-VM.
+    #[error("vm runner: {0}")]
+    RunStep(#[from] crate::vm_runner::RunStepError),
+
+    /// A VM `RUN` step exited with a non-zero status — the build
+    /// shouldn't continue stacking layers on a failed step.
+    #[error(
+        "RUN exited with status {exit_code} (command: {command})\n\
+         --- serial output ---\n{serial_output}\n--- end ---"
+    )]
+    RunStepFailed {
+        /// The shell command that failed.
+        command: String,
+        /// Exit code the guest reported.
+        exit_code: i32,
+        /// Captured guest stdout/stderr — primary diagnostic.
+        serial_output: String,
+    },
+
+    /// The AST had a `RUN` directive but no kernel was staged. RUN needs
+    /// a kernel to execute against.
+    #[error("RUN requires a KERNEL directive (the micro-VM boots that kernel)")]
+    RunWithoutKernel,
+
+    /// The AST had a `RUN` directive but `qemu_path` wasn't set in the
+    /// builder options. The host-requirements preflight should normally
+    /// catch this earlier.
+    #[error("RUN requires `qemu_path` in DiskBuildOptions (the CLI sets this from `umf doctor`)")]
+    RunWithoutQemu,
+
     /// Underlying GPT-write error from the `gpt` crate.
     #[error("GPT: {0}")]
     Gpt(#[from] gpt::GptError),
@@ -236,6 +268,14 @@ pub struct DiskBuildOptions {
     /// ROOTFS partition isn't written, so this is the only way to see
     /// what L1+ would look like.
     pub staging_keep_path: Option<PathBuf>,
+    /// Path to `qemu-system-x86_64` for VM RUN steps (#18). Required when
+    /// the AST has at least one `RUN` directive on a `FROM scratch`
+    /// build. The host-requirements preflight is responsible for filling
+    /// this in.
+    pub qemu_path: Option<PathBuf>,
+    /// Whether `/dev/kvm` is accessible — picks between hardware
+    /// acceleration and TCG software emulation for VM RUN steps.
+    pub kvm_available: bool,
 }
 
 impl Default for DiskBuildOptions {
@@ -250,6 +290,8 @@ impl Default for DiskBuildOptions {
             kernel_path_override: None,
             kernel_registry_ref: None,
             staging_keep_path: None,
+            qemu_path: None,
+            kvm_available: false,
         }
     }
 }
@@ -293,6 +335,9 @@ pub struct DiskBuildOutput {
     /// (HOSTNAME / LOCALE / TIMEZONE / EXPOSE / ENABLE / DISABLE). `None`
     /// when no staging tree was created (no ROOTFS / KERNEL).
     pub runtime_config: Option<RuntimeConfigReport>,
+    /// One report per `RUN` directive in the AST, in source order. Empty
+    /// when no RUN steps were executed.
+    pub run_step_reports: Vec<RunStepResult>,
     /// First byte of the ROOTFS partition within the disk file (`None`
     /// when no L1+ staging needed a partition).
     pub rootfs_start_bytes: Option<u64>,
@@ -428,6 +473,14 @@ pub async fn build_vm(
         None
     };
 
+    // RUN steps (issue #18). Each RUN spawns a micro-VM whose root is
+    // the host's staging tree (via 9p), executes the shell command,
+    // captures the exit code, and continues. Filesystem mutations are
+    // persisted to the host's staging by the 9p share, so subsequent
+    // RUNs and the final squashfs pack see them.
+    let run_step_reports =
+        run_all_run_directives(stage, &staging, kernel_layout.as_ref(), options).await?;
+
     // INITRD generation. Builds a minimal initramfs when a kernel is staged
     // and the directive isn't `INITRD none`. The actual bytes are passed to
     // `populate_esp` below so they end up on the ESP alongside the kernel.
@@ -490,10 +543,87 @@ pub async fn build_vm(
         kernel_layout,
         initrd_report,
         runtime_config: runtime_config_report,
+        run_step_reports,
         rootfs_start_bytes,
         rootfs_size_bytes,
         staging_path,
     })
+}
+
+/// Walk the directive list in source order, picking out every `RUN`
+/// directive and executing it in the micro-VM. ENV directives encountered
+/// along the way accumulate into the environment subsequent RUN steps see.
+async fn run_all_run_directives(
+    stage: &Stage,
+    staging: &BuildStaging,
+    kernel: Option<&KernelLayout>,
+    options: &DiskBuildOptions,
+) -> Result<Vec<RunStepResult>, DiskBuildError> {
+    use std::collections::BTreeMap;
+    use umf_core::ast::RunCommand;
+
+    let mut env: BTreeMap<String, String> = BTreeMap::new();
+    let mut reports: Vec<RunStepResult> = Vec::new();
+
+    for directive in &stage.directives {
+        match directive {
+            Directive::Env(e) => {
+                env.insert(e.key.value.clone(), e.value.value.clone());
+            }
+            Directive::Run(r) => {
+                let kernel = kernel.ok_or(DiskBuildError::RunWithoutKernel)?;
+                let qemu_path = options
+                    .qemu_path
+                    .clone()
+                    .ok_or(DiskBuildError::RunWithoutQemu)?;
+                let command = match &r.command {
+                    RunCommand::Shell(s) => s.value.clone(),
+                    RunCommand::Exec(argv) => {
+                        // Exec form: argv → quoted shell command. Simple
+                        // shell-quote — wrap each arg in single quotes
+                        // and escape embedded singles.
+                        argv.iter()
+                            .map(|a| shell_quote(&a.value))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    }
+                };
+                let mut config =
+                    RunStepConfig::new(qemu_path, options.kvm_available, command.clone());
+                config.env = env.clone();
+
+                let result = run_step_vm(staging, kernel, &config).await?;
+                if result.exit_code != 0 {
+                    return Err(DiskBuildError::RunStepFailed {
+                        command: command.clone(),
+                        exit_code: result.exit_code,
+                        serial_output: result.serial_output.clone(),
+                    });
+                }
+                reports.push(result);
+            }
+            _ => {}
+        }
+    }
+
+    Ok(reports)
+}
+
+/// Conservative single-quote shell escape — wrap in single quotes,
+/// escape embedded single quotes by closing-and-reopening with an
+/// escaped literal. Used for `RUN` exec-form → shell translation.
+fn shell_quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        if ch == '\'' {
+            out.push_str(r"'\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
 }
 
 /// Persist a staging tree at the path the caller supplied: detach the
@@ -651,16 +781,18 @@ fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildError> {
             | Directive::Locale(_)
             | Directive::Timezone(_) => {}
 
-            // Build-step directives — still pending the #18 micro-VM RUN
-            // backend.
-            Directive::Run(_)
-            | Directive::Add(_)
+            // RUN is wired in #18 via the micro-VM runner. ADD / SHELL /
+            // USER / WORKDIR still pending (each is a separate semantic
+            // concern; bundling them with #18 would have made it
+            // unreviewable).
+            Directive::Run(_) => {}
+            Directive::Add(_)
             | Directive::Shell(_)
             | Directive::User(_)
             | Directive::Workdir(_) => {
                 return Err(DiskBuildError::DirectiveNotWired {
                     directive: directive_name(directive),
-                    hint: "lands with the RUN micro-VM backend (#18)",
+                    hint: "lands in a follow-up — ADD / SHELL / USER / WORKDIR are not part of #18's scope",
                 });
             }
         }
@@ -1151,9 +1283,8 @@ mod tests {
     async fn rejects_unwired_directive() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
-        // L0..L3 + runtime config are wired through #19; RUN still belongs to
-        // #18 (micro-VM RUN backend).
-        let ast = parse("FROM scratch\nFIRMWARE uefi\nRUN echo hi\n").expect("parse");
+        // RUN is wired in #18; ADD / SHELL / USER / WORKDIR remain pending.
+        let ast = parse("FROM scratch\nFIRMWARE uefi\nADD ./foo /bar\n").expect("parse");
         let disk = dir.path().join("disk.img");
         let err = build_vm(
             &ast,
@@ -1166,7 +1297,7 @@ mod tests {
         .unwrap_err();
         match err {
             DiskBuildError::DirectiveNotWired { directive, .. } => {
-                assert_eq!(directive, "RUN")
+                assert_eq!(directive, "ADD")
             }
             other => panic!("expected DirectiveNotWired, got {other:?}"),
         }

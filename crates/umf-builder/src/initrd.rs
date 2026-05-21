@@ -77,19 +77,45 @@ pub struct InitrdReport {
 
 // ── Public entry ────────────────────────────────────────────────────────────
 
+/// What the produced initramfs is *for* — boot the rootfs vs run a single
+/// command against a 9p-shared staging dir then power off.
+#[derive(Debug, Clone)]
+pub enum InitramfsFlavor {
+    /// Boot initramfs (the production-shape one). Mounts the rootfs from
+    /// `/dev/vda2`, switch_roots into it, hands off to `/sbin/init`. This
+    /// is what lands on the ESP next to vmlinuz.
+    Boot,
+    /// Run initramfs (build-time only). Mounts the host's staging dir over
+    /// 9p as `/sysroot`, reads the RUN command from `/sysroot/.umf-cmd`,
+    /// chroots and executes it, persists the exit code to
+    /// `/sysroot/.umf-run-exit`, powers off. Embeds 9p + networking
+    /// modules in addition to the boot-side ones.
+    Run,
+}
+
 /// Generate a minimal initramfs from `staging` + `kernel`. Returns the
 /// gzipped CPIO image as bytes alongside a report describing what's in it.
 ///
-/// The caller is responsible for writing the bytes onto the ESP and
-/// referencing them from a systemd-boot entry — that happens in
-/// [`crate::disk::build_vm`] right after the kernel itself is copied.
+/// Shorthand for [`generate_initramfs_with_flavor`] in [`InitramfsFlavor::Boot`].
 pub fn generate_initramfs(
     staging: &BuildStaging,
     kernel: &KernelLayout,
 ) -> Result<(Vec<u8>, InitrdReport), InitrdError> {
+    generate_initramfs_with_flavor(staging, kernel, InitramfsFlavor::Boot)
+}
+
+/// Variant of [`generate_initramfs`] that lets the caller pick a non-boot
+/// flavor. [`InitramfsFlavor::Run`] is consumed by the VM RUN backend
+/// (issue #18) — see [`crate::vm_runner::run_step_vm`].
+pub fn generate_initramfs_with_flavor(
+    staging: &BuildStaging,
+    kernel: &KernelLayout,
+    flavor: InitramfsFlavor,
+) -> Result<(Vec<u8>, InitrdReport), InitrdError> {
     info!(
         release = %kernel.release,
-        "initrd: generating minimal initramfs",
+        ?flavor,
+        "initrd: generating initramfs",
     );
 
     let busybox_src = staging.path().join("bin").join("busybox");
@@ -100,7 +126,7 @@ pub fn generate_initramfs(
     let busybox_perms = std::fs::metadata(&busybox_src)?.permissions().mode();
 
     let modules_root = &kernel.modules;
-    let embedded_modules = collect_essential_modules(modules_root)?;
+    let embedded_modules = collect_modules_for(modules_root, &flavor)?;
 
     // Build the CPIO archive.
     let mut cpio = CpioWriter::new();
@@ -155,8 +181,15 @@ pub fn generate_initramfs(
         });
     }
 
-    // /init shell script.
-    let init_body = build_init_script(&kernel.release, &embedded_modules, modules_root);
+    // /init shell script (flavor-specific).
+    let init_body = match flavor {
+        InitramfsFlavor::Boot => {
+            build_boot_init_script(&kernel.release, &embedded_modules, modules_root)
+        }
+        InitramfsFlavor::Run => {
+            build_run_init_script(&kernel.release, &embedded_modules, modules_root)
+        }
+    };
     cpio.push(CpioEntry {
         path: PathBuf::from("init"),
         kind: CpioKind::File(init_body.into_bytes()),
@@ -230,21 +263,43 @@ fn walk_ancestors(path: &Path, root_prefix: &Path) -> Vec<PathBuf> {
     chain
 }
 
-/// Pick essential kernel modules from `<staging>/lib/modules/<release>/`
-/// — the bare minimum to bring up virtio-blk + SquashFS so the init script
-/// can mount the rootfs partition.
+/// Pick kernel modules to embed in the initramfs, choosing the set based
+/// on the flavor: boot needs virtio-blk + SquashFS; run additionally
+/// needs 9p + virtio-net.
 ///
 /// Walks `modules_root/kernel/` looking for module files (`*.ko` or
-/// `*.ko.gz` or `*.ko.xz`) matching a small allowlist of basenames.
-fn collect_essential_modules(modules_root: &Path) -> Result<Vec<PathBuf>, InitrdError> {
-    const ESSENTIAL_MODULE_STEMS: &[&str] = &[
-        "virtio",
-        "virtio_ring",
-        "virtio_pci",
-        "virtio_pci_modern_dev",
-        "virtio_blk",
-        "squashfs",
-    ];
+/// `*.ko.gz` or `*.ko.xz` or `*.ko.zst`) matching the flavor's allowlist.
+fn collect_modules_for(
+    modules_root: &Path,
+    flavor: &InitramfsFlavor,
+) -> Result<Vec<PathBuf>, InitrdError> {
+    let allowlist: &[&str] = match flavor {
+        InitramfsFlavor::Boot => &[
+            "virtio",
+            "virtio_ring",
+            "virtio_pci",
+            "virtio_pci_modern_dev",
+            "virtio_blk",
+            "squashfs",
+        ],
+        InitramfsFlavor::Run => &[
+            // Boot-side basics — still needed even when the rootfs is on
+            // 9p (the kernel uses virtio to talk to anything else).
+            "virtio",
+            "virtio_ring",
+            "virtio_pci",
+            "virtio_pci_modern_dev",
+            "virtio_blk",
+            "squashfs",
+            // 9p filesystem (host-staging share).
+            "9p",
+            "9pnet",
+            "9pnet_virtio",
+            // virtio-net + DHCP-needed bits so RUN steps can pull from
+            // package repos / git remotes / etc.
+            "virtio_net",
+        ],
+    };
 
     let kernel_dir = modules_root.join("kernel");
     if !kernel_dir.is_dir() {
@@ -258,11 +313,10 @@ fn collect_essential_modules(modules_root: &Path) -> Result<Vec<PathBuf>, Initrd
         }
         let name = entry.file_name().to_string_lossy().into_owned();
         let stem = module_stem(&name);
-        if ESSENTIAL_MODULE_STEMS.contains(&stem.as_str()) {
+        if allowlist.contains(&stem.as_str()) {
             out.push(entry.path().to_path_buf());
         }
     }
-    // Stable order: virtio bases first, then virtio_blk, then squashfs.
     out.sort();
     Ok(out)
 }
@@ -278,7 +332,7 @@ fn module_stem(filename: &str) -> String {
     trimmed.to_string()
 }
 
-fn build_init_script(release: &str, modules: &[PathBuf], modules_root: &Path) -> String {
+fn build_boot_init_script(release: &str, modules: &[PathBuf], modules_root: &Path) -> String {
     let mut s = String::new();
     s.push_str("#!/bin/sh\n");
     s.push_str("# UMF initramfs init — minimal squashfs rootfs pivot.\n");
@@ -310,6 +364,92 @@ fn build_init_script(release: &str, modules: &[PathBuf], modules_root: &Path) ->
     s.push('\n');
     s.push_str("# Pivot.\n");
     s.push_str("exec switch_root /sysroot /sbin/init\n");
+    s
+}
+
+/// Init script for the run-flavour initramfs. Loads 9p + virtio
+/// modules, mounts the host's staging dir over 9p as `/sysroot`, reads
+/// the RUN command from `/sysroot/.umf-cmd`, chroots and exec's it,
+/// persists the exit code at `/sysroot/.umf-run-exit`, powers off.
+///
+/// Networking is brought up best-effort (DHCP via `udhcpc` if busybox
+/// has it) so RUN steps can pull from package repos / git remotes / etc.
+/// without explicit configuration.
+fn build_run_init_script(release: &str, modules: &[PathBuf], modules_root: &Path) -> String {
+    let mut s = String::new();
+    s.push_str("#!/bin/sh\n");
+    s.push_str(
+        "# UMF run-initramfs init — executes a single RUN command \
+                 against a 9p-shared staging dir.\n",
+    );
+    s.push_str(
+        "# Failures are swallowed liberally — the build host \
+                 ultimately reads the exit code from /sysroot/.umf-run-exit.\n",
+    );
+    s.push('\n');
+    s.push_str("mount -t proc proc /proc 2>/dev/null || true\n");
+    s.push_str("mount -t sysfs sysfs /sys 2>/dev/null || true\n");
+    s.push_str("mount -t devtmpfs devtmpfs /dev 2>/dev/null || true\n");
+    s.push('\n');
+    s.push_str("# Load modules (best-effort — some may be compiled-in).\n");
+    for m in modules {
+        let rel = m.strip_prefix(modules_root).unwrap_or(m);
+        let in_initrd = PathBuf::from("/lib/modules").join(release).join(rel);
+        s.push_str(&format!(
+            "insmod {} 2>/dev/null || true\n",
+            in_initrd.display()
+        ));
+    }
+    s.push('\n');
+    s.push_str("# Mount the host's staging directory over 9p.\n");
+    s.push_str("mkdir -p /sysroot\n");
+    s.push_str(
+        "mount -t 9p -o trans=virtio,version=9p2000.L,access=any \
+                 umfstage /sysroot\n",
+    );
+    s.push('\n');
+    s.push_str(
+        "# Bring up loopback + DHCP on virtio-net for outbound \
+                 access.\n",
+    );
+    s.push_str(
+        "ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || \
+                 true\n",
+    );
+    s.push_str(
+        "ip link set eth0 up 2>/dev/null || ifconfig eth0 up \
+                 2>/dev/null || true\n",
+    );
+    s.push_str("udhcpc -i eth0 -t 5 -T 1 -q 2>/dev/null || true\n");
+    s.push('\n');
+    s.push_str("# Bind kernel filesystems into the chroot target.\n");
+    s.push_str("mkdir -p /sysroot/proc /sysroot/sys /sysroot/dev\n");
+    s.push_str("mount -t proc proc /sysroot/proc 2>/dev/null || true\n");
+    s.push_str("mount -t sysfs sysfs /sysroot/sys 2>/dev/null || true\n");
+    s.push_str("mount -t devtmpfs devtmpfs /sysroot/dev 2>/dev/null || true\n");
+    s.push('\n');
+    s.push_str("# Source env (key=value lines) if present.\n");
+    s.push_str("if [ -f /sysroot/.umf-env ]; then\n");
+    s.push_str("    set -a\n");
+    s.push_str("    . /sysroot/.umf-env\n");
+    s.push_str("    set +a\n");
+    s.push_str("fi\n");
+    s.push('\n');
+    s.push_str("# Run the RUN command inside the rootfs chroot.\n");
+    s.push_str("EXIT=0\n");
+    s.push_str("if [ -f /sysroot/.umf-cmd ]; then\n");
+    s.push_str("    CMD=$(cat /sysroot/.umf-cmd)\n");
+    s.push_str("    chroot /sysroot /bin/sh -c \"$CMD\" || EXIT=$?\n");
+    s.push_str("else\n");
+    s.push_str("    echo 'umf: /sysroot/.umf-cmd missing' >&2\n");
+    s.push_str("    EXIT=127\n");
+    s.push_str("fi\n");
+    s.push('\n');
+    s.push_str("# Persist exit code via 9p so the host picks it up.\n");
+    s.push_str("echo \"$EXIT\" > /sysroot/.umf-run-exit\n");
+    s.push_str("sync\n");
+    s.push('\n');
+    s.push_str("poweroff -f\n");
     s
 }
 
