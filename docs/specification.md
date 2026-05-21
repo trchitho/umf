@@ -8,21 +8,23 @@ For the project pitch, design rationale, and target matrix, see [Overview](index
 
 ## Build Order
 
-The build pipeline processes directives in a strict dependency order. Each major phase produces one or more OCI layers.
+The build pipeline processes directives in a strict dependency order. Each major phase produces one or more OCI layers. For VM, bootc, and unikernel targets, the kernel binaries come from the artifact referenced by `FROM` — there is no separate `KERNEL` directive.
 
 ```
-FIRMWARE (L0) → BOOTLOADER (L0) → ROOTFS (L1) → KERNEL (L2) → INITRD (L3) → RUN/ADD/... (L4+)
+FIRMWARE (L0) → BOOTLOADER (L0) → ROOTFS (L1) → kernel install from FROM (L2) → initramfs (L3, init-system builds only) → RUN/ADD/... (L4+)
 ```
 
 - **L0** — Boot partition: FIRMWARE creates the partition layout (GPT/ESP), BOOTLOADER installs into it. Single layer.
 - **L1** — Root filesystem: distro-specific base rootfs unpacked onto the root partition.
-- **L2** — Kernel: built from source (kernel.org) or pulled as a pre-built OCI artifact, installed into L1's `/boot` and `/lib/modules`.
-- **L3** — Initramfs: generated from L2's modules and L1's filesystem context. Always produced after KERNEL + ROOTFS so it includes the correct drivers.
+- **L2** — Kernel: the `FROM` artifact (a kernel OCI image) is pulled and its `boot/vmlinuz-*` and `lib/modules/*` payload is installed onto L1.
+- **L3** — Initramfs: generated implicitly from L2's modules and L1's filesystem context when `ENTRYPOINT` is an init system (`systemd` or `openrc`). Skipped when `ENTRYPOINT` is a binary path (unikernel shape) — the kernel jumps straight to the binary, no initramfs needed. There is no separate INITRD directive; the builder picks the generator (dracut, mkinitramfs, mkinitfs, …) based on `ENTRYPOINT` and ROOTFS.
 - **L4+** — User-space layers: RUN, ADD, ENV, etc. Standard layer stacking with caching semantics identical to Docker.
+
+Container targets skip L0–L3 entirely: `FROM <image>` (or `FROM scratch`) supplies the starting filesystem, then user-space layers stack on top — Docker semantics.
 
 ## Artifact Resolution
 
-Every component directive (KERNEL, BOOTLOADER, ROOTFS, etc.) follows the same resolution chain:
+Every reference to an OCI artifact — `FROM`, `BOOTLOADER`, `ROOTFS` — follows the same resolution chain:
 
 ```
 Registry lookup → Local cache → Build from source
@@ -32,16 +34,20 @@ This means any UMF file can bootstrap on a fully air-gapped, single-node setup �
 
 ## L0 Introspection
 
-Every UMF artifact self-describes its target type via the `org.imagilux.umf.type` label set at build time. When a downstream build's `FROM` resolves to an OCI artifact, the builder reads that label — and, when absent, infers from manifest structure (presence of boot-chain layers, ENTRYPOINT value) — to determine the legal directive set, the RUN execution environment, and the active mode of any multi-mode directive.
+Every UMF artifact self-describes its target type via the `org.imagilux.umf.type` label set at build time. When a downstream build's `FROM` resolves to an OCI artifact, the builder reads that label — and, when absent, infers from manifest structure (presence of boot-chain layers, ENTRYPOINT value) — to determine the legal directive set and the RUN execution environment.
 
-The rule is single-sourced from the L0 type rather than per-directive exclusion tables:
+`FROM` is polymorphic: the artifact it references is either a base image (for container builds) or a kernel artifact (for bootable builds). The companion directives — most importantly the presence or absence of `FIRMWARE` — select which interpretation applies, and the builder cross-checks the FROM artifact's label to confirm. Mismatches are rejected at build start.
 
-- **`FROM scratch`** — blank L0. The full boot chain (FIRMWARE, BOOTLOADER, ROOTFS, KERNEL, INITRD) is unlocked; this is how a new bootable artifact is constructed from zero.
-- **L0 is container-shaped** (rootfs only, no boot chain) — userspace directives (RUN, ADD, ENV, …) layer on top. RUN executes in a container. KERNEL in this context operates in *producer mode*: it fetches Linux sources at the requested release, applies the `.config` supplied via `ADD ./<path> /.config`, compiles against the toolchain present in L0, and emits a kernel artifact.
-- **L0 is VM- or bootc-shaped** (boot chain present) — userspace directives layer on top, but re-declaring boot-chain directives is an error (the chain is already baked in). RUN executes in a micro-VM booted from the current layer state.
-- **L0 is a component payload** (a published kernel, bootloader, or standalone rootfs) — not a valid `FROM` by itself; these are payloads to be installed by a parent build, not starting points. The builder rejects with a clear error.
+The rule is single-sourced from the FROM type plus the companion directive context, rather than per-directive exclusion tables:
 
-This is what makes UMF recursive. A kernel build `FROM`'s a container-shaped kernel-build-env. That env was itself built `FROM debian:bookworm`, also container-shaped. Walking the chain requires no special cases — the same introspection rule applies at every level.
+- **`FROM scratch`** — blank starting point. Valid only for container builds; combining `FROM scratch` with `FIRMWARE` is rejected (a VM target has no kernel source). User-space layers (RUN, ADD, ENV, …) stack on top to construct the artifact from nothing.
+- **`FROM` resolves to a container-shaped artifact** (no boot chain — `org.imagilux.umf.type=container` or label absent) — valid for container builds. RUN executes in a container. User-space directives layer on top. `FIRMWARE` is not permitted in this context.
+- **`FROM` resolves to a kernel artifact** (`org.imagilux.umf.type=kernel`) — valid only when `FIRMWARE` is also present. The kernel binaries (`boot/vmlinuz-*` and `lib/modules/*`) from the artifact are installed at L2; see [Build Order](#build-order). Without `FIRMWARE`, the builder rejects — a kernel artifact is not a usable base image for container work.
+- **`FROM` resolves to a VM/bootc artifact** — not a valid `FROM` by itself; bootable artifacts are outputs, not starting points. The builder rejects with a clear error.
+
+Kernel and rootfs publishing are themselves ordinary container builds. A kernel build `FROM`s either `scratch` (and fetches, compiles, and installs the kernel through RUN steps) or a pre-built kernel-build-env (and runs a build script over the supplied `.config`). Either way, it writes `boot/vmlinuz-<release>` and `lib/modules/<release>/` to its filesystem and labels itself `org.imagilux.umf.type=kernel`. The output is a regular OCI image — what makes it a "kernel artifact" is the label plus the file layout, not a special build mode. Downstream VM builds reference it via `FROM` exactly like any other OCI image. The same shape applies to rootfs and bootloader publishing.
+
+This is what makes UMF recursive. A kernel build `FROM`s a container-shaped kernel-build-env. That env was itself built `FROM debian:bookworm`, also container-shaped. Walking the chain requires no special cases — the same introspection rule applies at every level.
 
 ---
 
@@ -49,23 +55,38 @@ This is what makes UMF recursive. A kernel build `FROM`'s a container-shaped ker
 
 ### FROM
 
-| Property | Value |
-|----------|-------|
-| Status   | Required |
-| Values   | `image_name:release` \| `scratch` |
-| Default  | `scratch` implied when not provided |
-| Multiple | No |
-| Excludes | Determined by L0 introspection — see [L0 Introspection](#l0-introspection) |
+| Property  | Value |
+|-----------|-------|
+| Status    | Required (defaults to `scratch` for container builds; must be explicit for VM, bootc, and unikernel) |
+| Values    | `image_name:release` \| `scratch` |
+| Default   | `scratch` (container builds only) |
+| Multiple  | One per stage (multi-stage builds use `FROM ... AS <name>`) |
+| Semantics | Polymorphic — see [L0 Introspection](#l0-introspection) |
 
-Creates the first layer (L0) from `scratch` (blank, full boot chain unlocked) or from an existing OCI artifact, which the builder introspects to determine the legal directive set for the layers that follow.
+References the starting OCI artifact for the build. What `FROM` denotes depends on the companion directives:
 
-When `image_name:release` resolves to a UMF artifact, the builder reads `org.imagilux.umf.type` and applies the corresponding rules (see [L0 Introspection](#l0-introspection)). Non-UMF OCI images are treated as container-shaped L0 by default.
+- **Container build** (no `FIRMWARE`): `FROM` is the base image. `scratch` means no base — user-space layers stack on top of an empty filesystem.
+- **VM build** (`FIRMWARE` present): `FROM` must resolve to a kernel artifact (`org.imagilux.umf.type=kernel`). The builder installs `boot/vmlinuz-*` and `lib/modules/*` from the resolved artifact onto L1 as part of the L2 kernel install phase.
+
+Mismatches are rejected at build start: `FROM scratch` with `FIRMWARE` set (no kernel source), `FROM <kernel-artifact>` without `FIRMWARE` (kernel binaries are not a usable base image), or `FROM <VM-artifact>` (bootable artifacts are outputs, not starting points).
 
 #### Example
 
+Container build:
+
 ```dockerfile
-FROM <image>:<release>
+FROM ubuntu:24.04
+```
+
+```dockerfile
 FROM scratch
+```
+
+VM build:
+
+```dockerfile
+FROM imagilux/kernel-linux:7.0
+FIRMWARE uefi
 ```
 
 ### LABEL
@@ -124,11 +145,13 @@ ARG <name>=<default>
 
 | Property | Value |
 |----------|-------|
-| Status   | Optional (only when `FROM scratch`) |
+| Status   | Required for VM target; not permitted otherwise |
 | Values   | `uefi` \| `uefi-secure` |
-| Default  | `uefi` implied when not provided |
+| Default  | `uefi` (when only the keyword is present, no value) |
 
-Creates L0 of the artifact when `FROM` is `scratch` or absent. Defines the boot chain type and creates the boot partition. UMF is UEFI-only; BIOS / MBR is not supported.
+Presence of `FIRMWARE` is the marker for VM intent: when set, `FROM` must resolve to a kernel artifact and the rest of the boot chain (BOOTLOADER, ROOTFS) is unlocked. Absent, the build is a container target.
+
+`FIRMWARE` creates L0 (the boot partition) according to the chosen value. UMF is UEFI-only; BIOS / MBR is not supported.
 
 Partition layout:
 
@@ -173,55 +196,6 @@ Unpacks a distro-specific root filesystem onto the root partition (L1). This pro
 
 ```dockerfile
 ROOTFS <distribution>:<release>
-```
-
-### KERNEL
-
-| Property | Value |
-|----------|-------|
-| Status   | Optional |
-| Values   | `linux:release` \| `none` |
-| Default  | Upstream LTS |
-
-KERNEL has two modes, selected by L0 introspection (see [L0 Introspection](#l0-introspection)):
-
-- **Consumer mode** — `FROM scratch` with a boot chain. Resolves a pre-built kernel artifact and installs it as L2: the kernel image into L1's `/boot`, modules into `/lib/modules/<release>`. Resolution: **registry → local cache → upstream source build**.
-- **Producer mode** — `FROM` a container-shaped build env. Fetches Linux sources at the requested release, applies the kernel `.config` supplied via `ADD ./<path> /.config` in the build, compiles against the toolchain present in L0, and emits a kernel artifact. The result is what consumer-mode KERNEL elsewhere will resolve.
-
-The release string maps 1:1 to `torvalds/linux` git tags — `KERNEL linux:v7.0` resolves to upstream `v7.0`.
-
-#### Example
-
-Consumer (in a VM build):
-
-```dockerfile
-KERNEL linux:v7.0
-```
-
-Producer (in a kernel-build artifact):
-
-```dockerfile
-FROM imagilux/kernel-build-env:v1
-KERNEL linux:v7.0
-ADD ./config/default /.config
-```
-
-### INITRD
-
-| Property | Value |
-|----------|-------|
-| Status   | Optional |
-| Values   | `auto` \| `dracut` \| `mkinitramfs` \| `none` |
-| Default  | `auto` |
-
-Generates an initramfs (L3). Always processed after KERNEL + ROOTFS to ensure correct module and driver inclusion.
-
-`auto` selects the appropriate generator based on the ROOTFS distribution.
-
-#### Example
-
-```dockerfile
-INITRD auto
 ```
 
 ### SHELL
@@ -309,21 +283,43 @@ ADD <source> <destination>
 
 | Property | Value |
 |----------|-------|
-| Status   | Optional |
-| Values   | `systemd` \| `openrc` \| `binary` \| `none` |
-| Default  | `systemd` |
+| Status   | Required in VM and unikernel builds; optional in container (inherits from FROM otherwise) |
+| Values   | `systemd` \| `openrc` \| `<path>` \| `["<path>", "<arg>", …]` \| `none` |
+| Default  | Inherited from FROM in container builds; must be explicit in bootable builds |
 
-Defines the init system / PID 1 process.
+Defines PID 1 for the artifact. The value is interpreted polymorphically:
 
-- `systemd` — full systemd init (typical for VM and bootc targets)
-- `openrc` — OpenRC init (Alpine and similar)
-- `binary` — direct binary execution, no init system (unikernel target)
-- `none` — no init, useful for container targets where the runtime provides it
+- `systemd` — full systemd init. Typical for VM and bootc targets; the builder generates a systemd-shaped initramfs at L3 automatically.
+- `openrc` — OpenRC init (Alpine and similar). The builder generates an openrc-shaped initramfs at L3 automatically.
+- `<path>` (shell form) or `["<path>", "<arg>", …]` (exec form) — direct binary execution as PID 1. In VM builds (FIRMWARE present), this is the unikernel shape: the kernel boots and jumps straight to the binary; no initramfs is generated. In container builds, behaves identically to Docker's ENTRYPOINT.
+- `none` — no init declared. Container target only; the runtime supplies PID 1.
+
+The leading `/` (or the JSON-array exec form) disambiguates binary paths from the `systemd` / `openrc` / `none` keywords — bare strings without a leading `/` are reserved for the keyword values.
 
 #### Example
 
+VM with systemd:
+
 ```dockerfile
 ENTRYPOINT systemd
+```
+
+Unikernel (binary boots as PID 1):
+
+```dockerfile
+ENTRYPOINT /myapp
+```
+
+Container with explicit command:
+
+```dockerfile
+ENTRYPOINT ["/usr/sbin/nginx", "-g", "daemon off;"]
+```
+
+Container with runtime-supplied init:
+
+```dockerfile
+ENTRYPOINT none
 ```
 
 ### EXPOSE

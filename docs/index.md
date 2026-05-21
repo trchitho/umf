@@ -2,7 +2,7 @@
 
 ## Overview
 
-UMF is a declarative DSL that uses OCI image mechanics to produce bootable artifacts — from full VM disk images to unikernel payloads — through a Dockerfile-familiar syntax. The build pipeline leverages the same container/layer model (ephemeral execution environments, filesystem diffs, content-addressable layers) but extends it with VM-specific directives for firmware, bootloaders, kernels, and init systems.
+UMF is a declarative DSL that uses OCI image mechanics to produce bootable artifacts — from full VM disk images to unikernel payloads — through a Dockerfile-familiar syntax. The build pipeline leverages the same container/layer model (ephemeral execution environments, filesystem diffs, content-addressable layers) but extends it with VM-specific directives for firmware, bootloaders, and init systems, and reuses `FROM` polymorphically as the source of the kernel artifact in bootable builds.
 
 ## Core principles
 

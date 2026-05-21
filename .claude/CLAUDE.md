@@ -9,7 +9,7 @@ This repository hosts two things, tightly coupled:
 
 The spec is normative; the implementation is canonical. Both live in the same git history so that spec changes and the implementation that matches them ship together.
 
-- **Status**: spec v0.2 (draft); reference implementation under active development.
+- **Status**: spec v0.3 (draft); reference implementation under active development.
 - **Author**: Gaël THEROND / Imagilux
 
 ## Naming
@@ -26,21 +26,21 @@ UMF — *Universal* Machine Format. Matches the repo directory name `umf/` and i
 1. **One DSL, four targets** (VM / bootc / unikernel / container) — target is inferred from the combination of directives, not declared explicitly.
 2. **OCI-native** — every component, including kernels, bootloaders, and build environments, ships as an OCI artifact in a standard registry. A kernel artifact is itself a UMF build that `FROM`'s a kernel-build-env (which is itself a UMF build); the system self-hosts at every level.
 3. **Sovereignty-first** — any artifact is buildable from source on an air-gapped node. Registries and caches accelerate but are never required.
-4. **Composable supply chain** — components are independently versioned; the same `registry → local cache → source build` resolution applies to every component directive (KERNEL, BOOTLOADER, ROOTFS, …).
+4. **Composable supply chain** — components are independently versioned; the same `registry → local cache → source build` resolution applies to every OCI reference: `FROM`, `BOOTLOADER`, `ROOTFS`.
 
 ## Build order (strict, boot-driven — not author-driven)
 
 ```
 L0  FIRMWARE + BOOTLOADER     boot partition (GPT/ESP)
 L1  ROOTFS                    distro-specific base userland on root partition
-L2  KERNEL                    pulled or built from kernel.org, installed to L1's /boot and /lib/modules
-L3  INITRD                    always emitted after L1+L2 so it sees correct modules and userland
+L2  kernel install from FROM  FROM artifact (kernel OCI image) supplies vmlinuz + modules, installed onto L1
+L3  initramfs (implicit)      generated when ENTRYPOINT is systemd/openrc; skipped for binary-path ENTRYPOINT (unikernel)
 L4+ RUN / ADD / ENV / ...     user-space, Docker-equivalent caching semantics
 ```
 
 ## Directive groups
 
-- **Boot chain** (constructing one requires `FROM scratch`): FIRMWARE, BOOTLOADER, ROOTFS, KERNEL, INITRD. KERNEL also has a producer mode under a container-shaped `FROM` that emits a kernel artifact instead of consuming one — see L0 introspection.
+- **Boot chain**: FIRMWARE, BOOTLOADER, ROOTFS. The kernel comes from `FROM` (polymorphic — see L0 introspection); the initramfs is generated implicitly from `ENTRYPOINT` and ROOTFS — there are no separate KERNEL or INITRD directives. Presence of FIRMWARE is what marks a VM build and makes FROM mean "kernel artifact".
 - **Metadata**: FROM, LABEL, ENV, ARG
 - **Build steps**: SHELL, USER, WORKDIR, RUN, ADD
 - **Runtime config**: ENTRYPOINT, EXPOSE, ENABLE/DISABLE, HOSTNAME, LOCALE, TIMEZONE
@@ -56,17 +56,16 @@ Build output is always a sparse image. There is no build-time disk-size declarat
 These directives diverge from Docker semantics — relying on Docker intuition will mislead:
 
 - **EXPOSE** emits actual nftables rules with **default-deny**. Not metadata. Only explicitly-exposed ports are reachable.
-- **ENTRYPOINT** selects the init system / PID 1 (`systemd` / `openrc` / `binary` / `none`), not just an exec command. This is what makes the unikernel target work — `ENTRYPOINT binary` runs the executable directly, no init.
-- **FROM** is structurally introspected. The builder reads `org.imagilux.umf.type` (or infers from manifest structure) on the resolved L0 and derives the legal directive set + multi-mode directive selection from it. `FROM scratch` unlocks the full boot chain. Container-shaped L0 (rootfs only) puts KERNEL in producer mode (compile + emit). VM/bootc-shaped L0 forbids re-declaring already-baked boot-chain directives. Component payloads (published kernels, bootloaders, standalone rootfs) are not valid as `FROM` — they are payloads, not starting points.
-- **RUN** execution depends on L0 shape: container-shaped → container, VM/bootc-shaped → micro-VM booted from the current layer state. Not a per-target switch — derived from L0 introspection.
-- **KERNEL** has two modes selected by L0 introspection: producer (FROM container-shaped build env, fetches sources + applies `/.config` + compiles + emits a kernel artifact) and consumer (FROM scratch with boot chain, resolves a pre-built kernel artifact into `/boot` + `/lib/modules`).
+- **ENTRYPOINT** is polymorphic: `systemd` / `openrc` selects an init system (VM, bootc) and triggers implicit L3 initramfs generation; a binary path (`/myapp` or exec form `["/usr/sbin/nginx", "-g", "daemon off;"]`) runs the executable directly as PID 1 (unikernel when FIRMWARE present, container otherwise — no initramfs); `none` skips PID 1 entirely (container target where the runtime supplies init). Bare-string keywords without a leading `/` are reserved for the init-system values.
+- **FROM** is polymorphic and structurally introspected. The builder reads `org.imagilux.umf.type` (or infers from manifest structure) on the resolved artifact and cross-checks it with the companion directives: with `FIRMWARE` present, FROM must resolve to a kernel artifact (`type=kernel`) and its vmlinuz + modules are installed at L2; without `FIRMWARE`, FROM is a regular container base (or `scratch`) and RUN executes in a container. Mismatches are rejected. Bootable artifacts (`type=vm` / `bootc`) are never valid as FROM — they are outputs, not starting points. There is no per-directive "mode" — every polymorphism lives on FROM.
+- **RUN** execution depends on companion-directive context: container build (no FIRMWARE) → container, VM build (FIRMWARE present) → micro-VM booted from the current layer state. Not a per-target switch — derived from FROM + FIRMWARE.
 
 ## Adopted Docker conventions (no surprises here)
 
 These are intentionally Docker-shaped — reach for Docker intuition first.
 
-- **Multi-stage**: `FROM <image> AS <name>` + `ADD --from=<name> <src> <dst>`. Each stage is an independent OCI image; the final stage's `FROM scratch` unlocks the boot chain when needed.
-- **Cross-architecture**: `--platform=linux/<arch>` runtime flag (Buildx convention), not a DSL directive. Drives KERNEL / BOOTLOADER / INITRD resolution; `binfmt_misc` + qemu-user-static handle RUN steps.
+- **Multi-stage**: `FROM <image> AS <name>` + `ADD --from=<name> <src> <dst>`. Each stage is an independent OCI image; the final stage's FROM + `FIRMWARE` shape selects target.
+- **Cross-architecture**: `--platform=linux/<arch>` runtime flag (Buildx convention), not a DSL directive. Drives FROM / BOOTLOADER resolution (the kernel artifact pulled via FROM must match the target arch); `binfmt_misc` + qemu-user-static handle RUN steps in container mode.
 - **Build secrets**: `RUN --mount=type=secret,id=<id>,target=<path> ...` for sensitive material (Secure Boot signing keys, pull credentials, etc.). Never via ARG. Secret is scoped to a single RUN, never enters a layer, never contaminates the cache key.
 
 ## Resolved design decisions
@@ -80,8 +79,11 @@ The spec's original "Open Questions" section was resolved and removed from the s
 - **Cloud-init / Ignition**: no directive. Documented pattern using existing primitives — `ADD ./user-data /var/lib/cloud/seed/nocloud/user-data` + `ENABLE cloud-init.service`. Same shape for ignition. DSL stays agnostic of first-boot tooling.
 - **Secure Boot key delivery**: BuildKit-style mounted secrets (see "Adopted Docker conventions" above). Documentation must cover both the sovereign air-gapped flow (operator-supplied local file) and the CI flow (secret manager mount).
 - **UEFI-only.** BIOS / MBR is dropped. `FIRMWARE` accepts `uefi` and `uefi-secure` only; the boot partition is always GPT/ESP. Future spec revisions should not re-introduce a `bios` value.
-- **FROM is structurally introspected.** Legal directive set, RUN execution environment, and multi-mode directive selection (notably KERNEL's producer vs consumer mode) all derive from the L0 artifact's `org.imagilux.umf.type` label or inferred manifest structure — not from a per-directive exclusion table. This makes UMF recursive: a kernel build's build env is itself a UMF container artifact, the same rules apply at every level. Future spec revisions should not re-introduce hard-coded FROM exclusion lists.
-- **Kernel builds run on an explicit build env.** A kernel artifact is produced by a UMF build that `FROM`'s a container-shaped `kernel-build-env` artifact (which carries gcc/make/the kernel's required libs). The env is published, signable, swappable — the LLVM/clang/Rust-in-kernel escape hatch is "publish a different env and `FROM` it", no new directives. Future spec revisions should not introduce builder-supplied implicit toolchains.
+- **FROM is polymorphic and structurally introspected.** Legal directive set, RUN execution environment, and the semantic role of FROM (base image vs kernel artifact) all derive from the FROM artifact's `org.imagilux.umf.type` label plus the companion directives (notably `FIRMWARE` for VM intent) — not from a per-directive exclusion table. This makes UMF recursive: a kernel build's build env is itself a UMF container artifact, the same rules apply at every level. Future spec revisions should not re-introduce hard-coded FROM exclusion lists, and should not re-introduce per-directive mode toggles.
+- **No KERNEL directive.** The kernel is sourced from `FROM` in bootable builds — when `FIRMWARE` is present, FROM must resolve to a kernel artifact (`org.imagilux.umf.type=kernel`) and its `boot/vmlinuz-*` + `lib/modules/*` payload is installed at L2. Kernel production is an ordinary container build that writes those binaries and labels itself accordingly. The two-mode KERNEL (producer/consumer) from earlier drafts was removed in v0.3 because FROM polymorphism covers both cases with simpler, single-sourced rules. Future spec revisions should not re-introduce a KERNEL directive or per-directive mode selection.
+- **No INITRD directive.** The initramfs is generated implicitly at L3 from `ENTRYPOINT` + ROOTFS context: init-system ENTRYPOINTs (`systemd`, `openrc`) trigger generation; binary-path ENTRYPOINTs (unikernel shape) skip it; the builder picks the generator (dracut, mkinitramfs, mkinitfs, …) based on the rootfs distribution. INITRD was removed in v0.3 because the directive carried no information the builder couldn't derive from ENTRYPOINT + ROOTFS. Future spec revisions should not re-introduce a standalone INITRD directive.
+- **ENTRYPOINT is polymorphic.** Values are interpreted by shape: bare keyword (`systemd` / `openrc` / `none`) selects an init system mode; a leading-`/` path (or exec form `["...", ...]`) means direct binary execution as PID 1. The leading-`/` rule disambiguates paths from keywords without escape syntax. Combined with `FIRMWARE`, this also discriminates VM (FIRMWARE + init keyword), unikernel (FIRMWARE + path), and container (no FIRMWARE + path or none). Future spec revisions should not re-introduce a `binary` keyword or other special-string forms — the bare leading-`/` convention is the contract.
+- **Kernel builds are ordinary container builds.** A kernel artifact is produced by a container build that writes `boot/vmlinuz-<release>` + `lib/modules/<release>/` and labels itself `org.imagilux.umf.type=kernel`. The build typically `FROM`s a published `kernel-build-env` (which carries gcc/make/the kernel's required libs), but `FROM scratch` with inline toolchain steps is equally valid. There is no special build mode — the kernel is just one more binary that a container build emits. The env is published, signable, swappable — the LLVM/clang/Rust-in-kernel escape hatch is "publish a different env and `FROM` it", no new directives. Future spec revisions should not introduce builder-supplied implicit toolchains.
 
 ## Repo layout
 
