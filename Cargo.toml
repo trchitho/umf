@@ -82,11 +82,6 @@ backhand = { version = "0.25", default-features = false, features = ["gzip", "xz
 # Recursive directory walking for the squashfs packer (preserves sort order
 # and handles symlinks without resolving them).
 walkdir = "2"
-# ROOTFS resolver upstream-fetch — per-distro fetcher modules use this
-# to pull rootfs tarballs over HTTPS. default-features off + rustls
-# shares the TLS stack already pulled in by oci-client, so no second
-# TLS dependency lands.
-reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # Dev-only — CLI integration tests + builder integration tests.
 assert_cmd = "2"
 insta = { version = "1", features = ["json"] }

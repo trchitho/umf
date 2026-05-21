@@ -2489,7 +2489,6 @@ dependencies = [
  "hex",
  "http",
  "oci-client",
- "reqwest",
  "serde",
  "serde_json",
  "sha2",

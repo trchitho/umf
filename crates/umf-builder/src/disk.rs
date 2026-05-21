@@ -470,7 +470,11 @@ pub async fn build_vm(
             options.rootfs_registry_ref.as_deref(),
         )
         .await?;
-        staging.unpack_tarball(&art.tarball_path)?;
+        // OCI images can carry multiple layers; unpack each in manifest
+        // order so the topmost layer wins for any overlapping paths.
+        for layer in &art.layers {
+            staging.unpack_tarball(layer)?;
+        }
         Some(art.provenance.clone())
     } else {
         None
