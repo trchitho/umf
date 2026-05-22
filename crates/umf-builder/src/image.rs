@@ -117,6 +117,15 @@ pub struct ImageConfig {
     pub author: Option<String>,
     /// Runtime configuration (env / entrypoint / cmd / labels / …).
     pub container: ContainerConfig,
+    /// Per-layer history. When the count of non-`empty_layer` entries equals
+    /// `rootfs.diff_ids.len()` (a soft OCI image-spec requirement), registry
+    /// UIs that read `history[i].created_by` can display the Dockerfile step
+    /// responsible for each layer.
+    ///
+    /// Default: empty. Container builds populate this from the upstream image
+    /// the runner produced (see `config_from_docker_config_value` in the
+    /// stage builder); other producers may leave it empty.
+    pub history: Vec<HistoryEntry>,
     /// UMF artifact shape — injected as `org.imagilux.umf.type`. Required.
     pub umf_type: L0Kind,
     /// UMF spec version — injected as `org.imagilux.umf.spec`. Defaults to
@@ -132,10 +141,34 @@ impl Default for ImageConfig {
             created: None,
             author: None,
             container: ContainerConfig::default(),
+            history: Vec::new(),
             umf_type: L0Kind::Container,
             umf_spec: None,
         }
     }
+}
+
+/// One entry in an OCI image config's `history` array.
+///
+/// Each entry corresponds to one Dockerfile step. Entries with
+/// `empty_layer = true` describe steps that didn't produce a filesystem
+/// change (e.g. `LABEL`, `ENV`, `CMD`) and are not paired with a layer in
+/// `rootfs.diff_ids`. Entries with `empty_layer = false` (or absent) are
+/// paired with a layer in source-declaration order.
+#[derive(Debug, Clone, Default)]
+pub struct HistoryEntry {
+    /// RFC 3339 timestamp of when this step ran.
+    pub created: Option<String>,
+    /// Free-form description of how the step was produced. Typical content
+    /// is the Dockerfile instruction text, sometimes with a `/bin/sh -c`
+    /// prefix when the build runner shelled the step out.
+    pub created_by: Option<String>,
+    /// Author string carried over from the upstream build.
+    pub author: Option<String>,
+    /// Free-form comment.
+    pub comment: Option<String>,
+    /// `true` when this step produced no filesystem change.
+    pub empty_layer: bool,
 }
 
 /// Runtime configuration — the OCI image config's `config` sub-object.
@@ -230,6 +263,17 @@ pub fn emit_image(
             fs_type: "layers".to_string(),
             diff_ids,
         },
+        history: config
+            .history
+            .iter()
+            .map(|h| SerializedHistoryEntry {
+                created: h.created.clone(),
+                created_by: h.created_by.clone(),
+                author: h.author.clone(),
+                comment: h.comment.clone(),
+                empty_layer: if h.empty_layer { Some(true) } else { None },
+            })
+            .collect(),
     };
     let config_bytes = serde_json::to_vec(&config_doc)?;
     let config_digest = layout.write_blob(&config_bytes)?;
@@ -278,6 +322,30 @@ struct OciImageConfigDoc {
     author: Option<String>,
     config: SerializedContainerConfig,
     rootfs: Rootfs,
+    /// Per-layer / per-step history. Omitted from the serialised JSON when
+    /// empty so producers that don't track history don't write an empty
+    /// array into every config blob.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    history: Vec<SerializedHistoryEntry>,
+}
+
+/// On-wire shape of a single `history` entry.
+///
+/// `empty_layer` is `Option<bool>` because the OCI spec defines its default
+/// as `false` — omitting it instead of writing `false` matches what Docker
+/// and Buildah produce.
+#[derive(Debug, Serialize)]
+struct SerializedHistoryEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    empty_layer: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -642,5 +710,97 @@ mod tests {
             .expect("diff_ids");
         assert_eq!(diff_ids.len(), 1);
         assert_eq!(diff_ids[0], serde_json::Value::String(layer.diff_id));
+    }
+
+    #[test]
+    fn history_field_omitted_when_empty() {
+        // Default ImageConfig carries an empty `history` Vec; the serialised
+        // config blob shouldn't even contain the key (matches Docker's behaviour
+        // for trivial scratch images).
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let entry = emit_image(
+            &layout,
+            &[],
+            &ImageConfig::default(),
+            "example.invalid/empty:1",
+        )
+        .expect("emit");
+        let manifest_bytes = layout.read_blob(&entry.digest).expect("manifest");
+        let manifest: OciImageManifest = serde_json::from_slice(&manifest_bytes).expect("parse");
+        let config_bytes = layout
+            .read_blob(&manifest.config.digest)
+            .expect("config blob");
+        let parsed: serde_json::Value = serde_json::from_slice(&config_bytes).expect("config json");
+        assert!(
+            parsed.get("history").is_none(),
+            "empty history should be omitted; got: {parsed}"
+        );
+    }
+
+    #[test]
+    fn history_round_trips_through_emit_image() {
+        // Supply a history with one populated step + one empty_layer step;
+        // confirm both shapes (with/without empty_layer) come back intact.
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let config = ImageConfig {
+            history: vec![
+                HistoryEntry {
+                    created: Some("2024-01-01T00:00:00Z".to_string()),
+                    created_by: Some("/bin/sh -c apk add curl".to_string()),
+                    author: None,
+                    comment: None,
+                    empty_layer: false,
+                },
+                HistoryEntry {
+                    created: Some("2024-01-01T00:00:01Z".to_string()),
+                    created_by: Some("LABEL maintainer=Imagilux".to_string()),
+                    author: None,
+                    comment: None,
+                    empty_layer: true,
+                },
+            ],
+            ..ImageConfig::default()
+        };
+        let entry = emit_image(&layout, &[], &config, "example.invalid/hist:1").expect("emit");
+        let manifest_bytes = layout.read_blob(&entry.digest).expect("manifest");
+        let manifest: OciImageManifest = serde_json::from_slice(&manifest_bytes).expect("parse");
+        let config_bytes = layout
+            .read_blob(&manifest.config.digest)
+            .expect("config blob");
+        let parsed: serde_json::Value = serde_json::from_slice(&config_bytes).expect("config json");
+        let history = parsed
+            .get("history")
+            .and_then(|v| v.as_array())
+            .expect("history array present");
+        assert_eq!(history.len(), 2);
+
+        // First entry: filesystem-affecting step. `empty_layer` should be
+        // omitted (since `false` is the spec default).
+        assert_eq!(
+            history[0].get("created").and_then(|v| v.as_str()),
+            Some("2024-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            history[0].get("created_by").and_then(|v| v.as_str()),
+            Some("/bin/sh -c apk add curl")
+        );
+        assert!(
+            history[0].get("empty_layer").is_none(),
+            "empty_layer=false should be omitted",
+        );
+
+        // Second entry: metadata-only step. `empty_layer: true` must serialise.
+        assert_eq!(
+            history[1]
+                .get("empty_layer")
+                .and_then(serde_json::Value::as_bool),
+            Some(true)
+        );
+        assert_eq!(
+            history[1].get("created_by").and_then(|v| v.as_str()),
+            Some("LABEL maintainer=Imagilux")
+        );
     }
 }

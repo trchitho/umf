@@ -931,12 +931,49 @@ fn config_from_docker_config_value(config_value: &serde_json::Value) -> crate::i
         }
     }
 
+    // Carry the upstream image's per-step `history` through to the OCI
+    // image config we'll write out. Registry UIs (zot, Harbor, Artifactory)
+    // surface `history[i].created_by` as the layer's "Command" — preserving
+    // it is what makes those UIs informative rather than blank.
+    let history = config_value
+        .get("history")
+        .and_then(|v| v.as_array())
+        .map(|entries| {
+            entries
+                .iter()
+                .map(|entry| crate::image::HistoryEntry {
+                    created: entry
+                        .get("created")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    created_by: entry
+                        .get("created_by")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    author: entry
+                        .get("author")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    comment: entry
+                        .get("comment")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string),
+                    empty_layer: entry
+                        .get("empty_layer")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     crate::image::ImageConfig {
         architecture,
         os,
         created: None,
         author: None,
         container,
+        history,
         umf_type: L0Kind::Container,
         umf_spec: None,
     }
@@ -1158,6 +1195,62 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
             ),
             "got {out:?}",
         );
+    }
+
+    // ── Docker-config → ImageConfig translation ─────────────────────────────
+
+    #[test]
+    fn config_from_docker_carries_history_entries() {
+        // Shape Docker emits: `history` is an array next to `config` / `rootfs`,
+        // not inside `config`. Entries may carry `empty_layer: true` (for
+        // metadata-only steps) or omit it.
+        let value = serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {
+                "Env": ["PATH=/usr/bin"],
+                "Cmd": ["/bin/sh"]
+            },
+            "history": [
+                {
+                    "created": "2024-02-01T00:00:00Z",
+                    "created_by": "/bin/sh -c #(nop) ADD file:abc in /"
+                },
+                {
+                    "created": "2024-02-01T00:00:01Z",
+                    "created_by": "/bin/sh -c apk add --no-cache curl"
+                },
+                {
+                    "created": "2024-02-01T00:00:02Z",
+                    "created_by": "/bin/sh -c #(nop) LABEL maintainer=upstream",
+                    "empty_layer": true
+                }
+            ]
+        });
+        let cfg = config_from_docker_config_value(&value);
+        assert_eq!(cfg.history.len(), 3);
+        assert_eq!(
+            cfg.history[0].created.as_deref(),
+            Some("2024-02-01T00:00:00Z")
+        );
+        assert_eq!(
+            cfg.history[1].created_by.as_deref(),
+            Some("/bin/sh -c apk add --no-cache curl")
+        );
+        assert!(!cfg.history[0].empty_layer);
+        assert!(!cfg.history[1].empty_layer);
+        assert!(cfg.history[2].empty_layer);
+    }
+
+    #[test]
+    fn config_from_docker_omits_history_when_absent() {
+        let value = serde_json::json!({
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {}
+        });
+        let cfg = config_from_docker_config_value(&value);
+        assert!(cfg.history.is_empty());
     }
 
     // ── Auto-emitted OCI image annotations ──────────────────────────────────
