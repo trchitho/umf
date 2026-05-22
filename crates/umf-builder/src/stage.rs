@@ -194,6 +194,7 @@ const OCI_LABEL_MIRRORS: &[(&str, &[&str])] = &[
     ("documentation", &["documentation"]),
     ("version", &["version"]),
     ("revision", &["revision"]),
+    ("created", &["created"]),
 ];
 
 /// OCI annotation namespace prefix.
@@ -201,15 +202,35 @@ const OCI_PREFIX: &str = "org.opencontainers.image.";
 /// UMF label namespace prefix.
 const UMF_PREFIX: &str = "org.imagilux.umf.";
 
-/// Write the auto-emitted standard OCI annotations as `LABEL` lines.
+/// `true` when `umf_suffix` (the part after `org.imagilux.umf.`) is the
+/// source of an [`OCI_LABEL_MIRRORS`] entry — i.e. an OCI standard label
+/// carries the same information.
+///
+/// Used by [`emit_directive`] to drop `LABEL org.imagilux.umf.<suffix>=…`
+/// lines from the Dockerfile when the corresponding `org.opencontainers.image.*`
+/// label will be emitted by [`emit_auto_oci_annotations`] — same data, one
+/// namespace, one history entry instead of two.
+fn umf_label_is_mirrored_to_oci(umf_suffix: &str) -> bool {
+    OCI_LABEL_MIRRORS
+        .iter()
+        .any(|(_, sources)| sources.contains(&umf_suffix))
+}
+
+/// Write the auto-emitted standard OCI annotations as one bundled `LABEL`
+/// line.
 ///
 /// Inspects `stage`'s `Directive::Label` directives, builds two maps —
 /// explicit OCI labels already set and `org.imagilux.umf.*` candidate
-/// sources — then for each entry in [`OCI_LABEL_MIRRORS`] emits a
-/// `LABEL org.opencontainers.image.<key>=<value>` line if (a) the OCI
-/// key isn't already set explicitly and (b) some UMF source has a value.
-/// Finally always emits `org.opencontainers.image.created` (with the
-/// build timestamp from `now`) unless the user set it explicitly.
+/// sources — then for each entry in [`OCI_LABEL_MIRRORS`] queues up a
+/// `org.opencontainers.image.<key>=<value>` pair when (a) the OCI key
+/// isn't already set explicitly and (b) some UMF source has a value.
+/// Always queues `org.opencontainers.image.created` with the build
+/// timestamp from `now` unless either an OCI- or UMF-namespaced `created`
+/// label was provided explicitly.
+///
+/// All queued pairs land on a single bundled `LABEL k1=v1 k2=v2 …` line
+/// so the resulting image-config `history` carries one metadata entry
+/// rather than one per slot.
 fn emit_auto_oci_annotations(out: &mut String, stage: &Stage, now: i64) {
     let mut existing_oci: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut umf_sources: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
@@ -224,27 +245,46 @@ fn emit_auto_oci_annotations(out: &mut String, stage: &Stage, now: i64) {
         }
     }
 
+    // (oci_key, value) pairs to emit on the bundled LABEL line.
+    let mut pairs: Vec<(String, String)> = Vec::new();
     for (oci_key, sources) in OCI_LABEL_MIRRORS {
         if existing_oci.contains(oci_key) {
             continue;
         }
         for src in *sources {
             if let Some(value) = umf_sources.get(src) {
-                out.push_str(&format!(
-                    "LABEL {OCI_PREFIX}{oci_key}={}\n",
-                    quote_dockerfile(value),
-                ));
+                pairs.push((format!("{OCI_PREFIX}{oci_key}"), (*value).to_string()));
                 break;
             }
         }
     }
-
-    if !existing_oci.contains("created") {
-        out.push_str(&format!(
-            "LABEL {OCI_PREFIX}created={}\n",
-            quote_dockerfile(&format_iso8601_utc(now)),
-        ));
+    // `created` falls back to the build timestamp when no source supplied
+    // a value (either via OCI or via the UMF mirror).
+    let has_explicit_created =
+        existing_oci.contains("created") || umf_sources.contains_key("created");
+    if !has_explicit_created
+        && !pairs
+            .iter()
+            .any(|(k, _)| k == &format!("{OCI_PREFIX}created"))
+    {
+        pairs.push((format!("{OCI_PREFIX}created"), format_iso8601_utc(now)));
     }
+
+    if pairs.is_empty() {
+        return;
+    }
+
+    // Bundle all pairs into a single multi-key LABEL line. BuildKit emits
+    // multi-key LABEL steps as a single `history` entry, which collapses
+    // what would otherwise be N empty-layer entries into one.
+    out.push_str("LABEL");
+    for (k, v) in &pairs {
+        out.push(' ');
+        out.push_str(k);
+        out.push('=');
+        out.push_str(&quote_dockerfile(v));
+    }
+    out.push('\n');
 }
 
 /// Format a UNIX epoch second count as an ISO 8601 / RFC 3339 timestamp in
@@ -290,6 +330,17 @@ fn emit_directive(
 ) -> Result<(), BuildError> {
     match directive {
         Directive::Label(label) => {
+            // Drop `LABEL org.imagilux.umf.<suffix>=…` when there's a
+            // matching `org.opencontainers.image.*` mirror —
+            // `emit_auto_oci_annotations` will emit the standard OCI
+            // version with the same value, avoiding duplicate metadata
+            // and the redundant `(empty)` history entry that would
+            // produce.
+            if let Some(suffix) = label.key.value.as_str().strip_prefix(UMF_PREFIX)
+                && umf_label_is_mirrored_to_oci(suffix)
+            {
+                return Ok(());
+            }
             out.push_str(&format!(
                 "LABEL {}={}\n",
                 label.key.value,
@@ -1268,14 +1319,17 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
     fn auto_mirrors_umf_author_to_oci_authors() {
         let df =
             dockerfile_at_fixed_time("FROM alpine:3.21\nLABEL org.imagilux.umf.author=alice\n");
-        assert!(df.contains("LABEL org.opencontainers.image.authors=\"alice\""));
+        // Bundled `LABEL k1=v1 k2=v2 …` line — substring check excludes the
+        // leading `LABEL ` because the auto-emitter writes a single LABEL
+        // keyword for the whole bundle.
+        assert!(df.contains("org.opencontainers.image.authors=\"alice\""));
     }
 
     #[test]
     fn auto_mirrors_umf_name_to_oci_title() {
         let df =
             dockerfile_at_fixed_time("FROM alpine:3.21\nLABEL org.imagilux.umf.name=webserver\n");
-        assert!(df.contains("LABEL org.opencontainers.image.title=\"webserver\""));
+        assert!(df.contains("org.opencontainers.image.title=\"webserver\""));
     }
 
     #[test]
@@ -1289,16 +1343,12 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
              LABEL org.imagilux.umf.source=https://github.com/imagilux/umf\n\
              LABEL org.imagilux.umf.version=\"0.1.0\"\n",
         );
-        assert!(df.contains("LABEL org.opencontainers.image.description=\"hello world\""));
-        assert!(df.contains("LABEL org.opencontainers.image.vendor=\"Imagilux\""));
-        assert!(df.contains("LABEL org.opencontainers.image.licenses=\"Apache-2.0\""));
-        assert!(df.contains("LABEL org.opencontainers.image.url=\"https://example.com\""));
-        assert!(
-            df.contains(
-                "LABEL org.opencontainers.image.source=\"https://github.com/imagilux/umf\""
-            )
-        );
-        assert!(df.contains("LABEL org.opencontainers.image.version=\"0.1.0\""));
+        assert!(df.contains("org.opencontainers.image.description=\"hello world\""));
+        assert!(df.contains("org.opencontainers.image.vendor=\"Imagilux\""));
+        assert!(df.contains("org.opencontainers.image.licenses=\"Apache-2.0\""));
+        assert!(df.contains("org.opencontainers.image.url=\"https://example.com\""));
+        assert!(df.contains("org.opencontainers.image.source=\"https://github.com/imagilux/umf\""));
+        assert!(df.contains("org.opencontainers.image.version=\"0.1.0\""));
     }
 
     #[test]
@@ -1312,7 +1362,7 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
         );
         assert!(df.contains("LABEL org.opencontainers.image.authors=\"bob\""));
         assert!(
-            !df.contains("LABEL org.opencontainers.image.authors=\"alice\""),
+            !df.contains("authors=\"alice\""),
             "user-explicit OCI label should win: {df}"
         );
     }
@@ -1324,7 +1374,7 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
              LABEL org.imagilux.umf.author=alice\n\
              LABEL org.imagilux.umf.authors=team\n",
         );
-        assert!(df.contains("LABEL org.opencontainers.image.authors=\"team\""));
+        assert!(df.contains("org.opencontainers.image.authors=\"team\""));
         assert!(!df.contains("authors=\"alice\""));
     }
 
@@ -1332,7 +1382,7 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
     fn auto_created_uses_fixed_timestamp() {
         let df = dockerfile_at_fixed_time("FROM alpine:3.21\n");
         assert!(
-            df.contains("LABEL org.opencontainers.image.created=\"2000-01-01T00:00:00Z\""),
+            df.contains("org.opencontainers.image.created=\"2000-01-01T00:00:00Z\""),
             "expected created annotation; got: {df}",
         );
     }
@@ -1352,9 +1402,23 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
     }
 
     #[test]
+    fn umf_created_mirrors_and_suppresses_auto_now() {
+        // User-set `org.imagilux.umf.created` should mirror to the OCI key,
+        // suppressing both the duplicate UMF line and the auto-current-time
+        // emission.
+        let df = dockerfile_at_fixed_time(
+            "FROM alpine:3.21\n\
+             LABEL org.imagilux.umf.created=\"2024-06-01T12:00:00Z\"\n",
+        );
+        assert!(df.contains("org.opencontainers.image.created=\"2024-06-01T12:00:00Z\""));
+        assert!(!df.contains("org.imagilux.umf.created"));
+        assert!(!df.contains("2000-01-01T00:00:00Z"));
+    }
+
+    #[test]
     fn no_mirror_emitted_when_umf_label_absent() {
         // No UMF labels at all → only the auto-created annotation should
-        // appear under the OCI namespace.
+        // appear, on a single bundled LABEL line.
         let df = dockerfile_at_fixed_time("FROM alpine:3.21\n");
         let oci_lines: Vec<&str> = df
             .lines()
@@ -1363,9 +1427,63 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
         assert_eq!(
             oci_lines.len(),
             1,
-            "expected only the auto-created OCI annotation; got: {oci_lines:?}"
+            "expected only one OCI label line; got: {oci_lines:?}"
         );
         assert!(oci_lines[0].contains(".image.created="));
+    }
+
+    // ── UMF/OCI label deduplication ─────────────────────────────────────────
+
+    #[test]
+    fn umf_label_with_oci_mirror_is_dropped_from_output() {
+        let df =
+            dockerfile_at_fixed_time("FROM alpine:3.21\nLABEL org.imagilux.umf.author=alice\n");
+        assert!(
+            !df.contains("org.imagilux.umf.author"),
+            "UMF label with OCI mirror should not appear in the dockerfile: {df}"
+        );
+        assert!(df.contains("org.opencontainers.image.authors=\"alice\""));
+    }
+
+    #[test]
+    fn umf_label_without_oci_equivalent_is_kept() {
+        // `org.imagilux.umf.custom` has no OCI counterpart — pass through.
+        let df = dockerfile_at_fixed_time("FROM alpine:3.21\nLABEL org.imagilux.umf.custom=foo\n");
+        assert!(df.contains("LABEL org.imagilux.umf.custom=\"foo\""));
+    }
+
+    #[test]
+    fn bundled_label_line_carries_all_oci_pairs() {
+        let df = dockerfile_at_fixed_time(
+            "FROM alpine:3.21\n\
+             LABEL org.imagilux.umf.author=alice\n\
+             LABEL org.imagilux.umf.name=svc\n\
+             LABEL org.imagilux.umf.description=desc\n\
+             LABEL org.imagilux.umf.vendor=v\n\
+             LABEL org.imagilux.umf.licenses=Apache-2.0\n",
+        );
+        // Exactly one LABEL line carries OCI keys — that's what collapses
+        // N metadata-only history entries into one.
+        let oci_label_lines: Vec<&str> = df
+            .lines()
+            .filter(|l| l.starts_with("LABEL ") && l.contains("org.opencontainers.image."))
+            .collect();
+        assert_eq!(
+            oci_label_lines.len(),
+            1,
+            "expected all OCI labels bundled on one LABEL line; got: {oci_label_lines:?}"
+        );
+        let bundled = oci_label_lines[0];
+        for key in [
+            "org.opencontainers.image.authors=",
+            "org.opencontainers.image.title=",
+            "org.opencontainers.image.description=",
+            "org.opencontainers.image.vendor=",
+            "org.opencontainers.image.licenses=",
+            "org.opencontainers.image.created=",
+        ] {
+            assert!(bundled.contains(key), "missing {key} in: {bundled}");
+        }
     }
 
     #[test]
