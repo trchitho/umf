@@ -96,7 +96,7 @@ pub fn dockerfile_from_ast(ast: &Ast) -> Result<String, BuildError> {
     let mut stage_names: BTreeMap<String, ()> = BTreeMap::new();
     for stage in &ast.stages {
         if let Some(name) = &stage.name {
-            stage_names.insert(name.value.clone(), ());
+            stage_names.insert(name.value.as_str().to_string(), ());
         }
     }
 
@@ -127,7 +127,7 @@ fn emit_stage(
     }
     if let Some(name) = &stage.name {
         out.push_str(" AS ");
-        out.push_str(&name.value);
+        out.push_str(name.value.as_str());
     }
     out.push('\n');
 
@@ -148,22 +148,22 @@ fn emit_directive(
             out.push_str(&format!(
                 "LABEL {}={}\n",
                 label.key.value,
-                quote_dockerfile(&label.value.value),
+                quote_dockerfile(label.value.value.as_str()),
             ));
         }
         Directive::Env(env) => {
             out.push_str(&format!(
                 "ENV {}={}\n",
                 env.key.value,
-                quote_dockerfile(&env.value.value),
+                quote_dockerfile(env.value.value.as_str()),
             ));
         }
         Directive::Arg(arg) => {
             out.push_str("ARG ");
-            out.push_str(&arg.name.value);
+            out.push_str(arg.name.value.as_str());
             if let Some(default) = &arg.default {
                 out.push('=');
-                out.push_str(&quote_dockerfile(&default.value));
+                out.push_str(&quote_dockerfile(default.value.as_str()));
             }
             out.push('\n');
         }
@@ -186,8 +186,8 @@ fn emit_directive(
             // UMF `ADD --from=<stage>` translates to Docker `COPY --from=<stage>`
             // (the only Docker directive that supports cross-stage copy).
             if let Some(from) = &add.from {
-                if !known_stages.contains_key(&from.value) {
-                    return Err(BuildError::UnknownStage(from.value.clone()));
+                if !known_stages.contains_key(from.value.as_str()) {
+                    return Err(BuildError::UnknownStage(from.value.as_str().to_string()));
                 }
                 out.push_str(&format!(
                     "COPY --from={} {} {}\n",
@@ -237,13 +237,13 @@ fn emit_directive(
         Directive::Enable(e) => {
             out.push_str(&format!(
                 "LABEL org.imagilux.umf.enable.{}=\"true\"\n",
-                e.service.value
+                e.service.value.as_str()
             ));
         }
         Directive::Disable(d) => {
             out.push_str(&format!(
                 "LABEL org.imagilux.umf.disable.{}=\"true\"\n",
-                d.service.value
+                d.service.value.as_str()
             ));
         }
         Directive::Hostname(h) => {
@@ -294,7 +294,7 @@ fn emit_run(out: &mut String, run: &Run) -> Result<(), BuildError> {
         match &mount.kind {
             RunMountKind::Secret { id, target } => {
                 out.push_str(" --mount=type=secret,id=");
-                out.push_str(&id.value);
+                out.push_str(id.value.as_str());
                 if let Some(t) = target {
                     out.push_str(",target=");
                     out.push_str(&t.value);
@@ -977,20 +977,21 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
         // level — but the dockerfile generator handles it if the AST has
         // multiple. This is a forward-compat smoke test on the emitter.
         use umf_core::ast::{Run, RunCommand, RunMount, RunMountKind, Span, Spanned};
+        use umf_core::types::SecretId;
         let dummy = Span::new(0, 0);
         let run = Run {
             command: RunCommand::Shell(Spanned::new("echo hi".to_string(), dummy)),
             mounts: vec![
                 RunMount {
                     kind: RunMountKind::Secret {
-                        id: Spanned::new("a".to_string(), dummy),
+                        id: Spanned::new(SecretId::new("a").expect("valid id"), dummy),
                         target: None,
                     },
                     span: dummy,
                 },
                 RunMount {
                     kind: RunMountKind::Secret {
-                        id: Spanned::new("b".to_string(), dummy),
+                        id: Spanned::new(SecretId::new("b").expect("valid id"), dummy),
                         target: Some(Spanned::new("/tmp/b".to_string(), dummy)),
                     },
                     span: dummy,

@@ -1,6 +1,7 @@
 //! Top-level AST: a parsed UMF source file is an [`Ast`] of [`Stage`]s.
 
 use super::{Directive, Span, Spanned};
+use crate::types::StageName;
 
 /// A parsed UMF source file.
 ///
@@ -24,7 +25,7 @@ pub struct Stage {
     /// The L0 reference — `FROM <ref>` or `FROM scratch`.
     pub from: FromArg,
     /// Optional `AS <name>` alias (used by `ADD --from=<name>` in later stages).
-    pub name: Option<Spanned<String>>,
+    pub name: Option<Spanned<StageName>>,
     /// All directives in this stage, in source order. The `FROM` itself is not
     /// included here — it's captured in [`Stage::from`].
     pub directives: Vec<Directive>,

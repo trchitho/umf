@@ -561,7 +561,7 @@ async fn run_all_run_directives(
     for directive in &stage.directives {
         match directive {
             Directive::Env(e) => {
-                env.insert(e.key.value.clone(), e.value.value.clone());
+                env.insert(e.key.value.to_string(), e.value.value.to_string());
             }
             Directive::Run(r) => {
                 let qemu_path = options

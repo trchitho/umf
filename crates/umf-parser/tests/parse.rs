@@ -35,7 +35,7 @@ fn from_with_as_stage_name() {
     let src = "FROM debian:bookworm AS builder\n";
     let ast = parse(src).expect("parse should succeed");
     let name = ast.stages[0].name.as_ref().expect("AS should be parsed");
-    assert_eq!(name.value, "builder");
+    assert_eq!(name.value.as_str(), "builder");
 }
 
 #[test]
@@ -216,7 +216,8 @@ ADD --from=builder /app /app
             .name
             .as_ref()
             .expect("first stage named")
-            .value,
+            .value
+            .as_str(),
         "builder"
     );
     assert!(ast.stages[1].name.is_none());
@@ -231,7 +232,7 @@ ADD --from=builder /app /app
         })
         .expect("ADD present in second stage");
     let from = add.from.as_ref().expect("--from should be captured");
-    assert_eq!(from.value, "builder");
+    assert_eq!(from.value.as_str(), "builder");
     assert_eq!(add.source.value, "/app");
     assert_eq!(add.destination.value, "/app");
 }
@@ -278,7 +279,7 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
     assert_eq!(run.mounts.len(), 1, "secret mount captured");
     use umf_core::ast::RunMountKind;
     let RunMountKind::Secret { id, target } = &run.mounts[0].kind;
-    assert_eq!(id.value, "signing-key");
+    assert_eq!(id.value.as_str(), "signing-key");
     assert_eq!(
         target.as_ref().map(|t| t.value.as_str()),
         Some("/run/secrets/sk")
@@ -299,7 +300,7 @@ fn run_mount_secret_target_optional() {
         .expect("RUN present");
     use umf_core::ast::RunMountKind;
     let RunMountKind::Secret { id, target } = &run.mounts[0].kind;
-    assert_eq!(id.value, "k");
+    assert_eq!(id.value.as_str(), "k");
     assert!(target.is_none());
 }
 
@@ -366,4 +367,117 @@ fn missing_from_is_an_error() {
     let src = "RUN echo hi\n";
     let result = parse(src);
     assert!(result.is_err());
+}
+
+// ── Strongly-typed-argument negative cases ──────────────────────────────────
+//
+// These exercise the umf-core::types newtypes through the parser pipeline,
+// confirming that each malformed value (a) produces a Diagnostic, and (b)
+// the sub-span points at the offending byte. Sub-span verification is done
+// against the absolute byte offset inside the source string.
+
+fn first_diag(src: &str) -> umf_parser::diagnostics::Diagnostic {
+    parse(src)
+        .expect_err("expected diagnostics for malformed input")
+        .into_iter()
+        .next()
+        .expect("at least one diagnostic")
+}
+
+#[test]
+fn label_key_leading_digit_diagnostic_points_at_digit() {
+    // The `2` in `2bad` is at byte offset 18 in the source.
+    let src = "FROM scratch\nLABEL 2bad=foo\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("LABEL"));
+    let pos = src.find('2').unwrap();
+    assert_eq!(diag.primary.span.start, pos);
+    assert_eq!(diag.primary.span.end, pos + 1);
+}
+
+#[test]
+fn label_key_trailing_dot_is_rejected() {
+    let src = "FROM scratch\nLABEL foo.=bar\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("LABEL"));
+}
+
+#[test]
+fn env_var_name_leading_digit_is_rejected() {
+    let src = "FROM scratch\nENV 2PATH=/x\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("ENV"));
+    let pos = src.find('2').unwrap();
+    assert_eq!(diag.primary.span.start, pos);
+}
+
+#[test]
+fn env_var_name_dash_is_rejected() {
+    let src = "FROM scratch\nENV BAD-NAME=x\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("ENV"));
+}
+
+#[test]
+fn arg_name_leading_digit_is_rejected() {
+    let src = "FROM scratch\nARG 1VERSION=1\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("ARG"));
+}
+
+#[test]
+fn stage_name_leading_digit_is_rejected() {
+    let src = "FROM scratch AS 1stage\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("AS"));
+}
+
+#[test]
+fn add_from_invalid_stage_name_is_rejected() {
+    let src = "FROM debian:bookworm AS builder\n\nFROM scratch\nADD --from=bad.name /a /b\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("ADD"));
+}
+
+#[test]
+fn user_invalid_leading_char_is_rejected() {
+    let src = "FROM scratch\nUSER Nginx\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("USER"));
+}
+
+#[test]
+fn user_empty_group_is_rejected() {
+    let src = "FROM scratch\nUSER nginx:\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("USER"));
+}
+
+#[test]
+fn enable_unknown_unit_suffix_is_rejected() {
+    let src = "FROM scratch\nENABLE nginx.serivce\n";
+    let diag = first_diag(src);
+    assert!(
+        diag.message.contains("ENABLE"),
+        "got message: {}",
+        diag.message
+    );
+}
+
+#[test]
+fn enable_invalid_char_is_rejected() {
+    let src = "FROM scratch\nENABLE bad!name\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("ENABLE"));
+}
+
+#[test]
+fn secret_id_invalid_char_is_rejected() {
+    let src = "FROM debian:bookworm\nRUN --mount=type=secret,id=bad/id cat /dev/null\n";
+    let diag = first_diag(src);
+    assert!(
+        diag.message.contains("secret") || diag.message.contains("id"),
+        "got: {}",
+        diag.message
+    );
 }

@@ -14,6 +14,9 @@
 //! `ENTRYPOINT` + `ROOTFS` context at L3; there is no `INITRD` directive.
 
 use super::{Span, Spanned};
+use crate::types::{
+    EnvVarName, EnvVarValue, LabelKey, LabelValue, SecretId, ServiceUnitName, Username,
+};
 
 /// All current spec directives. Each variant carries its parsed arguments and source span.
 ///
@@ -92,9 +95,9 @@ impl Directive {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Label {
     /// Label key (left of `=`).
-    pub key: Spanned<String>,
+    pub key: Spanned<LabelKey>,
     /// Label value (right of `=`).
-    pub value: Spanned<String>,
+    pub value: Spanned<LabelValue>,
     /// Source span of the full directive.
     pub span: Span,
 }
@@ -104,9 +107,9 @@ pub struct Label {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Env {
     /// Variable name.
-    pub key: Spanned<String>,
+    pub key: Spanned<EnvVarName>,
     /// Variable value.
-    pub value: Spanned<String>,
+    pub value: Spanned<EnvVarValue>,
     /// Source span of the full directive.
     pub span: Span,
 }
@@ -116,9 +119,9 @@ pub struct Env {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Arg {
     /// Argument name.
-    pub name: Spanned<String>,
+    pub name: Spanned<EnvVarName>,
     /// Optional default value (absent ⇒ required to be supplied at build time).
-    pub default: Option<Spanned<String>>,
+    pub default: Option<Spanned<EnvVarValue>>,
     /// Source span of the full directive.
     pub span: Span,
 }
@@ -218,7 +221,7 @@ pub enum ShellKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
     /// Username to switch to.
-    pub name: Spanned<String>,
+    pub name: Spanned<Username>,
     /// Source span of the full directive.
     pub span: Span,
 }
@@ -276,9 +279,10 @@ pub enum RunMountKind {
     /// scoped to this RUN, never persisted in the layer.
     Secret {
         /// Secret identifier (matches `--secret id=<id>` on the CLI).
-        id: Spanned<String>,
+        id: Spanned<SecretId>,
         /// Optional target path inside the container (defaults to
-        /// `/run/secrets/<id>` when omitted).
+        /// `/run/secrets/<id>` when omitted). Stays a plain string in this
+        /// pass; tightens to `Spanned<AbsolutePath>` in the path-class PR.
         target: Option<Spanned<String>>,
     },
 }
@@ -296,7 +300,7 @@ pub struct Add {
     /// Destination path inside the image.
     pub destination: Spanned<String>,
     /// Optional `--from=<stage-name>` for multi-stage cross-stage copy.
-    pub from: Option<Spanned<String>>,
+    pub from: Option<Spanned<crate::types::StageName>>,
     /// Source span of the full directive.
     pub span: Span,
 }
@@ -386,7 +390,7 @@ pub enum ExposeProtocol {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Enable {
     /// Service unit name.
-    pub service: Spanned<String>,
+    pub service: Spanned<ServiceUnitName>,
     /// Source span of the full directive.
     pub span: Span,
 }
@@ -396,7 +400,7 @@ pub struct Enable {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Disable {
     /// Service unit name.
-    pub service: Spanned<String>,
+    pub service: Spanned<ServiceUnitName>,
     /// Source span of the full directive.
     pub span: Span,
 }

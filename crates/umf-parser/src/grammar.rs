@@ -29,8 +29,12 @@ use umf_core::ast::{
     Hostname, Label, Locale, Rootfs, RootfsSource, Run, RunCommand, RunMount, RunMountKind, Shell,
     ShellKind, Span, Spanned, Stage, Timezone, User, Workdir,
 };
+use umf_core::types::{
+    EnvVarName, EnvVarValue, LabelKey, LabelValue, SecretId, ServiceUnitName, StageName, Username,
+    ValidationError,
+};
 
-use crate::diagnostics::{Annotation, Diagnostic};
+use crate::diagnostics::{self, Annotation, Diagnostic};
 use crate::lexer::{Keyword, Punct, Token, TokenKind};
 
 /// Parse a token stream into an [`Ast`].
@@ -132,7 +136,14 @@ impl<'a> Parser<'a> {
                 return None;
             };
             let end = name_tok.span.end;
-            (Some(Spanned::new(name_text, name_tok.span)), end)
+            let name = self.validated(
+                &name_text,
+                name_tok.span,
+                "AS",
+                "stage name",
+                StageName::new,
+            )?;
+            (Some(name), end)
         } else {
             (None, arg_tok.span.end)
         };
@@ -222,7 +233,15 @@ impl<'a> Parser<'a> {
     // ----- metadata directives -----
 
     fn parse_label(&mut self, start: usize) -> Option<Directive> {
-        let (key, value, end) = self.parse_key_value("LABEL")?;
+        let (raw_key, raw_value, end) = self.parse_key_value("LABEL")?;
+        let key = self.validated(&raw_key.value, raw_key.span, "LABEL", "key", LabelKey::new)?;
+        let value = self.validated(
+            &raw_value.value,
+            raw_value.span,
+            "LABEL",
+            "value",
+            LabelValue::new,
+        )?;
         self.expect_newline_after("LABEL");
         Some(Directive::Label(Label {
             key,
@@ -232,7 +251,15 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_env(&mut self, start: usize) -> Option<Directive> {
-        let (key, value, end) = self.parse_key_value("ENV")?;
+        let (raw_key, raw_value, end) = self.parse_key_value("ENV")?;
+        let key = self.validated(&raw_key.value, raw_key.span, "ENV", "key", EnvVarName::new)?;
+        let value = self.validated(
+            &raw_value.value,
+            raw_value.span,
+            "ENV",
+            "value",
+            EnvVarValue::new,
+        )?;
         self.expect_newline_after("ENV");
         Some(Directive::Env(Env {
             key,
@@ -253,7 +280,7 @@ impl<'a> Parser<'a> {
             ));
             return None;
         };
-        let name = Spanned::new(name_text, name_tok.span);
+        let name = self.validated(&name_text, name_tok.span, "ARG", "name", EnvVarName::new)?;
 
         let (default, end) = if self.peek_punct() == Some(Punct::Equals) {
             self.advance(); // consume =
@@ -273,7 +300,9 @@ impl<'a> Parser<'a> {
                 }
             };
             let end = val_tok.span.end;
-            (Some(Spanned::new(val_text, val_tok.span)), end)
+            let default =
+                self.validated(&val_text, val_tok.span, "ARG", "default", EnvVarValue::new)?;
+            (Some(default), end)
         } else {
             (None, name.span.end)
         };
@@ -372,9 +401,10 @@ impl<'a> Parser<'a> {
 
     fn parse_user(&mut self, start: usize) -> Option<Directive> {
         let (text, span) = self.expect_ident_arg("USER")?;
+        let name = self.validated(&text, span, "USER", "name", Username::new)?;
         self.expect_newline_after("USER");
         Some(Directive::User(User {
-            name: Spanned::new(text, span),
+            name,
             span: Span::new(start, span.end),
         }))
     }
@@ -466,14 +496,15 @@ impl<'a> Parser<'a> {
     fn parse_add(&mut self, start: usize) -> Option<Directive> {
         // Long options: capture --from=<stage>; drop unrecognised options so
         // forward-compatible parsing doesn't fail on future flags.
-        let mut from: Option<Spanned<String>> = None;
+        let mut from: Option<Spanned<StageName>> = None;
         while let Some(TokenKind::LongOption { .. }) = self.peek_kind() {
             let tok = self.advance()?.clone();
             if let TokenKind::LongOption { name, value } = tok.kind
                 && name == "from"
             {
                 if let Some(v) = value {
-                    from = Some(Spanned::new(v, tok.span));
+                    from = self.validated(&v, tok.span, "ADD", "--from value", StageName::new);
+                    from.as_ref()?;
                 } else {
                     self.errors.push(
                         Diagnostic::error(
@@ -739,18 +770,20 @@ impl<'a> Parser<'a> {
 
     fn parse_enable(&mut self, start: usize) -> Option<Directive> {
         let (text, span) = self.expect_ident_arg("ENABLE")?;
+        let service = self.validated(&text, span, "ENABLE", "service", ServiceUnitName::new)?;
         self.expect_newline_after("ENABLE");
         Some(Directive::Enable(Enable {
-            service: Spanned::new(text, span),
+            service,
             span: Span::new(start, span.end),
         }))
     }
 
     fn parse_disable(&mut self, start: usize) -> Option<Directive> {
         let (text, span) = self.expect_ident_arg("DISABLE")?;
+        let service = self.validated(&text, span, "DISABLE", "service", ServiceUnitName::new)?;
         self.expect_newline_after("DISABLE");
         Some(Directive::Disable(Disable {
-            service: Spanned::new(text, span),
+            service,
             span: Span::new(start, span.end),
         }))
     }
@@ -784,6 +817,32 @@ impl<'a> Parser<'a> {
 
     // ----- shared helpers -----
 
+    /// Run a newtype constructor over `raw` (the original lexed text whose
+    /// source span is `token_span`) and wrap the result in [`Spanned`]. On
+    /// failure pushes a [`Diagnostic`] whose primary annotation is a sub-span
+    /// of `token_span` derived from the validation error's byte offset.
+    fn validated<T, E: ValidationError>(
+        &mut self,
+        raw: &str,
+        token_span: Span,
+        directive: &str,
+        arg_label: &str,
+        constructor: impl FnOnce(String) -> Result<T, E>,
+    ) -> Option<Spanned<T>> {
+        match constructor(raw.to_string()) {
+            Ok(v) => Some(Spanned::new(v, token_span)),
+            Err(err) => {
+                self.errors.push(diagnostics::from_validation_error(
+                    &err, raw, token_span, directive, arg_label,
+                ));
+                None
+            }
+        }
+    }
+
+    /// Lex one `KEY=VALUE` pair and return the raw text + span for each side.
+    /// The caller is responsible for running the appropriate newtype
+    /// constructor on the raw strings.
     fn parse_key_value(
         &mut self,
         directive: &str,
@@ -1029,6 +1088,9 @@ fn parse_run_mount_value(value: &str, span: Span) -> Result<RunMount, Diagnostic
                     Annotation::new(span, "expected id=<id>"),
                 )
                 .with_hint("example: `--mount=type=secret,id=signing-key`")
+            })?;
+            let id = SecretId::new(id.clone()).map_err(|err| {
+                diagnostics::from_validation_error(&err, &id, span, "RUN --mount=type=secret", "id")
             })?;
             Ok(RunMount {
                 kind: RunMountKind::Secret {

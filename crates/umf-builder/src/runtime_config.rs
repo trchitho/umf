@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{debug, info, warn};
 use umf_core::ast::{Directive, EntrypointInit, ExposeProtocol, Stage};
+use umf_core::types::{ServiceUnitName, UnitSuffix};
 
 use crate::staging::BuildStaging;
 
@@ -143,7 +144,12 @@ pub fn apply_runtime_config(
             init_system,
             Some(InitSystemKind::Systemd | InitSystemKind::OpenRc)
         ) {
-            enable_service(&root, init_system, "nftables")?;
+            // Hardcoded valid name; the parser would catch any typo at compile time
+            // of the builder, not at runtime.
+            #[allow(clippy::expect_used)]
+            let nftables =
+                ServiceUnitName::new("nftables").expect("`nftables` is a valid bare unit name");
+            enable_service(&root, init_system, &nftables)?;
         }
     }
 
@@ -260,15 +266,11 @@ fn write_nftables(
 fn enable_service(
     root: &Path,
     init_system: Option<InitSystemKind>,
-    service: &str,
+    service: &ServiceUnitName,
 ) -> Result<bool, RuntimeConfigError> {
     match init_system {
         Some(InitSystemKind::Systemd) => {
-            let unit = if service.contains('.') {
-                service.to_string()
-            } else {
-                format!("{service}.service")
-            };
+            let unit = service.with_default_suffix(UnitSuffix::Service);
             let wants_dir = root
                 .join("etc")
                 .join("systemd")
@@ -284,14 +286,14 @@ fn enable_service(
             Ok(true)
         }
         Some(InitSystemKind::OpenRc) => {
-            let service_name = service.trim_end_matches(".service").to_string();
+            let service_name = service.bare_name();
             let runlevel_dir = root.join("etc").join("runlevels").join("default");
             fs::create_dir_all(&runlevel_dir)?;
-            let link = runlevel_dir.join(&service_name);
+            let link = runlevel_dir.join(service_name);
             if link.exists() || link.is_symlink() {
                 fs::remove_file(&link)?;
             }
-            let target = PathBuf::from("/etc/init.d").join(&service_name);
+            let target = PathBuf::from("/etc/init.d").join(service_name);
             std::os::unix::fs::symlink(&target, &link)?;
             Ok(true)
         }
@@ -306,15 +308,11 @@ fn enable_service(
 fn disable_service(
     root: &Path,
     init_system: Option<InitSystemKind>,
-    service: &str,
+    service: &ServiceUnitName,
 ) -> Result<bool, RuntimeConfigError> {
     match init_system {
         Some(InitSystemKind::Systemd) => {
-            let unit = if service.contains('.') {
-                service.to_string()
-            } else {
-                format!("{service}.service")
-            };
+            let unit = service.with_default_suffix(UnitSuffix::Service);
             // Mask: symlink the unit to /dev/null in /etc/systemd/system.
             let system_dir = root.join("etc").join("systemd").join("system");
             fs::create_dir_all(&system_dir)?;
@@ -326,12 +324,12 @@ fn disable_service(
             Ok(true)
         }
         Some(InitSystemKind::OpenRc) => {
-            let service_name = service.trim_end_matches(".service").to_string();
+            let service_name = service.bare_name();
             let link = root
                 .join("etc")
                 .join("runlevels")
                 .join("default")
-                .join(&service_name);
+                .join(service_name);
             if link.exists() || link.is_symlink() {
                 fs::remove_file(&link)?;
             }

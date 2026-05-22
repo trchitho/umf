@@ -76,7 +76,7 @@ fn render_directive(directive: &Directive, out: &mut String) {
         Directive::Arg(d) => {
             let value = match &d.default {
                 Some(default) => format!("{} = {}", d.name.value, default.value),
-                None => d.name.value.clone(),
+                None => d.name.value.to_string(),
             };
             push_row(out, "ARG", &value);
         }
@@ -111,7 +111,7 @@ fn render_directive(directive: &Directive, out: &mut String) {
             };
             push_row(out, "SHELL", v);
         }
-        Directive::User(d) => push_row(out, "USER", &d.name.value),
+        Directive::User(d) => push_row(out, "USER", d.name.value.as_str()),
         Directive::Workdir(d) => push_row(out, "WORKDIR", &d.path.value),
         Directive::Run(d) => {
             let cmd = match &d.command {
@@ -147,8 +147,8 @@ fn render_directive(directive: &Directive, out: &mut String) {
             };
             push_row(out, "EXPOSE", &format!("{}/{}", d.port, proto));
         }
-        Directive::Enable(d) => push_row(out, "ENABLE", &d.service.value),
-        Directive::Disable(d) => push_row(out, "DISABLE", &d.service.value),
+        Directive::Enable(d) => push_row(out, "ENABLE", d.service.value.as_str()),
+        Directive::Disable(d) => push_row(out, "DISABLE", d.service.value.as_str()),
         Directive::Hostname(d) => push_row(out, "HOSTNAME", &d.hostname.value),
         Directive::Locale(d) => push_row(out, "LOCALE", &d.locale.value),
         Directive::Timezone(d) => push_row(out, "TIMEZONE", &d.timezone.value),

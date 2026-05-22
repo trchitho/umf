@@ -11,6 +11,7 @@ pub mod error;
 pub mod l0;
 pub mod label;
 pub mod target;
+pub mod types;
 
 /// Convenience re-exports of the crate-wide [`Error`] and [`Result`] types.
 pub use error::{Error, Result};

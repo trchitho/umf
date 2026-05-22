@@ -18,6 +18,7 @@ use std::io::Write;
 
 use ariadne::{ColorGenerator, Label, Report, ReportKind, Source};
 use umf_core::ast::Span;
+use umf_core::types::ValidationError;
 
 /// Severity of a [`Diagnostic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -119,6 +120,41 @@ impl Diagnostic {
         self.hint = Some(hint.into());
         self
     }
+}
+
+/// Build a [`Diagnostic`] from a [`ValidationError`] produced by a newtype
+/// constructor, mapping the error's byte-offset (if any) into a precise
+/// sub-span inside `token_span`.
+///
+/// The diagnostic's primary annotation message echoes the error's `Display`
+/// text; the top-level summary is prefixed with `directive` so the reader
+/// sees which directive the value came from (e.g. `invalid LABEL key: …`).
+pub fn from_validation_error<E: ValidationError>(
+    err: &E,
+    raw: &str,
+    token_span: Span,
+    directive: &str,
+    arg_label: &str,
+) -> Diagnostic {
+    let sub_span = match err.offset() {
+        Some(offset) if offset < raw.len() => {
+            let absolute_start = token_span.start + offset;
+            // Try to point at exactly the char at that offset.
+            let ch_len = raw[offset..].chars().next().map_or(1, char::len_utf8);
+            let absolute_end = (absolute_start + ch_len).min(token_span.end);
+            Span::new(absolute_start, absolute_end)
+        }
+        _ => token_span,
+    };
+    let message = err.to_string();
+    let mut diag = Diagnostic::error(
+        format!("invalid {directive} {arg_label}: {message}"),
+        Annotation::new(sub_span, message),
+    );
+    if let Some(hint) = err.hint() {
+        diag = diag.with_hint(hint);
+    }
+    diag
 }
 
 /// Render `diagnostic` to `writer`, using `source_name` (typically the file
