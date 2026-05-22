@@ -22,7 +22,6 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use oci_client::Reference;
 use oci_client::client::{ClientConfig, ClientProtocol};
-use oci_client::secrets::RegistryAuth;
 use thiserror::Error;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
@@ -31,6 +30,7 @@ use umf_builder::host_requirements::{
     DetectedRuntimes, KvmStatus, MissingRuntimeError, compute_requirements, detect_all,
     detect_all_for, verify_requirements, verify_requirements_for,
 };
+use umf_builder::registry::auth::{CredentialOverride, resolve_auth_for};
 use umf_builder::registry::{ImageLayout, RegistryClient, RegistryError};
 use umf_builder::runner::{ContainerRunner, RunnerError};
 use umf_builder::stage::{
@@ -103,6 +103,17 @@ enum Command {
         /// `registry:2` running on `localhost:<port>`). Off by default.
         #[arg(long)]
         insecure_registry: bool,
+        /// Registry username. When omitted, UMF looks up credentials in
+        /// `UMF_REGISTRY_USERNAME`/`UMF_REGISTRY_PASSWORD` env vars and then
+        /// in `~/.docker/config.json`. Combine with `--password-stdin` to
+        /// supply the password without leaking it through shell history.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read the registry password from stdin. Intended to keep secrets
+        /// out of process listings and shell history. Use with `--username`;
+        /// ignored otherwise.
+        #[arg(long)]
+        password_stdin: bool,
         /// VM target: output path for the produced sparse raw disk image.
         /// Required for VM builds.
         #[arg(long, value_name = "PATH")]
@@ -187,6 +198,8 @@ fn main() -> ExitCode {
             push,
             layout_dir,
             insecure_registry,
+            username,
+            password_stdin,
             disk_out,
             bootloader_path,
             bootloader_ref,
@@ -205,6 +218,8 @@ fn main() -> ExitCode {
             push,
             layout_dir_override: layout_dir.as_deref(),
             insecure_registry,
+            username: username.as_deref(),
+            password_stdin,
             disk_out: disk_out.as_deref(),
             bootloader_path: bootloader_path.as_deref(),
             bootloader_ref: bootloader_ref.as_deref(),
@@ -402,6 +417,10 @@ enum CliBuildError {
     PushOnVm,
     #[error("--secret is only meaningful for container builds")]
     SecretOnVm,
+    #[error("--password-stdin requires --username")]
+    PasswordStdinWithoutUsername,
+    #[error("failed to read password from stdin: {0}")]
+    PasswordStdin(std::io::Error),
     #[error("--platform {0:?}: {1}")]
     BadPlatform(String, String),
     #[error("{0}")]
@@ -428,6 +447,8 @@ struct BuildArgs<'a> {
     push: bool,
     layout_dir_override: Option<&'a Path>,
     insecure_registry: bool,
+    username: Option<&'a str>,
+    password_stdin: bool,
     disk_out: Option<&'a Path>,
     bootloader_path: Option<&'a Path>,
     bootloader_ref: Option<&'a str>,
@@ -565,7 +586,9 @@ fn run_container_build(
     if args.push {
         let client = registry_client_for(&reference, args.insecure_registry);
         info!(reference = %tag, "pushing to registry");
-        rt.block_on(client.push(&reference, tag, layout, &RegistryAuth::Anonymous))?;
+        let override_ = build_credential_override(args.username, args.password_stdin)?;
+        let auth = resolve_auth_for(Some(reference.registry()), &override_);
+        rt.block_on(client.push(&reference, tag, layout, &auth))?;
         println!("Pushed {tag}");
     } else {
         println!(
@@ -721,6 +744,36 @@ fn default_layout_dir() -> Result<PathBuf, CliBuildError> {
         .join(".cache")
         .join("umf")
         .join("oci-layout"))
+}
+
+/// Translate the `--username` / `--password-stdin` flag pair into a
+/// [`CredentialOverride`]. When `--username` is absent the result is the
+/// `Default` override (the resolver then falls through to env vars and
+/// `~/.docker/config.json`).
+fn build_credential_override(
+    username: Option<&str>,
+    password_stdin: bool,
+) -> Result<CredentialOverride, CliBuildError> {
+    if password_stdin && username.is_none() {
+        return Err(CliBuildError::PasswordStdinWithoutUsername);
+    }
+    let Some(user) = username else {
+        return Ok(CredentialOverride::default());
+    };
+    let password = if password_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_line(&mut buf)
+            .map_err(CliBuildError::PasswordStdin)?;
+        // Strip trailing newline written by interactive shells / `echo`.
+        Some(buf.trim_end_matches(['\r', '\n']).to_string())
+    } else {
+        None
+    };
+    Ok(CredentialOverride {
+        username: Some(user.to_string()),
+        password,
+    })
 }
 
 fn registry_client_for(reference: &Reference, insecure: bool) -> RegistryClient {

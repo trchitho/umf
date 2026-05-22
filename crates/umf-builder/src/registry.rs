@@ -14,10 +14,12 @@
 //! [`Reference`] and [`RegistryAuth`] types so callers do not need to depend on
 //! `oci-client` directly.
 
+pub mod auth;
 pub mod client;
 pub mod error;
 pub mod layout;
 
+pub use auth::{CredentialOverride, resolve_auth_for};
 pub use client::RegistryClient;
 pub use error::RegistryError;
 pub use layout::{IMAGE_LAYOUT_VERSION, ImageLayout, REF_NAME_ANNOTATION, sha256_digest};

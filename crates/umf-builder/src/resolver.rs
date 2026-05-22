@@ -24,9 +24,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+use crate::registry::auth::{CredentialOverride, resolve_auth_for};
 use flate2::read::GzDecoder;
 use oci_client::Reference;
-use oci_client::secrets::RegistryAuth;
 use tempfile::TempDir;
 use thiserror::Error;
 use tracing::{debug, warn};
@@ -198,9 +198,8 @@ async fn try_registry(
                 detail: e.to_string(),
             },
         )?;
-    client
-        .pull(&reference, &RegistryAuth::Anonymous, layout)
-        .await?;
+    let auth = resolve_auth_for(Some(reference.registry()), &CredentialOverride::default());
+    client.pull(&reference, &auth, layout).await?;
     read_artifact_from_cache(layout, &reference.whole())
 }
 
@@ -477,9 +476,8 @@ async fn try_rootfs_registry(
     layout: &ImageLayout,
     reference: &Reference,
 ) -> Result<RootfsArtifact, RootfsResolveError> {
-    client
-        .pull(reference, &RegistryAuth::Anonymous, layout)
-        .await?;
+    let auth = resolve_auth_for(Some(reference.registry()), &CredentialOverride::default());
+    client.pull(reference, &auth, layout).await?;
     let mut art = read_rootfs_layers_from_cache(layout, &reference.whole())?;
     art.provenance = RootfsProvenance::Registry(reference.whole());
     Ok(art)
@@ -674,9 +672,8 @@ async fn try_from_kernel_registry(
     layout: &ImageLayout,
     reference: &Reference,
 ) -> Result<FromKernelArtifact, FromKernelResolveError> {
-    client
-        .pull(reference, &RegistryAuth::Anonymous, layout)
-        .await?;
+    let auth = resolve_auth_for(Some(reference.registry()), &CredentialOverride::default());
+    client.pull(reference, &auth, layout).await?;
     let mut art = read_from_kernel_from_cache(layout, &reference.whole())?;
     art.provenance = FromKernelProvenance::Registry(reference.whole());
     Ok(art)
