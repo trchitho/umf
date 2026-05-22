@@ -123,7 +123,7 @@ fn emit_stage(
                 hint: "container target requires a non-scratch L0 — use FROM <image>:<tag>",
             });
         }
-        FromSource::Reference(spanned) => out.push_str(&spanned.value),
+        FromSource::Reference(spanned) => out.push_str(spanned.value.as_str()),
     }
     if let Some(name) = &stage.name {
         out.push_str(" AS ");
@@ -191,12 +191,15 @@ fn emit_directive(
                 }
                 out.push_str(&format!(
                     "COPY --from={} {} {}\n",
-                    from.value, add.source.value, add.destination.value
+                    from.value,
+                    add.source.as_str(),
+                    add.destination.value
                 ));
             } else {
                 out.push_str(&format!(
                     "ADD {} {}\n",
-                    add.source.value, add.destination.value
+                    add.source.as_str(),
+                    add.destination.value
                 ));
             }
         }
@@ -297,7 +300,7 @@ fn emit_run(out: &mut String, run: &Run) -> Result<(), BuildError> {
                 out.push_str(id.value.as_str());
                 if let Some(t) = target {
                     out.push_str(",target=");
-                    out.push_str(&t.value);
+                    out.push_str(t.value.as_str());
                 }
             }
         }
@@ -977,7 +980,7 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
         // level — but the dockerfile generator handles it if the AST has
         // multiple. This is a forward-compat smoke test on the emitter.
         use umf_core::ast::{Run, RunCommand, RunMount, RunMountKind, Span, Spanned};
-        use umf_core::types::SecretId;
+        use umf_core::types::{AbsolutePath, SecretId};
         let dummy = Span::new(0, 0);
         let run = Run {
             command: RunCommand::Shell(Spanned::new("echo hi".to_string(), dummy)),
@@ -992,7 +995,10 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
                 RunMount {
                     kind: RunMountKind::Secret {
                         id: Spanned::new(SecretId::new("b").expect("valid id"), dummy),
-                        target: Some(Spanned::new("/tmp/b".to_string(), dummy)),
+                        target: Some(Spanned::new(
+                            AbsolutePath::new("/tmp/b").expect("valid path"),
+                            dummy,
+                        )),
                     },
                     span: dummy,
                 },

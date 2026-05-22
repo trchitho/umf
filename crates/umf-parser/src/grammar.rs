@@ -24,14 +24,14 @@
 //! work end-to-end.
 
 use umf_core::ast::{
-    Add, Arg, Ast, Bootloader, BootloaderKind, Directive, Disable, Enable, Entrypoint,
+    Add, AddSource, Arg, Ast, Bootloader, BootloaderKind, Directive, Disable, Enable, Entrypoint,
     EntrypointInit, Env, Expose, ExposeProtocol, Firmware, FirmwareKind, FromArg, FromSource,
     Hostname, Label, Locale, Rootfs, RootfsSource, Run, RunCommand, RunMount, RunMountKind, Shell,
     ShellKind, Span, Spanned, Stage, Timezone, User, Workdir,
 };
 use umf_core::types::{
-    EnvVarName, EnvVarValue, LabelKey, LabelValue, SecretId, ServiceUnitName, StageName, Username,
-    ValidationError,
+    AbsolutePath, EnvVarName, EnvVarValue, HttpsUrl, LabelKey, LabelValue, OciReference, SecretId,
+    ServiceUnitName, StageName, Username, ValidationError,
 };
 
 use crate::diagnostics::{self, Annotation, Diagnostic};
@@ -119,7 +119,14 @@ impl<'a> Parser<'a> {
         let source = if arg_ident == "scratch" {
             FromSource::Scratch
         } else {
-            FromSource::Reference(Spanned::new(arg_ident, arg_tok.span))
+            let oci = self.validated(
+                &arg_ident,
+                arg_tok.span,
+                "FROM",
+                "reference",
+                OciReference::new,
+            )?;
+            FromSource::Reference(oci)
         };
 
         // Optional AS <name>
@@ -366,7 +373,8 @@ impl<'a> Parser<'a> {
         let source = if text == "none" {
             RootfsSource::None
         } else {
-            RootfsSource::Reference(Spanned::new(text, span))
+            let oci = self.validated(&text, span, "ROOTFS", "reference", OciReference::new)?;
+            RootfsSource::Reference(oci)
         };
         self.expect_newline_after("ROOTFS");
         Some(Directive::Rootfs(Rootfs {
@@ -411,9 +419,10 @@ impl<'a> Parser<'a> {
 
     fn parse_workdir(&mut self, start: usize) -> Option<Directive> {
         let (text, span) = self.expect_ident_arg("WORKDIR")?;
+        let path = self.validated(&text, span, "WORKDIR", "path", AbsolutePath::new)?;
         self.expect_newline_after("WORKDIR");
         Some(Directive::Workdir(Workdir {
-            path: Spanned::new(text, span),
+            path,
             span: Span::new(start, span.end),
         }))
     }
@@ -531,7 +540,17 @@ impl<'a> Parser<'a> {
                 return None;
             }
         };
-        let source = Spanned::new(src_text, src_tok.span);
+        // Discriminate URL vs path by scheme prefix. URLs run through
+        // HttpsUrl validation; paths keep as plain Spanned<String> because
+        // the path may be local relative, local absolute, or stage-relative
+        // (depending on --from).
+        let source = if src_text.starts_with("http://") || src_text.starts_with("https://") {
+            let url =
+                self.validated(&src_text, src_tok.span, "ADD", "source URL", HttpsUrl::new)?;
+            AddSource::Url(url)
+        } else {
+            AddSource::Path(Spanned::new(src_text, src_tok.span))
+        };
 
         let dst_tok = self.advance_or_err(
             "expected destination after source",
@@ -547,7 +566,13 @@ impl<'a> Parser<'a> {
                 return None;
             }
         };
-        let destination = Spanned::new(dst_text, dst_tok.span);
+        let destination = self.validated(
+            &dst_text,
+            dst_tok.span,
+            "ADD",
+            "destination",
+            AbsolutePath::new,
+        )?;
 
         let end = destination.span.end;
         self.expect_newline_after("ADD");
@@ -1092,10 +1117,25 @@ fn parse_run_mount_value(value: &str, span: Span) -> Result<RunMount, Diagnostic
             let id = SecretId::new(id.clone()).map_err(|err| {
                 diagnostics::from_validation_error(&err, &id, span, "RUN --mount=type=secret", "id")
             })?;
+            let target = target
+                .map(|t| {
+                    AbsolutePath::new(t.clone())
+                        .map(|p| Spanned::new(p, span))
+                        .map_err(|err| {
+                            diagnostics::from_validation_error(
+                                &err,
+                                &t,
+                                span,
+                                "RUN --mount=type=secret",
+                                "target",
+                            )
+                        })
+                })
+                .transpose()?;
             Ok(RunMount {
                 kind: RunMountKind::Secret {
                     id: Spanned::new(id, span),
-                    target: target.map(|t| Spanned::new(t, span)),
+                    target,
                 },
                 span,
             })

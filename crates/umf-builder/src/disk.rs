@@ -398,7 +398,7 @@ pub async fn build_vm(
     // FROM is the kernel artifact for VM builds; `validate_ast_for_vm` has
     // already rejected the `FROM scratch` case.
     let from_kernel_ref = match &stage.from.source {
-        FromSource::Reference(s) => s.value.clone(),
+        FromSource::Reference(s) => s.value.as_str().to_string(),
         FromSource::Scratch => unreachable!("validate_ast_for_vm rejects FROM scratch"),
     };
 

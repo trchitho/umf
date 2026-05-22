@@ -1,5 +1,6 @@
 ---
 source: tests/cli.rs
+assertion_line: 188
 expression: text
 ---
 {
@@ -8,7 +9,14 @@ expression: text
       "from": {
         "source": {
           "Reference": {
-            "value": "imagilux/kernel-linux:7.0",
+            "value": {
+              "raw": "imagilux/kernel-linux:7.0",
+              "host": null,
+              "port": null,
+              "repository": "imagilux/kernel-linux",
+              "tag": "7.0",
+              "digest": null
+            },
             "span": {
               "start": 5,
               "end": 30
@@ -44,7 +52,14 @@ expression: text
           "Rootfs": {
             "source": {
               "Reference": {
-                "value": "debian:bookworm",
+                "value": {
+                  "raw": "debian:bookworm",
+                  "host": null,
+                  "port": null,
+                  "repository": "debian",
+                  "tag": "bookworm",
+                  "digest": null
+                },
                 "span": {
                   "start": 76,
                   "end": 91

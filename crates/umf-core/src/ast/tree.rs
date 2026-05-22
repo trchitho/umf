@@ -1,7 +1,7 @@
 //! Top-level AST: a parsed UMF source file is an [`Ast`] of [`Stage`]s.
 
 use super::{Directive, Span, Spanned};
-use crate::types::StageName;
+use crate::types::{OciReference, StageName};
 
 /// A parsed UMF source file.
 ///
@@ -52,5 +52,5 @@ pub enum FromSource {
     /// `FROM <image-ref>` — pulls an OCI artifact (or, at semantic-resolution
     /// time, names a prior stage). The parser does not distinguish these two —
     /// disambiguation happens during semantic validation.
-    Reference(Spanned<String>),
+    Reference(Spanned<OciReference>),
 }

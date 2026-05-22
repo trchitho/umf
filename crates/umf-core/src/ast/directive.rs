@@ -15,7 +15,8 @@
 
 use super::{Span, Spanned};
 use crate::types::{
-    EnvVarName, EnvVarValue, LabelKey, LabelValue, SecretId, ServiceUnitName, Username,
+    AbsolutePath, EnvVarName, EnvVarValue, HttpsUrl, LabelKey, LabelValue, OciReference, SecretId,
+    ServiceUnitName, Username,
 };
 
 /// All current spec directives. Each variant carries its parsed arguments and source span.
@@ -184,8 +185,9 @@ pub struct Rootfs {
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RootfsSource {
-    /// `ROOTFS <distribution>:<release>` or `ROOTFS <name>:<version>`.
-    Reference(Spanned<String>),
+    /// `ROOTFS <distribution>:<release>` or `ROOTFS <name>:<version>` —
+    /// any OCI distribution-spec reference.
+    Reference(Spanned<OciReference>),
     /// `ROOTFS none` — no userland (useful for unikernel target).
     None,
 }
@@ -230,8 +232,8 @@ pub struct User {
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workdir {
-    /// Working directory path.
-    pub path: Spanned<String>,
+    /// Working directory path (must be absolute).
+    pub path: Spanned<AbsolutePath>,
     /// Source span of the full directive.
     pub span: Span,
 }
@@ -281,28 +283,64 @@ pub enum RunMountKind {
         /// Secret identifier (matches `--secret id=<id>` on the CLI).
         id: Spanned<SecretId>,
         /// Optional target path inside the container (defaults to
-        /// `/run/secrets/<id>` when omitted). Stays a plain string in this
-        /// pass; tightens to `Spanned<AbsolutePath>` in the path-class PR.
-        target: Option<Spanned<String>>,
+        /// `/run/secrets/<id>` when omitted).
+        target: Option<Spanned<AbsolutePath>>,
     },
 }
 
 /// `ADD <source> <destination>` — copy into the image.
 ///
-/// Merges Docker's COPY and ADD. Source may be a local path, URL, or archive
-/// (auto-extracted). `--from=<stage>` pulls from a prior stage in a multi-stage
-/// build.
+/// Merges Docker's COPY and ADD. Source may be a local path, an HTTP/HTTPS
+/// URL (auto-fetched and extracted), or a stage-relative path when paired
+/// with `--from=<stage>`. The parser inspects the source string and chooses
+/// the appropriate [`AddSource`] variant at parse time.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Add {
-    /// Source path / URL / stage-relative path.
-    pub source: Spanned<String>,
-    /// Destination path inside the image.
-    pub destination: Spanned<String>,
+    /// Source — discriminated by what the user wrote (URL vs. path).
+    pub source: AddSource,
+    /// Destination path inside the image (must be absolute).
+    pub destination: Spanned<AbsolutePath>,
     /// Optional `--from=<stage-name>` for multi-stage cross-stage copy.
     pub from: Option<Spanned<crate::types::StageName>>,
     /// Source span of the full directive.
     pub span: Span,
+}
+
+/// Where an [`Add`] directive's source comes from.
+///
+/// Discriminated at parse time by inspecting the source string. URL detection
+/// is by `http://` / `https://` prefix; everything else is treated as a
+/// filesystem path (local when `Add::from` is absent, stage-relative when
+/// it is present).
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddSource {
+    /// `ADD https://example.com/payload.tar.gz /opt/payload`.
+    Url(Spanned<HttpsUrl>),
+    /// `ADD ./local /dst` or `ADD /etc/foo /dst` or
+    /// `ADD --from=<stage> /usr/bin/myapp /dst`.
+    Path(Spanned<String>),
+}
+
+impl AddSource {
+    /// Source span covering the source argument.
+    #[must_use]
+    pub const fn span(&self) -> Span {
+        match self {
+            Self::Url(s) => s.span,
+            Self::Path(s) => s.span,
+        }
+    }
+
+    /// The source as a string slice, regardless of which variant.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Url(s) => s.value.as_str(),
+            Self::Path(s) => s.value.as_str(),
+        }
+    }
 }
 
 // === Runtime config ===

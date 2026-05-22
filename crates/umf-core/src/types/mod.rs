@@ -22,12 +22,18 @@
 use std::error::Error;
 
 pub mod identifier;
+pub mod oci;
+pub mod path;
+pub mod url;
 
 pub use identifier::{
     EnvVarName, EnvVarNameError, EnvVarValue, EnvVarValueError, LabelKey, LabelKeyError,
     LabelValue, LabelValueError, SecretId, SecretIdError, ServiceUnitName, ServiceUnitNameError,
     StageName, StageNameError, UnitSuffix, Username, UsernameError,
 };
+pub use oci::{OciDigest, OciReference, OciReferenceError};
+pub use path::{AbsolutePath, AbsolutePathError};
+pub use url::{HttpsUrl, HttpsUrlError};
 
 /// A validation error that knows where in its input string the problem started.
 ///

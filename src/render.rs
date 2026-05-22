@@ -56,7 +56,7 @@ fn render_stage(stage: &Stage, index: usize, out: &mut String) {
     // FROM is the structural first row.
     let from_value = match &stage.from.source {
         FromSource::Scratch => "scratch".to_string(),
-        FromSource::Reference(r) => r.value.clone(),
+        FromSource::Reference(r) => r.value.as_str().to_string(),
     };
     push_row(out, "FROM", &from_value);
 
@@ -98,7 +98,7 @@ fn render_directive(directive: &Directive, out: &mut String) {
         Directive::Rootfs(d) => {
             let v = match &d.source {
                 RootfsSource::None => "none".to_string(),
-                RootfsSource::Reference(r) => r.value.clone(),
+                RootfsSource::Reference(r) => r.value.as_str().to_string(),
             };
             push_row(out, "ROOTFS", &v);
         }
@@ -112,7 +112,7 @@ fn render_directive(directive: &Directive, out: &mut String) {
             push_row(out, "SHELL", v);
         }
         Directive::User(d) => push_row(out, "USER", d.name.value.as_str()),
-        Directive::Workdir(d) => push_row(out, "WORKDIR", &d.path.value),
+        Directive::Workdir(d) => push_row(out, "WORKDIR", d.path.value.as_str()),
         Directive::Run(d) => {
             let cmd = match &d.command {
                 RunCommand::Shell(s) => s.value.clone(),
@@ -124,9 +124,11 @@ fn render_directive(directive: &Directive, out: &mut String) {
             let v = match &d.from {
                 Some(from) => format!(
                     "{} → {}  (--from={})",
-                    d.source.value, d.destination.value, from.value
+                    d.source.as_str(),
+                    d.destination.value,
+                    from.value
                 ),
-                None => format!("{} → {}", d.source.value, d.destination.value),
+                None => format!("{} → {}", d.source.as_str(), d.destination.value),
             };
             push_row(out, "ADD", &v);
         }

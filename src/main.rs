@@ -515,10 +515,10 @@ fn run_container_build(
             .stages
             .first()
             .and_then(|s| match &s.from.source {
-                FromSource::Reference(r) => Some(r.value.clone()),
+                FromSource::Reference(r) => Some(r.value.as_str().to_string()),
                 FromSource::Scratch => None,
             })
-            .unwrap_or_else(|| "<unknown>".into());
+            .unwrap_or_else(|| "<unknown>".to_string());
         CliBuildError::MissingContainerTag(from)
     })?;
 

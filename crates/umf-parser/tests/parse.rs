@@ -25,7 +25,7 @@ fn from_image_reference() {
     let src = "FROM debian:bookworm\n";
     let ast = parse(src).expect("parse should succeed");
     match &ast.stages[0].from.source {
-        FromSource::Reference(r) => assert_eq!(r.value, "debian:bookworm"),
+        FromSource::Reference(r) => assert_eq!(r.value.as_str(), "debian:bookworm"),
         FromSource::Scratch => panic!("expected reference"),
     }
 }
@@ -108,7 +108,7 @@ TIMEZONE Europe/Paris
     assert_eq!(expose_tcp_count, 2, "two EXPOSE …/tcp expected");
     // FROM is the kernel reference under the new spec.
     match &stage.from.source {
-        FromSource::Reference(r) => assert_eq!(r.value, "imagilux/kernel-linux:7.0"),
+        FromSource::Reference(r) => assert_eq!(r.value.as_str(), "imagilux/kernel-linux:7.0"),
         FromSource::Scratch => panic!("expected FROM reference, not scratch"),
     }
 }
@@ -233,8 +233,8 @@ ADD --from=builder /app /app
         .expect("ADD present in second stage");
     let from = add.from.as_ref().expect("--from should be captured");
     assert_eq!(from.value.as_str(), "builder");
-    assert_eq!(add.source.value, "/app");
-    assert_eq!(add.destination.value, "/app");
+    assert_eq!(add.source.as_str(), "/app");
+    assert_eq!(add.destination.value.as_str(), "/app");
 }
 
 #[test]
@@ -477,6 +477,114 @@ fn secret_id_invalid_char_is_rejected() {
     let diag = first_diag(src);
     assert!(
         diag.message.contains("secret") || diag.message.contains("id"),
+        "got: {}",
+        diag.message
+    );
+}
+
+// ── Path / OCI ref / URL negative tests (PR2) ────────────────────────────────
+
+#[test]
+fn workdir_relative_path_is_rejected() {
+    let src = "FROM scratch\nWORKDIR relative/path\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("WORKDIR"));
+}
+
+#[test]
+fn workdir_double_slash_is_rejected() {
+    let src = "FROM scratch\nWORKDIR /etc//foo\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("WORKDIR"));
+}
+
+#[test]
+fn workdir_trailing_slash_is_rejected() {
+    let src = "FROM scratch\nWORKDIR /etc/\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("WORKDIR"));
+}
+
+#[test]
+fn add_destination_relative_is_rejected() {
+    let src = "FROM scratch\nADD ./foo bar/baz\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("ADD"));
+}
+
+#[test]
+fn add_url_valid_is_accepted_as_url_variant() {
+    let src = "FROM scratch\nADD https://example.com/file.tar.gz /opt/file.tar.gz\n";
+    let ast = parse(src).expect("https URL should parse");
+    let add = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Add(a) => Some(a),
+            _ => None,
+        })
+        .expect("ADD present");
+    use umf_core::ast::AddSource;
+    assert!(matches!(add.source, AddSource::Url(_)));
+}
+
+#[test]
+fn add_local_path_is_path_variant() {
+    let src = "FROM scratch\nADD ./local.txt /opt/local.txt\n";
+    let ast = parse(src).expect("local path should parse");
+    let add = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Add(a) => Some(a),
+            _ => None,
+        })
+        .expect("ADD present");
+    use umf_core::ast::AddSource;
+    assert!(matches!(add.source, AddSource::Path(_)));
+}
+
+#[test]
+fn from_uppercase_repository_is_rejected() {
+    let src = "FROM Alpine:3.21\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("FROM"));
+}
+
+#[test]
+fn from_empty_tag_is_rejected() {
+    let src = "FROM alpine:\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("FROM"));
+}
+
+#[test]
+fn from_with_host_and_port_is_accepted() {
+    let src = "FROM quay.io:5000/imagilux/k:7.0\n";
+    let ast = parse(src).expect("registry/host:port/path:tag should parse");
+    if let FromSource::Reference(r) = &ast.stages[0].from.source {
+        assert_eq!(r.value.host(), Some("quay.io"));
+        assert_eq!(r.value.port(), Some(5000));
+        assert_eq!(r.value.repository(), "imagilux/k");
+        assert_eq!(r.value.tag(), Some("7.0"));
+    } else {
+        panic!("expected Reference");
+    }
+}
+
+#[test]
+fn rootfs_invalid_ref_is_rejected() {
+    let src = "FROM scratch\nROOTFS Alpine:3.21\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("ROOTFS"));
+}
+
+#[test]
+fn secret_target_relative_path_is_rejected() {
+    let src = "FROM debian:bookworm\nRUN --mount=type=secret,id=k,target=relative cat foo\n";
+    let diag = first_diag(src);
+    assert!(
+        diag.message.contains("target") || diag.message.contains("path"),
         "got: {}",
         diag.message
     );

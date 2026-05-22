@@ -1,5 +1,6 @@
 ---
 source: tests/cli.rs
+assertion_line: 171
 expression: text
 ---
 {
@@ -8,7 +9,14 @@ expression: text
       "from": {
         "source": {
           "Reference": {
-            "value": "alpine:3.21",
+            "value": {
+              "raw": "alpine:3.21",
+              "host": null,
+              "port": null,
+              "repository": "alpine",
+              "tag": "3.21",
+              "digest": null
+            },
             "span": {
               "start": 5,
               "end": 16
@@ -26,7 +34,14 @@ expression: text
           "Rootfs": {
             "source": {
               "Reference": {
-                "value": "alpine:3.21",
+                "value": {
+                  "raw": "alpine:3.21",
+                  "host": null,
+                  "port": null,
+                  "repository": "alpine",
+                  "tag": "3.21",
+                  "digest": null
+                },
                 "span": {
                   "start": 24,
                   "end": 35
@@ -69,10 +84,12 @@ expression: text
         {
           "Add": {
             "source": {
-              "value": "nginx.conf",
-              "span": {
-                "start": 85,
-                "end": 95
+              "Path": {
+                "value": "nginx.conf",
+                "span": {
+                  "start": 85,
+                  "end": 95
+                }
               }
             },
             "destination": {
