@@ -216,21 +216,22 @@ fn umf_label_is_mirrored_to_oci(umf_suffix: &str) -> bool {
         .any(|(_, sources)| sources.contains(&umf_suffix))
 }
 
-/// Write the auto-emitted standard OCI annotations as one bundled `LABEL`
-/// line.
+/// Write the auto-emitted standard OCI annotations, one `LABEL` line per
+/// slot.
 ///
 /// Inspects `stage`'s `Directive::Label` directives, builds two maps —
 /// explicit OCI labels already set and `org.imagilux.umf.*` candidate
-/// sources — then for each entry in [`OCI_LABEL_MIRRORS`] queues up a
-/// `org.opencontainers.image.<key>=<value>` pair when (a) the OCI key
-/// isn't already set explicitly and (b) some UMF source has a value.
-/// Always queues `org.opencontainers.image.created` with the build
+/// sources — then for each entry in [`OCI_LABEL_MIRRORS`] emits a
+/// `LABEL org.opencontainers.image.<key>=<value>` line when (a) the OCI
+/// key isn't already set explicitly and (b) some UMF source has a value.
+/// Always emits `org.opencontainers.image.created` with the build
 /// timestamp from `now` unless either an OCI- or UMF-namespaced `created`
 /// label was provided explicitly.
 ///
-/// All queued pairs land on a single bundled `LABEL k1=v1 k2=v2 …` line
-/// so the resulting image-config `history` carries one metadata entry
-/// rather than one per slot.
+/// One LABEL line per slot is deliberate: registry UIs list each one as
+/// its own history entry so the operator can see each annotation's value
+/// in isolation. Bundling them onto a single line collapses the listing
+/// and was reverted in <https://github.com/imagilux/umf/pull/72>.
 fn emit_auto_oci_annotations(out: &mut String, stage: &Stage, now: i64) {
     let mut existing_oci: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     let mut umf_sources: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
@@ -245,46 +246,32 @@ fn emit_auto_oci_annotations(out: &mut String, stage: &Stage, now: i64) {
         }
     }
 
-    // (oci_key, value) pairs to emit on the bundled LABEL line.
-    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut emit = |key: &str, value: &str| {
+        out.push_str(&format!(
+            "LABEL {OCI_PREFIX}{key}={}\n",
+            quote_dockerfile(value),
+        ));
+    };
+
     for (oci_key, sources) in OCI_LABEL_MIRRORS {
         if existing_oci.contains(oci_key) {
             continue;
         }
         for src in *sources {
             if let Some(value) = umf_sources.get(src) {
-                pairs.push((format!("{OCI_PREFIX}{oci_key}"), (*value).to_string()));
+                emit(oci_key, value);
                 break;
             }
         }
     }
+
     // `created` falls back to the build timestamp when no source supplied
     // a value (either via OCI or via the UMF mirror).
     let has_explicit_created =
         existing_oci.contains("created") || umf_sources.contains_key("created");
-    if !has_explicit_created
-        && !pairs
-            .iter()
-            .any(|(k, _)| k == &format!("{OCI_PREFIX}created"))
-    {
-        pairs.push((format!("{OCI_PREFIX}created"), format_iso8601_utc(now)));
+    if !has_explicit_created {
+        emit("created", &format_iso8601_utc(now));
     }
-
-    if pairs.is_empty() {
-        return;
-    }
-
-    // Bundle all pairs into a single multi-key LABEL line. BuildKit emits
-    // multi-key LABEL steps as a single `history` entry, which collapses
-    // what would otherwise be N empty-layer entries into one.
-    out.push_str("LABEL");
-    for (k, v) in &pairs {
-        out.push(' ');
-        out.push_str(k);
-        out.push('=');
-        out.push_str(&quote_dockerfile(v));
-    }
-    out.push('\n');
 }
 
 /// Format a UNIX epoch second count as an ISO 8601 / RFC 3339 timestamp in
@@ -1453,7 +1440,10 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
     }
 
     #[test]
-    fn bundled_label_line_carries_all_oci_pairs() {
+    fn auto_emitted_oci_labels_are_one_per_line() {
+        // Each auto-emitted OCI label gets its own `LABEL` line — registry
+        // UIs surface each one as a separate history entry, which is what
+        // makes per-label values discoverable in the layer listing.
         let df = dockerfile_at_fixed_time(
             "FROM alpine:3.21\n\
              LABEL org.imagilux.umf.author=alice\n\
@@ -1462,27 +1452,25 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
              LABEL org.imagilux.umf.vendor=v\n\
              LABEL org.imagilux.umf.licenses=Apache-2.0\n",
         );
-        // Exactly one LABEL line carries OCI keys — that's what collapses
-        // N metadata-only history entries into one.
         let oci_label_lines: Vec<&str> = df
             .lines()
             .filter(|l| l.starts_with("LABEL ") && l.contains("org.opencontainers.image."))
             .collect();
+        // 5 mirrored slots + 1 auto-created = 6 individual lines.
         assert_eq!(
             oci_label_lines.len(),
-            1,
-            "expected all OCI labels bundled on one LABEL line; got: {oci_label_lines:?}"
+            6,
+            "expected one LABEL line per auto-emitted OCI annotation; got: {oci_label_lines:?}"
         );
-        let bundled = oci_label_lines[0];
-        for key in [
-            "org.opencontainers.image.authors=",
-            "org.opencontainers.image.title=",
-            "org.opencontainers.image.description=",
-            "org.opencontainers.image.vendor=",
-            "org.opencontainers.image.licenses=",
-            "org.opencontainers.image.created=",
-        ] {
-            assert!(bundled.contains(key), "missing {key} in: {bundled}");
+        // Each line carries exactly one OCI key — no multi-key bundling.
+        // (Values may legally contain `=`, e.g. URLs, so we count the key
+        // prefix rather than `=` characters.)
+        for line in &oci_label_lines {
+            let key_count = line.matches("org.opencontainers.image.").count();
+            assert_eq!(
+                key_count, 1,
+                "expected one OCI key per LABEL line; got: {line}"
+            );
         }
     }
 
