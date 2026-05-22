@@ -151,9 +151,9 @@ fn render_directive(directive: &Directive, out: &mut String) {
         }
         Directive::Enable(d) => push_row(out, "ENABLE", d.service.value.as_str()),
         Directive::Disable(d) => push_row(out, "DISABLE", d.service.value.as_str()),
-        Directive::Hostname(d) => push_row(out, "HOSTNAME", &d.hostname.value),
-        Directive::Locale(d) => push_row(out, "LOCALE", &d.locale.value),
-        Directive::Timezone(d) => push_row(out, "TIMEZONE", &d.timezone.value),
+        Directive::Hostname(d) => push_row(out, "HOSTNAME", d.hostname.value.as_str()),
+        Directive::Locale(d) => push_row(out, "LOCALE", d.locale.value.as_str()),
+        Directive::Timezone(d) => push_row(out, "TIMEZONE", d.timezone.value.as_str()),
     }
 }
 

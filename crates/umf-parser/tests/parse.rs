@@ -589,3 +589,66 @@ fn secret_target_relative_path_is_rejected() {
         diag.message
     );
 }
+
+// ── Hostname / locale / timezone negative tests (PR3) ────────────────────────
+
+#[test]
+fn hostname_leading_dash_is_rejected() {
+    let src = "FROM scratch\nHOSTNAME -bad\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("HOSTNAME"));
+}
+
+#[test]
+fn hostname_underscore_is_rejected() {
+    let src = "FROM scratch\nHOSTNAME web_server\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("HOSTNAME"));
+}
+
+#[test]
+fn hostname_numeric_top_label_is_rejected() {
+    let src = "FROM scratch\nHOSTNAME foo.123\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("HOSTNAME"));
+}
+
+#[test]
+fn locale_uppercase_language_is_rejected() {
+    let src = "FROM scratch\nLOCALE EN_US.UTF-8\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("LOCALE"));
+}
+
+#[test]
+fn locale_lowercase_territory_is_rejected() {
+    let src = "FROM scratch\nLOCALE en_us.UTF-8\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("LOCALE"));
+}
+
+#[test]
+fn timezone_leading_digit_is_rejected() {
+    let src = "FROM scratch\nTIMEZONE 1Europe/Paris\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("TIMEZONE"));
+}
+
+#[test]
+fn timezone_double_slash_is_rejected() {
+    let src = "FROM scratch\nTIMEZONE Europe//Paris\n";
+    let diag = first_diag(src);
+    assert!(diag.message.contains("TIMEZONE"));
+}
+
+#[test]
+fn locale_c_is_accepted() {
+    let src = "FROM scratch\nLOCALE C\n";
+    parse(src).expect("`C` locale should parse");
+}
+
+#[test]
+fn timezone_utc_is_accepted() {
+    let src = "FROM scratch\nTIMEZONE UTC\n";
+    parse(src).expect("`UTC` timezone should parse");
+}

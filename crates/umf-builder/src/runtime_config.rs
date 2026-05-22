@@ -103,19 +103,19 @@ pub fn apply_runtime_config(
     for directive in &stage.directives {
         match directive {
             Directive::Hostname(h) => {
-                let value = h.hostname.value.clone();
+                let value = h.hostname.value.as_str().to_string();
                 write_hostname(&root, &value)?;
                 debug!(hostname = %value, "wrote /etc/hostname");
                 report.hostname = Some(value);
             }
             Directive::Locale(l) => {
-                let value = l.locale.value.clone();
+                let value = l.locale.value.as_str().to_string();
                 write_locale_conf(&root, &value)?;
                 debug!(locale = %value, "wrote /etc/locale.conf");
                 report.locale = Some(value);
             }
             Directive::Timezone(t) => {
-                let value = t.timezone.value.clone();
+                let value = t.timezone.value.as_str().to_string();
                 write_localtime_symlink(&root, &value)?;
                 debug!(timezone = %value, "wrote /etc/localtime symlink");
                 report.timezone = Some(value);

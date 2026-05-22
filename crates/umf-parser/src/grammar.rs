@@ -30,8 +30,9 @@ use umf_core::ast::{
     ShellKind, Span, Spanned, Stage, Timezone, User, Workdir,
 };
 use umf_core::types::{
-    AbsolutePath, EnvVarName, EnvVarValue, HttpsUrl, LabelKey, LabelValue, OciReference, SecretId,
-    ServiceUnitName, StageName, Username, ValidationError,
+    AbsolutePath, EnvVarName, EnvVarValue, HostnameValue, HttpsUrl, IanaTimezone, LabelKey,
+    LabelValue, LocaleValue, OciReference, SecretId, ServiceUnitName, StageName, Username,
+    ValidationError,
 };
 
 use crate::diagnostics::{self, Annotation, Diagnostic};
@@ -815,27 +816,30 @@ impl<'a> Parser<'a> {
 
     fn parse_hostname(&mut self, start: usize) -> Option<Directive> {
         let (text, span) = self.expect_ident_or_string_arg("HOSTNAME")?;
+        let hostname = self.validated(&text, span, "HOSTNAME", "value", HostnameValue::new)?;
         self.expect_newline_after("HOSTNAME");
         Some(Directive::Hostname(Hostname {
-            hostname: Spanned::new(text, span),
+            hostname,
             span: Span::new(start, span.end),
         }))
     }
 
     fn parse_locale(&mut self, start: usize) -> Option<Directive> {
         let (text, span) = self.expect_ident_or_string_arg("LOCALE")?;
+        let locale = self.validated(&text, span, "LOCALE", "value", LocaleValue::new)?;
         self.expect_newline_after("LOCALE");
         Some(Directive::Locale(Locale {
-            locale: Spanned::new(text, span),
+            locale,
             span: Span::new(start, span.end),
         }))
     }
 
     fn parse_timezone(&mut self, start: usize) -> Option<Directive> {
         let (text, span) = self.expect_ident_or_string_arg("TIMEZONE")?;
+        let timezone = self.validated(&text, span, "TIMEZONE", "value", IanaTimezone::new)?;
         self.expect_newline_after("TIMEZONE");
         Some(Directive::Timezone(Timezone {
-            timezone: Spanned::new(text, span),
+            timezone,
             span: Span::new(start, span.end),
         }))
     }

@@ -15,8 +15,8 @@
 
 use super::{Span, Spanned};
 use crate::types::{
-    AbsolutePath, EnvVarName, EnvVarValue, HttpsUrl, LabelKey, LabelValue, OciReference, SecretId,
-    ServiceUnitName, Username,
+    AbsolutePath, EnvVarName, EnvVarValue, HostnameValue, HttpsUrl, IanaTimezone, LabelKey,
+    LabelValue, LocaleValue, OciReference, SecretId, ServiceUnitName, Username,
 };
 
 /// All current spec directives. Each variant carries its parsed arguments and source span.
@@ -447,8 +447,8 @@ pub struct Disable {
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Hostname {
-    /// Hostname value.
-    pub hostname: Spanned<String>,
+    /// Hostname value (RFC 1123).
+    pub hostname: Spanned<HostnameValue>,
     /// Source span of the full directive.
     pub span: Span,
 }
@@ -458,7 +458,7 @@ pub struct Hostname {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Locale {
     /// Locale value (e.g. `en_US.UTF-8`).
-    pub locale: Spanned<String>,
+    pub locale: Spanned<LocaleValue>,
     /// Source span of the full directive.
     pub span: Span,
 }
@@ -468,7 +468,7 @@ pub struct Locale {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Timezone {
     /// Timezone (e.g. `Europe/Paris`).
-    pub timezone: Spanned<String>,
+    pub timezone: Spanned<IanaTimezone>,
     /// Source span of the full directive.
     pub span: Span,
 }

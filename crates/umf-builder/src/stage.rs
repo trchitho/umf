@@ -252,19 +252,19 @@ fn emit_directive(
         Directive::Hostname(h) => {
             out.push_str(&format!(
                 "LABEL org.imagilux.umf.hostname={}\n",
-                quote_dockerfile(&h.hostname.value)
+                quote_dockerfile(h.hostname.value.as_str())
             ));
         }
         Directive::Locale(l) => {
             out.push_str(&format!(
                 "LABEL org.imagilux.umf.locale={}\n",
-                quote_dockerfile(&l.locale.value)
+                quote_dockerfile(l.locale.value.as_str())
             ));
         }
         Directive::Timezone(t) => {
             out.push_str(&format!(
                 "LABEL org.imagilux.umf.timezone={}\n",
-                quote_dockerfile(&t.timezone.value)
+                quote_dockerfile(t.timezone.value.as_str())
             ));
         }
         // Boot-chain directives apply only to VM/bootc targets, not the

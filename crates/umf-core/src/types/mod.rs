@@ -21,11 +21,15 @@
 
 use std::error::Error;
 
+pub mod host;
 pub mod identifier;
 pub mod oci;
 pub mod path;
 pub mod url;
 
+pub use host::{
+    HostnameError, HostnameValue, IanaTimezone, IanaTimezoneError, LocaleError, LocaleValue,
+};
 pub use identifier::{
     EnvVarName, EnvVarNameError, EnvVarValue, EnvVarValueError, LabelKey, LabelKeyError,
     LabelValue, LabelValueError, SecretId, SecretIdError, ServiceUnitName, ServiceUnitNameError,
