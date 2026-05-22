@@ -92,7 +92,22 @@ pub enum BuildError {
 /// Pure function — no IO, no runtime calls. The result is the Dockerfile the
 /// builder hands to `docker build`. Rejects directives that don't apply to
 /// the container target (boot-chain directives, non-`none` `ENTRYPOINT`).
+///
+/// The emitter automatically mirrors a handful of `org.imagilux.umf.*`
+/// labels to the corresponding `org.opencontainers.image.*` annotations
+/// so the standard OCI image fields (title, description, vendor, …)
+/// surface in registry UIs that read them. User-set OCI labels always win
+/// — the mirror only fills in slots the user hasn't already populated.
+/// See [`emit_auto_oci_annotations`].
 pub fn dockerfile_from_ast(ast: &Ast) -> Result<String, BuildError> {
+    dockerfile_from_ast_at(ast, build_epoch_seconds())
+}
+
+/// Like [`dockerfile_from_ast`] but with an explicit "now" timestamp for
+/// the `org.opencontainers.image.created` annotation. Used by tests to
+/// pin the timestamp; the public entry point reads it from
+/// `SOURCE_DATE_EPOCH` (for reproducible builds) or wall-clock UTC.
+fn dockerfile_from_ast_at(ast: &Ast, now: i64) -> Result<String, BuildError> {
     let mut stage_names: BTreeMap<String, ()> = BTreeMap::new();
     for stage in &ast.stages {
         if let Some(name) = &stage.name {
@@ -103,16 +118,34 @@ pub fn dockerfile_from_ast(ast: &Ast) -> Result<String, BuildError> {
     let mut out = String::new();
     out.push_str("# syntax=docker/dockerfile:1\n");
     for stage in &ast.stages {
-        emit_stage(&mut out, stage, &stage_names)?;
+        emit_stage(&mut out, stage, &stage_names, now)?;
         out.push('\n');
     }
     Ok(out)
+}
+
+/// Read the build timestamp in seconds since the UNIX epoch.
+///
+/// Honours `SOURCE_DATE_EPOCH` (Reproducible Builds convention); falls back
+/// to wall-clock UTC; returns 0 if both fail (which is harmless — emits
+/// `1970-01-01T00:00:00Z` rather than panicking).
+fn build_epoch_seconds() -> i64 {
+    if let Ok(s) = std::env::var("SOURCE_DATE_EPOCH")
+        && let Ok(n) = s.parse::<i64>()
+    {
+        return n;
+    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 fn emit_stage(
     out: &mut String,
     stage: &Stage,
     known_stages: &BTreeMap<String, ()>,
+    now: i64,
 ) -> Result<(), BuildError> {
     // FROM line
     out.push_str("FROM ");
@@ -135,7 +168,119 @@ fn emit_stage(
     for directive in &stage.directives {
         emit_directive(out, directive, known_stages)?;
     }
+
+    // Auto-emitted standard OCI annotations (mirror from UMF labels + the
+    // build timestamp), appended after the user's directives so they're easy
+    // to find at the bottom of each stage's output.
+    emit_auto_oci_annotations(out, stage, now);
+
     Ok(())
+}
+
+/// OCI image-spec annotation → UMF label suffix(es) that populate it.
+///
+/// First matching source wins (so an explicit `org.imagilux.umf.authors`
+/// takes precedence over `org.imagilux.umf.author` when both are set).
+/// User-set `org.opencontainers.image.<key>` always takes precedence over
+/// any mirror — the mirror only fills slots the user hasn't populated.
+const OCI_LABEL_MIRRORS: &[(&str, &[&str])] = &[
+    ("authors", &["authors", "author"]),
+    ("title", &["title", "name"]),
+    ("description", &["description"]),
+    ("vendor", &["vendor"]),
+    ("licenses", &["licenses", "license"]),
+    ("url", &["url"]),
+    ("source", &["source"]),
+    ("documentation", &["documentation"]),
+    ("version", &["version"]),
+    ("revision", &["revision"]),
+];
+
+/// OCI annotation namespace prefix.
+const OCI_PREFIX: &str = "org.opencontainers.image.";
+/// UMF label namespace prefix.
+const UMF_PREFIX: &str = "org.imagilux.umf.";
+
+/// Write the auto-emitted standard OCI annotations as `LABEL` lines.
+///
+/// Inspects `stage`'s `Directive::Label` directives, builds two maps —
+/// explicit OCI labels already set and `org.imagilux.umf.*` candidate
+/// sources — then for each entry in [`OCI_LABEL_MIRRORS`] emits a
+/// `LABEL org.opencontainers.image.<key>=<value>` line if (a) the OCI
+/// key isn't already set explicitly and (b) some UMF source has a value.
+/// Finally always emits `org.opencontainers.image.created` (with the
+/// build timestamp from `now`) unless the user set it explicitly.
+fn emit_auto_oci_annotations(out: &mut String, stage: &Stage, now: i64) {
+    let mut existing_oci: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut umf_sources: std::collections::BTreeMap<&str, &str> = std::collections::BTreeMap::new();
+    for d in &stage.directives {
+        if let Directive::Label(l) = d {
+            let key = l.key.value.as_str();
+            if let Some(oci_key) = key.strip_prefix(OCI_PREFIX) {
+                existing_oci.insert(oci_key);
+            } else if let Some(umf_suffix) = key.strip_prefix(UMF_PREFIX) {
+                umf_sources.insert(umf_suffix, l.value.value.as_str());
+            }
+        }
+    }
+
+    for (oci_key, sources) in OCI_LABEL_MIRRORS {
+        if existing_oci.contains(oci_key) {
+            continue;
+        }
+        for src in *sources {
+            if let Some(value) = umf_sources.get(src) {
+                out.push_str(&format!(
+                    "LABEL {OCI_PREFIX}{oci_key}={}\n",
+                    quote_dockerfile(value),
+                ));
+                break;
+            }
+        }
+    }
+
+    if !existing_oci.contains("created") {
+        out.push_str(&format!(
+            "LABEL {OCI_PREFIX}created={}\n",
+            quote_dockerfile(&format_iso8601_utc(now)),
+        ));
+    }
+}
+
+/// Format a UNIX epoch second count as an ISO 8601 / RFC 3339 timestamp in
+/// UTC, e.g. `2026-05-22T16:28:26Z`. Matches the format the OCI image-spec
+/// requires for `org.opencontainers.image.created`.
+fn format_iso8601_utc(secs: i64) -> String {
+    let (y, mo, d, h, mi, s) = civil_from_epoch(secs);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
+/// Decompose a UNIX epoch second count into `(year, month, day, hour, minute,
+/// second)` in UTC, without leap-second handling.
+///
+/// Uses Howard Hinnant's public-domain `civil_from_days` algorithm
+/// (<https://howardhinnant.github.io/date_algorithms.html#civil_from_days>),
+/// inlined here so `umf-core` and `umf-builder` stay free of a `chrono` /
+/// `time` dependency just to format a single annotation.
+fn civil_from_epoch(secs: i64) -> (i32, u32, u32, u32, u32, u32) {
+    let days = secs.div_euclid(86_400);
+    let secs_in_day = secs.rem_euclid(86_400) as u32;
+    let hour = secs_in_day / 3600;
+    let minute = (secs_in_day % 3600) / 60;
+    let second = secs_in_day % 60;
+
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    #[allow(clippy::cast_possible_truncation)]
+    let y = (y + i64::from(m <= 2)) as i32;
+    (y, m, d, hour, minute, second)
 }
 
 fn emit_directive(
@@ -1013,5 +1158,143 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
             ),
             "got {out:?}",
         );
+    }
+
+    // ── Auto-emitted OCI image annotations ──────────────────────────────────
+
+    /// Fixed instant chosen for snapshot stability: Y2K, 2000-01-01T00:00:00Z.
+    /// Same value verified independently in `civil_from_epoch_handles_y2k`.
+    const FIXED_EPOCH: i64 = 946_684_800;
+
+    fn dockerfile_at_fixed_time(src: &str) -> String {
+        let ast = parse(src).expect("parse");
+        dockerfile_from_ast_at(&ast, FIXED_EPOCH).expect("translate")
+    }
+
+    #[test]
+    fn auto_mirrors_umf_author_to_oci_authors() {
+        let df =
+            dockerfile_at_fixed_time("FROM alpine:3.21\nLABEL org.imagilux.umf.author=alice\n");
+        assert!(df.contains("LABEL org.opencontainers.image.authors=\"alice\""));
+    }
+
+    #[test]
+    fn auto_mirrors_umf_name_to_oci_title() {
+        let df =
+            dockerfile_at_fixed_time("FROM alpine:3.21\nLABEL org.imagilux.umf.name=webserver\n");
+        assert!(df.contains("LABEL org.opencontainers.image.title=\"webserver\""));
+    }
+
+    #[test]
+    fn auto_emits_full_mirror_set() {
+        let df = dockerfile_at_fixed_time(
+            "FROM alpine:3.21\n\
+             LABEL org.imagilux.umf.description=\"hello world\"\n\
+             LABEL org.imagilux.umf.vendor=Imagilux\n\
+             LABEL org.imagilux.umf.licenses=Apache-2.0\n\
+             LABEL org.imagilux.umf.url=https://example.com\n\
+             LABEL org.imagilux.umf.source=https://github.com/imagilux/umf\n\
+             LABEL org.imagilux.umf.version=\"0.1.0\"\n",
+        );
+        assert!(df.contains("LABEL org.opencontainers.image.description=\"hello world\""));
+        assert!(df.contains("LABEL org.opencontainers.image.vendor=\"Imagilux\""));
+        assert!(df.contains("LABEL org.opencontainers.image.licenses=\"Apache-2.0\""));
+        assert!(df.contains("LABEL org.opencontainers.image.url=\"https://example.com\""));
+        assert!(
+            df.contains(
+                "LABEL org.opencontainers.image.source=\"https://github.com/imagilux/umf\""
+            )
+        );
+        assert!(df.contains("LABEL org.opencontainers.image.version=\"0.1.0\""));
+    }
+
+    #[test]
+    fn user_oci_label_wins_over_mirror() {
+        // Both the OCI key and the UMF mirror source are set — the explicit
+        // OCI value should be the only one emitted (no auto duplicate).
+        let df = dockerfile_at_fixed_time(
+            "FROM alpine:3.21\n\
+             LABEL org.imagilux.umf.author=alice\n\
+             LABEL org.opencontainers.image.authors=bob\n",
+        );
+        assert!(df.contains("LABEL org.opencontainers.image.authors=\"bob\""));
+        assert!(
+            !df.contains("LABEL org.opencontainers.image.authors=\"alice\""),
+            "user-explicit OCI label should win: {df}"
+        );
+    }
+
+    #[test]
+    fn authors_plural_takes_precedence_over_singular() {
+        let df = dockerfile_at_fixed_time(
+            "FROM alpine:3.21\n\
+             LABEL org.imagilux.umf.author=alice\n\
+             LABEL org.imagilux.umf.authors=team\n",
+        );
+        assert!(df.contains("LABEL org.opencontainers.image.authors=\"team\""));
+        assert!(!df.contains("authors=\"alice\""));
+    }
+
+    #[test]
+    fn auto_created_uses_fixed_timestamp() {
+        let df = dockerfile_at_fixed_time("FROM alpine:3.21\n");
+        assert!(
+            df.contains("LABEL org.opencontainers.image.created=\"2000-01-01T00:00:00Z\""),
+            "expected created annotation; got: {df}",
+        );
+    }
+
+    #[test]
+    fn user_created_wins_over_auto() {
+        let df = dockerfile_at_fixed_time(
+            "FROM alpine:3.21\n\
+             LABEL org.opencontainers.image.created=\"1999-01-01T00:00:00Z\"\n",
+        );
+        assert!(df.contains("LABEL org.opencontainers.image.created=\"1999-01-01T00:00:00Z\""));
+        // The auto value should not also be emitted.
+        assert!(
+            !df.contains("2000-01-01T00:00:00Z"),
+            "user-explicit created should suppress auto emission: {df}"
+        );
+    }
+
+    #[test]
+    fn no_mirror_emitted_when_umf_label_absent() {
+        // No UMF labels at all → only the auto-created annotation should
+        // appear under the OCI namespace.
+        let df = dockerfile_at_fixed_time("FROM alpine:3.21\n");
+        let oci_lines: Vec<&str> = df
+            .lines()
+            .filter(|l| l.contains("org.opencontainers.image."))
+            .collect();
+        assert_eq!(
+            oci_lines.len(),
+            1,
+            "expected only the auto-created OCI annotation; got: {oci_lines:?}"
+        );
+        assert!(oci_lines[0].contains(".image.created="));
+    }
+
+    #[test]
+    fn civil_from_epoch_handles_epoch_zero() {
+        assert_eq!(civil_from_epoch(0), (1970, 1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn civil_from_epoch_handles_y2k() {
+        // 2000-01-01T00:00:00Z = 946_684_800
+        assert_eq!(civil_from_epoch(946_684_800), (2000, 1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn civil_from_epoch_handles_leap_year_feb_29() {
+        // 2024-02-29T12:34:56Z = 1_709_210_096
+        assert_eq!(civil_from_epoch(1_709_210_096), (2024, 2, 29, 12, 34, 56));
+    }
+
+    #[test]
+    fn format_iso8601_utc_pads_zeros() {
+        assert_eq!(format_iso8601_utc(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_iso8601_utc(1_709_210_096), "2024-02-29T12:34:56Z");
     }
 }
