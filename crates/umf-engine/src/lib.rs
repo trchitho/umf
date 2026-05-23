@@ -1,0 +1,47 @@
+//! UMF-native container build engine.
+//!
+//! Materialises an OCI image (pulled into a [`umf_oci::registry::ImageLayout`])
+//! into a runnable OCI bundle, executes a single command in it via a
+//! configurable [`runtime::ContainerRuntime`] backend, captures the
+//! upper-layer filesystem diff, and hands it back to the caller (typically
+//! `umf-builder`) so it can be packed into a new image layer.
+//!
+//! ## Position in the dependency tree
+//!
+//! ```text
+//! umf-core
+//!   └── umf-oci         (OCI primitives — layout, manifest, layer emission)
+//!         └── umf-engine    (this crate — bundle prep + RUN execution)
+//!               └── umf-builder  (target lowering, recipe → engine calls)
+//! ```
+//!
+//! `umf-engine` deliberately does **not** depend on `umf-parser` or `umf-builder`
+//! — recipe AST and target lowering are concerns of the caller. The engine
+//! exposes a low-level primitive: "run argv in a container built from this
+//! image, give me back the exit status and the upper-dir filesystem delta".
+//!
+//! ## Module map
+//!
+//! - [`bundle`] — turn a pulled image into an on-disk OCI bundle (rootfs
+//!   directory + `config.json`) ready for a runc-compatible runtime to
+//!   consume. No execution — this is the producer side.
+//! - [`runtime`] — the [`ContainerRuntime`](runtime::ContainerRuntime) trait
+//!   plus the [`RunSpec`](runtime::RunSpec) / [`RunOutcome`](runtime::RunOutcome)
+//!   value types. Backends implement this trait.
+//! - [`backends`] — backend implementations. Currently a no-op stub
+//!   ([`backends::NoopRuntime`]) for tests/dry-runs and a real
+//!   libcontainer-backed runtime ([`backends::LibcontainerRuntime`]) for
+//!   actual execution.
+//! - [`overlay`] — kernel overlayfs setup so RUN-step writes land in a
+//!   captured upper-dir the caller can package as a layer.
+//! - [`error`] — [`EngineError`](error::EngineError) is the crate's single
+//!   public error type; backends map their native errors into it.
+
+pub mod backends;
+pub mod bundle;
+pub mod error;
+pub mod overlay;
+pub mod runtime;
+
+pub use error::EngineError;
+pub use runtime::{ContainerRuntime, RunOutcome, RunSpec};

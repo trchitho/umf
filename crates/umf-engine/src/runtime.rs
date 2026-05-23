@@ -1,0 +1,106 @@
+//! [`ContainerRuntime`] trait — the seam between bundle prep and the
+//! underlying OCI runtime (youki/`libcontainer`, runc shell-out, …).
+//!
+//! Backends own one job: given a prepared OCI bundle (rootfs + config.json),
+//! execute the bundle's `process.args` to completion, return the exit
+//! status plus the captured stdout/stderr. Bundle creation, overlay setup,
+//! and upper-dir capture are the *caller's* concerns — those live in
+//! [`crate::bundle`] (prep) and the upcoming overlay module (snapshot).
+
+use std::path::PathBuf;
+
+use crate::bundle::Bundle;
+use crate::error::EngineError;
+
+/// What the engine should run inside the prepared bundle.
+///
+/// The bundle's `config.json` already encodes the rootfs path, the
+/// uid/gid mappings, the namespace set, and most of the security profile.
+/// `RunSpec` carries the bits that *vary per RUN step* — the command, the
+/// env, the working directory, the user override — so the bundle can be
+/// reused across RUN steps when caching allows.
+#[derive(Debug, Clone)]
+pub struct RunSpec {
+    /// The container ID — used by the runtime to track the running
+    /// instance and (for `libcontainer`) name its state directory. Must
+    /// be unique within the runtime's `state_root`.
+    pub id: String,
+    /// argv passed to `execvp` inside the container.
+    pub argv: Vec<String>,
+    /// Environment variables (`KEY=VALUE` strings, OCI runtime-spec
+    /// convention). These are *appended* to whatever the bundle's
+    /// config.json already declares; duplicate keys take the
+    /// `RunSpec`-supplied value.
+    pub env: Vec<String>,
+    /// Working directory inside the container. `None` ⇒ inherit from
+    /// the bundle's config.json.
+    pub working_dir: Option<String>,
+    /// User override (`uid` or `uid:gid`). `None` ⇒ inherit.
+    pub user: Option<String>,
+}
+
+impl RunSpec {
+    /// Convenience constructor for the common case (id + argv only).
+    #[must_use]
+    pub fn new(id: impl Into<String>, argv: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            id: id.into(),
+            argv: argv.into_iter().map(Into::into).collect(),
+            env: Vec::new(),
+            working_dir: None,
+            user: None,
+        }
+    }
+}
+
+/// What the runtime reports back after the container exits.
+#[derive(Debug, Clone)]
+pub struct RunOutcome {
+    /// Process exit status. `Some(0)` ⇒ clean exit; `Some(n)` ⇒ non-zero
+    /// exit; `None` ⇒ killed by signal (the runtime couldn't recover the
+    /// numeric code).
+    pub exit_code: Option<i32>,
+    /// Captured stdout bytes. Empty if the backend didn't capture.
+    pub stdout: Vec<u8>,
+    /// Captured stderr bytes. Empty if the backend didn't capture.
+    pub stderr: Vec<u8>,
+    /// Upper-dir directory the overlay produced. The caller packages this
+    /// into a layer; the engine doesn't compress it. `None` if no
+    /// overlay was requested (e.g. read-only smoke tests).
+    pub upper_dir: Option<PathBuf>,
+}
+
+impl RunOutcome {
+    /// Whether the run completed with a zero exit code. `None` (killed
+    /// by signal) is *not* considered success.
+    #[must_use]
+    pub fn is_success(&self) -> bool {
+        self.exit_code == Some(0)
+    }
+}
+
+/// A container runtime that can execute a prepared bundle.
+///
+/// Implementors are usually thin wrappers around an existing OCI runtime
+/// (libcontainer, runc, crun). The trait is intentionally narrow so any
+/// such wrapper fits.
+///
+/// Backends are responsible for:
+///
+/// - Pointing the runtime at the bundle (`bundle.path()`).
+/// - Mutating the bundle's spec to reflect `RunSpec` (argv, env, working
+///   dir, user). The bundle is `&mut` for this reason — backends may
+///   rewrite `config.json` in place before calling the runtime.
+/// - Starting the container, waiting for it to exit, collecting status
+///   and (if possible) stdout/stderr.
+/// - Cleaning up any runtime-side state (`Container::delete`, state-dir
+///   removal). Bundle disk lifetime is the caller's concern; the bundle's
+///   own `TempDir` handles that.
+pub trait ContainerRuntime {
+    /// Execute `spec` inside `bundle`, return what happened.
+    ///
+    /// # Errors
+    /// Backend-specific. The engine maps backend errors into
+    /// [`EngineError::Runtime`] with the original error as `source`.
+    fn run(&self, bundle: &mut Bundle, spec: &RunSpec) -> Result<RunOutcome, EngineError>;
+}

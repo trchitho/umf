@@ -1,0 +1,103 @@
+//! End-to-end smoke test for the libcontainer-backed engine.
+//!
+//! Pulls `alpine:3.21`, prepares a bundle from it, wraps the rootfs in
+//! an overlay, runs `/bin/sh -c 'echo hi > /out'`, and confirms `/out`
+//! shows up in the captured upper-dir.
+//!
+//! Gated behind `UMF_ENGINE_SMOKE=1` and skipped by default — running
+//! it requires:
+//!
+//! 1. Network access to pull `alpine:3.21` from Docker Hub (the umf-oci
+//!    registry client does the pull).
+//! 2. Kernel overlayfs + `CAP_SYS_ADMIN` for the mount. In this revision
+//!    that means root or a setuid umf-engine binary. Rootless support
+//!    needs fuse-overlayfs (follow-up issue).
+//!
+//! When the env var isn't set, the test prints a one-line "skipping"
+//! note and returns. When it is set but the requirements aren't met,
+//! the test fails with a clear diagnostic so the operator can fix the
+//! environment.
+
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+use std::path::PathBuf;
+
+use tempfile::TempDir;
+use umf_engine::backends::LibcontainerRuntime;
+use umf_engine::bundle::{Bundle, BundleOptions};
+use umf_engine::runtime::{ContainerRuntime, RunSpec};
+use umf_oci::registry::{ImageLayout, Reference, RegistryAuth, RegistryClient};
+
+const SMOKE_ENV: &str = "UMF_ENGINE_SMOKE";
+
+fn smoke_enabled() -> bool {
+    std::env::var(SMOKE_ENV).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+}
+
+#[tokio::test]
+async fn alpine_echo_lands_in_upper_dir() {
+    if !smoke_enabled() {
+        eprintln!(
+            "skipping {SMOKE_ENV}-gated smoke test (set {SMOKE_ENV}=1 to run; needs network + CAP_SYS_ADMIN)"
+        );
+        return;
+    }
+
+    // 1. Layout + pull alpine:3.21.
+    let layout_dir = TempDir::new().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+
+    let ref_name = "docker.io/library/alpine:3.21";
+    let reference: Reference = ref_name.parse().expect("parse alpine reference");
+    let client = RegistryClient::new();
+    client
+        .pull(&reference, &RegistryAuth::Anonymous, &layout)
+        .await
+        .expect("pull alpine:3.21 — needs network");
+
+    // 2. Bundle prep with rootful options (overlay needs CAP_SYS_ADMIN
+    //    and the libcontainer backend needs to map uid 0 → uid 0 in
+    //    this revision).
+    let opts = BundleOptions {
+        hostname: "umf-smoke".to_string(),
+        rootless: false,
+        host_uid: 0,
+        host_gid: 0,
+    };
+    let mut bundle = Bundle::from_image(&layout, ref_name, &opts).expect("bundle prep");
+
+    // 3. Run `/bin/sh -c 'echo hi > /out'` via libcontainer.
+    let state_root = TempDir::new().expect("state-root tempdir");
+    let runtime = LibcontainerRuntime::new(state_root.path()).expect("runtime ctor");
+    let spec = RunSpec {
+        id: format!("umf-smoke-{}", std::process::id()),
+        argv: vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo hi > /out".to_string(),
+        ],
+        env: Vec::new(),
+        working_dir: Some("/".to_string()),
+        user: None,
+    };
+
+    let outcome = runtime.run(&mut bundle, &spec).expect("engine run");
+    assert!(
+        outcome.is_success(),
+        "container should exit 0; got exit_code={:?}",
+        outcome.exit_code,
+    );
+
+    // 4. Confirm /out is captured in the upper-dir.
+    let upper_dir: PathBuf = outcome.upper_dir.expect("upper-dir should be captured");
+    let written = std::fs::read_to_string(upper_dir.join("out")).unwrap_or_else(|e| {
+        panic!(
+            "expected /out in upper-dir {upper_dir:?}; got error: {e}. \
+            Upper-dir contents:\n{:#?}",
+            std::fs::read_dir(&upper_dir)
+                .ok()
+                .map(|rd| rd.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        );
+    });
+    assert_eq!(written.trim(), "hi");
+}
