@@ -7,14 +7,17 @@
 //!   and renders diagnostics via ariadne. Default output is a human-readable
 //!   table summary (see [`render`]); `--format=json` emits the AST as JSON
 //!   for tooling; `--format=debug` emits the Rust `Debug` representation.
-//! * `umf build` — end-to-end build for the container target. Parses the
-//!   source, hands the AST to `umf_builder::stage::build_multi_stage`, leaves
-//!   the resulting image both in the OCI layout under the supplied tag and in
-//!   the container runtime's image store (so `docker run <tag>` works
-//!   without an extra load step). `--push` ships the layout's image to the
-//!   registry implied by the tag.
+//! * `umf build` — end-to-end build. For the container target, parses the
+//!   source and hands the AST to
+//!   [`umf_builder::engine_build::build`](umf_builder::engine_build::build),
+//!   the in-process UMF-native engine (no `docker build`). The resulting
+//!   image lands in the on-disk OCI layout under the supplied `--tag`,
+//!   ready for `podman load` / `containerd` / direct registry push.
+//!   `--push` ships the layout's image to the registry implied by the tag.
 //! * `umf inspect` — placeholder until #8's introspect helper gets a CLI
 //!   surface (next iteration).
+//! * `umf doctor` — what's installed on the host, plus a per-source
+//!   verdict on whether the build will run.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -30,10 +33,6 @@ use umf_builder::engine_build::{EngineBuildError, EngineBuildOptions, build as e
 use umf_builder::host_requirements::{
     DetectedRuntimes, KvmStatus, MissingRuntimeError, compute_requirements, detect_all,
     detect_all_for, verify_requirements, verify_requirements_for,
-};
-use umf_builder::runner::{ContainerRunner, RunnerError};
-use umf_builder::stage::{
-    BuildError, BuilderOptions, SecretInput, SecretSource, build_multi_stage,
 };
 use umf_core::architecture::Architecture;
 use umf_core::ast::{Ast, Directive, FromSource};
@@ -76,30 +75,18 @@ enum Command {
     Build {
         /// Path to a `.umf` source file.
         path: PathBuf,
-        /// Container target: build backend. `docker` (default) shells out
-        /// to `docker build`; `umf` uses the UMF-native engine. The
-        /// engine path is gated for now — it currently supports
-        /// single-stage container recipes only (multi-stage and the
-        /// UMF-specific directives land in later issues). The flag will
-        /// be removed once #79 cuts docker dispatch entirely.
-        #[arg(long, value_enum, default_value_t = BuildEngine::Docker)]
-        engine: BuildEngine,
         /// Container target: reference under which the built image is
         /// registered (e.g. `registry.example.com/repo:tag`). Required for
-        /// container builds. The same value is used as the runtime image tag,
-        /// so `docker run <tag>` works after the build. VM builds ignore it
-        /// in this release (an OCI artifact for VM builds lands in a
-        /// follow-up).
+        /// container builds; VM builds ignore it in this release (an
+        /// OCI artifact for VM builds lands in a follow-up).
         #[arg(long)]
         tag: Option<String>,
         /// Container target: target platform in `os/arch` form (e.g.
-        /// `linux/amd64`).
+        /// `linux/amd64`). Cross-arch container builds are tracked as a
+        /// follow-up; today this flag is honoured only for VM-target
+        /// preflight (qemu-system-<arch> detection).
         #[arg(long)]
         platform: Option<String>,
-        /// Container target: BuildKit secret in `id=<id>,src=<path>` or
-        /// `id=<id>,env=<NAME>` form. Repeatable.
-        #[arg(long, value_name = "SPEC")]
-        secret: Vec<String>,
         /// Container target: push the built image to the registry implied
         /// by `--tag`.
         #[arg(long)]
@@ -191,24 +178,6 @@ enum ParseFormat {
     Debug,
 }
 
-/// Container build backend selector.
-///
-/// Default is the docker-dispatch path (`docker build` + import into the
-/// OCI layout). `umf` selects the UMF-native engine — an internal flag
-/// while #76/#77/#78 close the parity gap; once issue #79 lands the
-/// engine becomes unconditional and this flag goes away.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
-enum BuildEngine {
-    /// Translate the AST to a Dockerfile and shell out to `docker build`.
-    #[default]
-    Docker,
-    /// UMF-native build engine — bundle prep + libcontainer + overlay
-    /// in-process, no docker dispatch. Requires kernel overlayfs +
-    /// `CAP_SYS_ADMIN` in this revision (see issue #84 for the rootless
-    /// follow-up).
-    Umf,
-}
-
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -219,10 +188,8 @@ fn main() -> ExitCode {
         Command::Parse { path, format } => run_parse(&path, format),
         Command::Build {
             path,
-            engine,
             tag,
             platform,
-            secret,
             push,
             layout_dir,
             insecure_registry,
@@ -240,10 +207,8 @@ fn main() -> ExitCode {
             staging_keep,
         } => match run_build(BuildArgs {
             path: &path,
-            engine,
             tag: tag.as_deref(),
             platform,
-            secret_specs: &secret,
             push,
             layout_dir_override: layout_dir.as_deref(),
             insecure_registry,
@@ -347,16 +312,6 @@ fn run_doctor(path: Option<&Path>) -> ExitCode {
                 Ok(ast) => {
                     let required = compute_requirements(&ast);
                     println!("This build needs:");
-                    if required.container_runtime {
-                        println!(
-                            "  - container runtime ({})",
-                            detected
-                                .container_runtime
-                                .as_ref()
-                                .map(|r| format!("FOUND: {}", r.kind.name()))
-                                .unwrap_or_else(|| "MISSING".into()),
-                        );
-                    }
                     if required.qemu {
                         println!(
                             "  - {} ({})",
@@ -379,8 +334,8 @@ fn run_doctor(path: Option<&Path>) -> ExitCode {
                             },
                         );
                     }
-                    if !required.container_runtime && !required.qemu && !required.kvm {
-                        println!("  - nothing! (pure-Rust pipeline covers this build)");
+                    if !required.qemu && !required.kvm {
+                        println!("  - nothing! (pure-Rust pipeline + umf-engine cover this build)");
                     }
                     match verify_requirements(&required) {
                         Ok(_) => println!("Status: ready to build."),
@@ -400,14 +355,6 @@ fn run_doctor(path: Option<&Path>) -> ExitCode {
 
 fn print_doctor_report(detected: &DetectedRuntimes) {
     println!("Detected runtimes on this host:");
-    match &detected.container_runtime {
-        Some(r) => println!(
-            "  container runtime: {} at {}",
-            r.kind.name(),
-            r.path.display()
-        ),
-        None => println!("  container runtime: <none on PATH>"),
-    }
     let qemu_name = Architecture::host().qemu_binary_name();
     match &detected.qemu_path {
         Some(p) => println!("  {qemu_name}: {}", p.display()),
@@ -422,6 +369,10 @@ fn print_doctor_report(detected: &DetectedRuntimes) {
             KvmStatus::Absent => "absent (no hardware acceleration)".into(),
         },
     );
+    println!(
+        "  container runtime: linked-in (umf-engine + libcontainer) \
+         — no host docker/podman required",
+    );
 }
 
 // ── `umf build` ─────────────────────────────────────────────────────────────
@@ -434,8 +385,6 @@ enum CliBuildError {
     Parse,
     #[error("--tag must be a valid OCI reference: {0}")]
     InvalidTag(String),
-    #[error("--secret spec {0:?}: {1}")]
-    InvalidSecretSpec(String, String),
     #[error("cannot resolve layout directory: {0}")]
     LayoutDir(String),
     #[error("--tag is required for container builds (got `FROM {0}`)")]
@@ -444,8 +393,6 @@ enum CliBuildError {
     MissingDiskOut,
     #[error("--push is only meaningful for container builds")]
     PushOnVm,
-    #[error("--secret is only meaningful for container builds")]
-    SecretOnVm,
     #[error("--password-stdin requires --username")]
     PasswordStdinWithoutUsername,
     #[error("failed to read password from stdin: {0}")]
@@ -456,11 +403,7 @@ enum CliBuildError {
     MissingRuntime(#[from] MissingRuntimeError),
     #[error("registry: {0}")]
     Registry(#[from] RegistryError),
-    #[error("runtime: {0}")]
-    Runner(#[from] RunnerError),
-    #[error("build (container): {0}")]
-    Build(#[from] BuildError),
-    #[error("build (engine): {0}")]
+    #[error("build: {0}")]
     EngineBuild(#[from] EngineBuildError),
     #[error("build (vm): {0}")]
     Disk(#[from] DiskBuildError),
@@ -472,10 +415,8 @@ enum CliBuildError {
 /// many-argument function signature.
 struct BuildArgs<'a> {
     path: &'a Path,
-    engine: BuildEngine,
     tag: Option<&'a str>,
     platform: Option<String>,
-    secret_specs: &'a [String],
     push: bool,
     layout_dir_override: Option<&'a Path>,
     insecure_registry: bool,
@@ -579,53 +520,21 @@ fn run_container_build(
         .parse()
         .map_err(|e: oci_client::ParseError| CliBuildError::InvalidTag(e.to_string()))?;
 
-    let secrets = args
-        .secret_specs
-        .iter()
-        .map(|s| parse_secret_spec(s).map_err(|e| CliBuildError::InvalidSecretSpec(s.clone(), e)))
-        .collect::<Result<Vec<_>, _>>()?;
-
     let context_dir = args
         .path
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
 
-    // Engine selection: --engine=umf routes through the UMF-native
-    // build engine (no docker). --engine=docker (default) shells out
-    // to `docker build` as before.
-    let entry = match args.engine {
-        BuildEngine::Umf => {
-            info!(engine = "umf", "engine-native container build");
-            let engine_options = EngineBuildOptions::default();
-            rt.block_on(engine_build(
-                layout,
-                &context_dir,
-                ast,
-                tag,
-                &engine_options,
-            ))?
-        }
-        BuildEngine::Docker => {
-            let runner = ContainerRunner::detect()?;
-            info!(runtime = runner.name(), binary = %runner.binary().display(), "runtime detected");
-
-            let options = BuilderOptions {
-                secrets,
-                platform: args.platform.clone(),
-                keep_runtime_tag: true,
-            };
-
-            rt.block_on(build_multi_stage(
-                &runner,
-                layout,
-                &context_dir,
-                ast,
-                tag,
-                &options,
-            ))?
-        }
-    };
+    info!(engine = "umf", "container build");
+    let engine_options = EngineBuildOptions::default();
+    let entry = rt.block_on(engine_build(
+        layout,
+        &context_dir,
+        ast,
+        tag,
+        &engine_options,
+    ))?;
     info!(
         manifest = %entry.digest,
         size = entry.size,
@@ -659,12 +568,9 @@ fn run_vm_build(
 ) -> Result<(), CliBuildError> {
     let disk_out = args.disk_out.ok_or(CliBuildError::MissingDiskOut)?;
 
-    // Container-only flags don't apply to the VM target.
+    // Container-only flag — VM target doesn't get a manifest to push.
     if args.push {
         return Err(CliBuildError::PushOnVm);
-    }
-    if !args.secret_specs.is_empty() {
-        return Err(CliBuildError::SecretOnVm);
     }
     let architecture = match &args.platform {
         Some(p) => Architecture::from_platform_str(p)
@@ -756,32 +662,6 @@ fn run_vm_build(
         staging = staging_descr,
     );
     Ok(())
-}
-
-fn parse_secret_spec(spec: &str) -> Result<SecretInput, String> {
-    // Format: id=<id>,src=<path>  OR  id=<id>,env=<NAME>
-    let mut id: Option<String> = None;
-    let mut src: Option<PathBuf> = None;
-    let mut env: Option<String> = None;
-    for pair in spec.split(',') {
-        let (k, v) = pair
-            .split_once('=')
-            .ok_or_else(|| format!("missing `=` in `{pair}`"))?;
-        match k {
-            "id" => id = Some(v.to_string()),
-            "src" => src = Some(PathBuf::from(v)),
-            "env" => env = Some(v.to_string()),
-            other => return Err(format!("unknown key {other:?} (expected id, src, env)")),
-        }
-    }
-    let id = id.ok_or_else(|| "missing id=<id>".to_string())?;
-    let source = match (src, env) {
-        (Some(p), None) => SecretSource::File(p),
-        (None, Some(name)) => SecretSource::Env { name },
-        (Some(_), Some(_)) => return Err("specify exactly one of src= or env=".to_string()),
-        (None, None) => return Err("specify src=<path> or env=<NAME>".to_string()),
-    };
-    Ok(SecretInput { id, source })
 }
 
 fn default_layout_dir() -> Result<PathBuf, CliBuildError> {

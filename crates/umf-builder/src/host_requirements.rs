@@ -22,7 +22,6 @@
 use std::path::PathBuf;
 
 use thiserror::Error;
-use tracing::debug;
 use umf_core::architecture::Architecture;
 use umf_core::ast::{Ast, Directive, Stage};
 
@@ -32,11 +31,12 @@ use umf_core::ast::{Ast, Directive, Stage};
 ///
 /// All flags default to `false`; [`compute_requirements`] sets them based
 /// on which directives the source uses.
+///
+/// The container target needs no external runtime — `umf-engine` links
+/// `libcontainer` directly. This struct therefore only covers the VM
+/// target's QEMU + KVM dependency.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequiredRuntimes {
-    /// Container runtime (`docker` / `podman`). Set when the AST builds
-    /// the container target (no `FIRMWARE` directive in any stage).
-    pub container_runtime: bool,
     /// QEMU binary. Set when the AST builds the VM target *and* has at
     /// least one `RUN` directive — which needs a micro-VM to execute
     /// against the in-progress disk image.
@@ -50,21 +50,15 @@ pub struct RequiredRuntimes {
 /// Compute the runtime requirements for `ast`.
 ///
 /// VM intent is signalled by `FIRMWARE` presence in a stage; container
-/// intent is the absence of `FIRMWARE`. The check is intentionally
-/// conservative — if any stage carries `FIRMWARE` plus a `RUN`, QEMU + KVM
-/// are flagged up front.
+/// intent is the absence of `FIRMWARE`. Container builds need no host
+/// runtime (umf-engine is in-process). VM builds with `RUN` directives
+/// need QEMU + KVM.
 pub fn compute_requirements(ast: &Ast) -> RequiredRuntimes {
     let mut req = RequiredRuntimes::default();
     for stage in &ast.stages {
-        if has_firmware(stage) {
-            // VM target. Disk pipeline is pure-Rust; only RUN steps
-            // need a runtime.
-            if has_run_directive(stage) {
-                req.qemu = true;
-                req.kvm = true;
-            }
-        } else {
-            req.container_runtime = true;
+        if has_firmware(stage) && has_run_directive(stage) {
+            req.qemu = true;
+            req.kvm = true;
         }
     }
     req
@@ -90,42 +84,10 @@ fn has_run_directive(stage: &Stage) -> bool {
 /// [`verify_requirements`].
 #[derive(Debug, Clone)]
 pub struct DetectedRuntimes {
-    /// Container runtime found on `PATH` (`docker` or `podman`), or
-    /// `None` when nothing matched.
-    pub container_runtime: Option<DetectedContainerRuntime>,
     /// `qemu-system-x86_64` (or arch-equivalent) on `PATH`.
     pub qemu_path: Option<PathBuf>,
     /// `/dev/kvm` status — whether the device exists and is readable.
     pub kvm_status: KvmStatus,
-}
-
-/// Which container runtime we found.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DetectedContainerRuntime {
-    /// Short name — `"docker"` / `"podman"`. Both shell out the same way.
-    pub kind: ContainerRuntimeKind,
-    /// Absolute path to the binary.
-    pub path: PathBuf,
-}
-
-/// Names of the container runtimes we recognise. Both sit on the
-/// runc/containerd stack at runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ContainerRuntimeKind {
-    /// `docker` (Moby).
-    Docker,
-    /// `podman`.
-    Podman,
-}
-
-impl ContainerRuntimeKind {
-    /// Short name used in human-readable messages.
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::Docker => "docker",
-            Self::Podman => "podman",
-        }
-    }
 }
 
 /// State of `/dev/kvm` on the build host.
@@ -153,8 +115,6 @@ impl KvmStatus {
 /// One missing runtime, captured for assembly into [`MissingRuntimeError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingRuntime {
-    /// No container runtime found.
-    ContainerRuntime,
     /// `qemu-system-<arch>` absent. The architecture variant records
     /// which arch the build is targeting so the hint can name the right
     /// binary.
@@ -165,18 +125,11 @@ impl MissingRuntime {
     /// One-line human-readable installation hint.
     pub fn hint(self) -> String {
         match self {
-            Self::ContainerRuntime => {
-                "install `docker` (Moby) or `podman` — both expose the runc/containerd \
-                 stack the container target needs"
-                    .into()
-            }
-            Self::Qemu(arch) => {
-                format!(
-                    "install `{}` — required by VM-target `RUN` directives \
-                     (the micro-VM backend boots the in-progress disk to execute the command)",
-                    arch.qemu_binary_name(),
-                )
-            }
+            Self::Qemu(arch) => format!(
+                "install `{}` — required by VM-target `RUN` directives \
+                 (the micro-VM backend boots the in-progress disk to execute the command)",
+                arch.qemu_binary_name(),
+            ),
         }
     }
 }
@@ -221,9 +174,6 @@ pub fn verify_requirements_for(
 ) -> Result<DetectedRuntimes, MissingRuntimeError> {
     let detected = detect_all_for(architecture);
     let mut missing: Vec<MissingRuntime> = Vec::new();
-    if req.container_runtime && detected.container_runtime.is_none() {
-        missing.push(MissingRuntime::ContainerRuntime);
-    }
     if req.qemu && detected.qemu_path.is_none() {
         missing.push(MissingRuntime::Qemu(architecture));
     }
@@ -249,27 +199,9 @@ pub fn detect_all() -> DetectedRuntimes {
 /// `qemu-system-aarch64` rather than `qemu-system-x86_64`).
 pub fn detect_all_for(architecture: Architecture) -> DetectedRuntimes {
     DetectedRuntimes {
-        container_runtime: detect_container_runtime(),
         qemu_path: which_on_path(architecture.qemu_binary_name()),
         kvm_status: probe_kvm(),
     }
-}
-
-fn detect_container_runtime() -> Option<DetectedContainerRuntime> {
-    for (kind, name) in [
-        (ContainerRuntimeKind::Docker, "docker"),
-        (ContainerRuntimeKind::Podman, "podman"),
-    ] {
-        if let Some(path) = which_on_path(name) {
-            debug!(
-                runtime = name,
-                ?path,
-                "host_requirements: found container runtime"
-            );
-            return Some(DetectedContainerRuntime { kind, path });
-        }
-    }
-    None
 }
 
 fn probe_kvm() -> KvmStatus {
@@ -307,10 +239,12 @@ mod tests {
     use umf_parser::parse;
 
     #[test]
-    fn container_build_requires_container_runtime() {
+    fn container_build_needs_no_host_runtime() {
+        // Post-#79 the container target is fully in-process via
+        // umf-engine + libcontainer — there's nothing to detect on
+        // the host PATH for it.
         let ast = parse("FROM debian:bookworm\nRUN echo hi\n").expect("parse");
         let req = compute_requirements(&ast);
-        assert!(req.container_runtime);
         assert!(!req.qemu);
         assert!(!req.kvm);
     }
@@ -320,7 +254,6 @@ mod tests {
         let ast = parse("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nBOOTLOADER systemd-boot\n")
             .expect("parse");
         let req = compute_requirements(&ast);
-        assert!(!req.container_runtime);
         assert!(!req.qemu);
         assert!(!req.kvm);
     }
@@ -337,13 +270,12 @@ mod tests {
         )
         .expect("parse");
         let req = compute_requirements(&ast);
-        assert!(!req.container_runtime);
         assert!(req.qemu);
         assert!(req.kvm);
     }
 
     #[test]
-    fn multistage_container_build_only_needs_container_runtime() {
+    fn multistage_container_build_needs_no_host_runtime() {
         let ast = parse(
             "\
 FROM debian:bookworm AS builder
@@ -355,8 +287,8 @@ ADD --from=builder /work/output /usr/local/bin/output
         )
         .expect("parse");
         let req = compute_requirements(&ast);
-        assert!(req.container_runtime);
         assert!(!req.qemu);
+        assert!(!req.kvm);
     }
 
     /// Even when nothing is required, `verify_requirements` still
@@ -367,7 +299,6 @@ ADD --from=builder /work/output /usr/local/bin/output
         let detected = verify_requirements(&req).expect("ok");
         // Detected is whatever the host carries — we just confirm the
         // call shape works.
-        let _ = detected.container_runtime;
         let _ = detected.qemu_path;
         let _ = detected.kvm_status;
     }

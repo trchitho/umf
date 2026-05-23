@@ -173,13 +173,14 @@ cargo run -- <args>                                         # run the CLI
 
 - `umf-core` — shared types, errors, AST node definitions, the `org.imagilux.umf.*` label namespace constants. No external IO. Depended on by everything else; depends on nothing.
 - `umf-parser` — `&str` → AST. Lexer + grammar + diagnostics. Depends only on `umf-core`. Future LSP / linting tools depend on this without pulling in builder dependencies.
-- `umf-oci` — OCI primitives. Image emission (manifest / config / layer blobs into a layout), on-disk image-layout cache, registry client (pull/push, distribution protocol), tar-archive import (OCI-archive + docker-archive shapes), build staging directory. Depends only on `umf-core`. The future `umf-engine` (Round 5 issues #75-#78) consumes this without dragging in the builder's higher-level concerns.
-- `umf-builder` — AST → artifacts. L0 introspection, FROM resolution, container/micro-VM execution, sparse disk image emission, nftables rule generation, secrets handling. Depends on `umf-core` + `umf-oci`; deliberately does **not** depend on `umf-parser`.
+- `umf-oci` — OCI primitives. Image emission (manifest / config / layer blobs into a layout), on-disk image-layout cache, registry client (pull/push, distribution protocol), build staging directory. Depends only on `umf-core`.
+- `umf-engine` — UMF-native container build engine. youki/`libcontainer`-backed RUN executor, OCI bundle preparation from a pulled image, overlayfs setup with stackable lowers + captured upper-dir. Depends on `umf-core` + `umf-oci`. Container builds run in-process — no `docker build`, no host docker/podman dependency.
+- `umf-builder` — AST → artifacts. L0 introspection, FROM resolution, container-target lowering through `umf-engine`, micro-VM execution (VM target), sparse disk image emission, nftables rule generation, secrets handling. Depends on `umf-core` + `umf-oci` + `umf-engine`; deliberately does **not** depend on `umf-parser`.
 - `umf` (binary, in `src/main.rs`) — CLI wiring. Depends on `umf-core`, `umf-parser`, `umf-oci`, `umf-builder`.
 
-The AST lives in `umf-core`, not in `umf-parser`, deliberately: it keeps `umf-builder` / `umf-oci` free of any parser dependency and lets the layers evolve independently.
+The AST lives in `umf-core`, not in `umf-parser`, deliberately: it keeps `umf-builder` / `umf-oci` / `umf-engine` free of any parser dependency and lets the layers evolve independently.
 
-**Naming**: workspace crates use the **`umf-`** prefix (`umf-core`, `umf-parser`, `umf-oci`, `umf-builder`). We initially tried unprefixed `core` / `parser` / `builder` — clap's `#[derive(Parser)]` broke on the first `cargo check` because the local `core` crate shadowed `std::core` in the macro's `core::env::*` paths. Beyond fixing that, the prefix is a precondition for publishing libraries independently under the `imagilux` umbrella on crates.io.
+**Naming**: workspace crates use the **`umf-`** prefix (`umf-core`, `umf-parser`, `umf-oci`, `umf-engine`, `umf-builder`). We initially tried unprefixed `core` / `parser` / `builder` — clap's `#[derive(Parser)]` broke on the first `cargo check` because the local `core` crate shadowed `std::core` in the macro's `core::env::*` paths. Beyond fixing that, the prefix is a precondition for publishing libraries independently under the `imagilux` umbrella on crates.io.
 
 ## Versioned docs — mike
 
