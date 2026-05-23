@@ -216,9 +216,43 @@ enum Command {
         /// Override the image's `CMD` and arguments. Everything after
         /// the reference (or after a literal `--`) is collected as
         /// argv after the entrypoint. Use `--` if the args start with
-        /// a dash.
+        /// a dash. Container target only.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
+        /// VM target only: select the VMM backend. `qemu` is the only
+        /// option in this release; Cloud Hypervisor (`ch`) lands with
+        /// #107. Implies VM-target dispatch — combine with `--disk` to
+        /// boot a sparse disk image until VM artifacts in the OCI
+        /// layout land in a follow-up.
+        #[arg(long, value_name = "BACKEND")]
+        vmm: Option<String>,
+        /// VM target only: path to the sparse raw disk image to boot.
+        /// Transitional until VM builds emit into the OCI layout
+        /// (today they emit to `umf build --disk-out PATH`); pair this
+        /// flag with `--vmm=qemu` to launch a previously-built VM.
+        #[arg(long, value_name = "PATH")]
+        disk: Option<PathBuf>,
+        /// VM target only: optional OVMF / EDK II firmware override.
+        /// When absent the backend uses its default UEFI firmware
+        /// resolution (`-bios` lookup for QEMU).
+        #[arg(long, value_name = "PATH")]
+        firmware: Option<PathBuf>,
+        /// VM target only: guest RAM in MiB. Default 1024.
+        #[arg(long, value_name = "MIB")]
+        memory: Option<u32>,
+        /// VM target only: guest vCPU count. Default 2.
+        #[arg(long, value_name = "N")]
+        cpus: Option<u32>,
+        /// VM target only: host:guest port forward (e.g. `8080:80` or
+        /// `8080:80/udp`). Implemented via user-mode networking;
+        /// repeatable.
+        #[arg(short = 'p', long = "port-forward", value_name = "HOST:GUEST")]
+        port_forwards: Vec<String>,
+        /// VM target only: render qemu's display in a graphical window
+        /// instead of `-display none -serial mon:stdio`. Off by default;
+        /// the headless mode is what powers automation / CI use.
+        #[arg(long)]
+        graphic: bool,
     },
     /// Inspect a resolved OCI artifact's UMF labels and shape.
     Inspect {
@@ -311,6 +345,13 @@ fn main() -> ExitCode {
             username,
             password_stdin,
             cmd,
+            vmm,
+            disk,
+            firmware,
+            memory,
+            cpus,
+            port_forwards,
+            graphic,
         } => match run_run(RunArgs {
             reference: &reference,
             interactive,
@@ -322,6 +363,13 @@ fn main() -> ExitCode {
             username: username.as_deref(),
             password_stdin,
             cmd: &cmd,
+            vmm: vmm.as_deref(),
+            disk: disk.as_deref(),
+            firmware: firmware.as_deref(),
+            memory,
+            cpus,
+            port_forwards: &port_forwards,
+            graphic,
         }) {
             Ok(exit_code) => ExitCode::from(u8::try_from(exit_code.clamp(0, 255)).unwrap_or(0)),
             Err(err) => {
@@ -900,6 +948,18 @@ enum CliRunError {
          standalone."
     )]
     NotRunnableComponent { reference: String, kind: String },
+    #[error("unknown --vmm backend `{0}` (supported: qemu; cloud-hypervisor lands with #107)")]
+    UnknownVmmBackend(String),
+    #[error(
+        "--vmm=qemu requires --disk PATH (VM artifacts in the OCI layout are tracked as a follow-up)"
+    )]
+    VmmWithoutDisk,
+    #[error("--disk only meaningful with --vmm=<backend>")]
+    DiskWithoutVmm,
+    #[error("invalid port forward `{spec}`: {reason}")]
+    BadPortForward { spec: String, reason: String },
+    #[error("vmm: {0}")]
+    Vmm(#[from] umf_vmm::VmError),
 }
 
 /// Bundled `umf run` flags. Threaded through `run_run` to avoid a
@@ -915,9 +975,36 @@ struct RunArgs<'a> {
     username: Option<&'a str>,
     password_stdin: bool,
     cmd: &'a [String],
+    // VM-target flags (`--vmm`, `--disk`, ...) — only meaningful when
+    // dispatching to the VM path. The reference may be the literal
+    // `--disk` placeholder convention for now, until VM artifacts get
+    // OCI-layout integration.
+    vmm: Option<&'a str>,
+    disk: Option<&'a Path>,
+    firmware: Option<&'a Path>,
+    memory: Option<u32>,
+    cpus: Option<u32>,
+    port_forwards: &'a [String],
+    graphic: bool,
 }
 
 fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
+    // Fast paths: --vmm without --disk (and vice versa) are user errors
+    // worth surfacing before we touch the filesystem.
+    match (args.vmm, args.disk) {
+        (Some(backend), None) if backend != "container" => {
+            return Err(CliRunError::VmmWithoutDisk);
+        }
+        (None, Some(_)) => return Err(CliRunError::DiskWithoutVmm),
+        _ => {}
+    }
+
+    // VM-target dispatch: explicit `--vmm` + `--disk` shortcut. Skips
+    // OCI introspect entirely — disk images aren't OCI-cataloged yet.
+    if let (Some(backend), Some(disk)) = (args.vmm, args.disk) {
+        return run_vm(backend, disk, &args);
+    }
+
     let layout_dir = match args.layout_dir_override {
         Some(p) => p.to_path_buf(),
         None => default_layout_dir_for_run()?,
@@ -967,6 +1054,91 @@ fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
         eprintln!("bundle preserved at: {}", path.display());
     }
     Ok(result.exit_code.unwrap_or(1))
+}
+
+/// VM-target run: dispatch the requested backend with a `VmSpec`
+/// assembled from the CLI flags. Today only `qemu` is wired in; `ch`
+/// is the next sub-issue (#107).
+fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunError> {
+    use umf_vmm::{
+        BootSource, ControlMode, DisplayMode, VmRuntime, VmSpec, backends::qemu::QemuRuntime,
+    };
+
+    if backend != "qemu" {
+        return Err(CliRunError::UnknownVmmBackend(backend.to_string()));
+    }
+
+    let mut port_forwards = Vec::with_capacity(args.port_forwards.len());
+    for spec in args.port_forwards {
+        port_forwards.push(parse_port_forward(spec)?);
+    }
+
+    let spec = VmSpec {
+        boot: BootSource::Disk {
+            path: disk.to_path_buf(),
+            firmware: args.firmware.map(Path::to_path_buf),
+        },
+        memory_mib: args.memory.unwrap_or(1024),
+        cpus: args.cpus.unwrap_or(2),
+        kvm: true,
+        display: if args.graphic {
+            DisplayMode::Window
+        } else {
+            DisplayMode::None
+        },
+        port_forwards,
+        control: ControlMode::Channel,
+    };
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let runner = QemuRuntime::default();
+        let mut vm = runner.create(&spec).await?;
+        runner.boot(&mut vm).await?;
+        info!("VM running — Ctrl-C to shut down");
+        // We don't install a signal handler in this PR; rely on the
+        // child receiving SIGINT via the foreground process group when
+        // the user Ctrl-Cs us, then issue a graceful shutdown after
+        // the wait returns. Signal-driven graceful shutdown is the
+        // finishing-pass concern.
+        let exit = runner.wait(&mut vm).await?;
+        Ok::<i32, CliRunError>(exit.unwrap_or(0))
+    })
+}
+
+/// Parse `host:guest` or `host:guest/proto` (proto in {tcp, udp},
+/// default tcp). Returns a `umf_vmm::PortForward`.
+fn parse_port_forward(spec: &str) -> Result<umf_vmm::PortForward, CliRunError> {
+    let (pair, tcp) = if let Some(stripped) = spec.strip_suffix("/tcp") {
+        (stripped, true)
+    } else if let Some(stripped) = spec.strip_suffix("/udp") {
+        (stripped, false)
+    } else {
+        (spec, true)
+    };
+    let (host_s, guest_s) = pair
+        .split_once(':')
+        .ok_or_else(|| CliRunError::BadPortForward {
+            spec: spec.to_string(),
+            reason: "expected `host:guest`".into(),
+        })?;
+    let host_port = host_s
+        .parse::<u16>()
+        .map_err(|e| CliRunError::BadPortForward {
+            spec: spec.to_string(),
+            reason: format!("host port: {e}"),
+        })?;
+    let guest_port = guest_s
+        .parse::<u16>()
+        .map_err(|e| CliRunError::BadPortForward {
+            spec: spec.to_string(),
+            reason: format!("guest port: {e}"),
+        })?;
+    Ok(umf_vmm::PortForward {
+        host_port,
+        guest_port,
+        tcp,
+    })
 }
 
 /// Reject non-container artifacts up front with a target-aware diagnostic.

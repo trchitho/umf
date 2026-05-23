@@ -19,6 +19,7 @@ umf-core = { workspace = true, features = ["serde"] }
 umf-parser = { workspace = true }
 umf-oci = { workspace = true }
 umf-engine = { workspace = true }
+umf-vmm = { workspace = true }
 umf-builder = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 oci-client = { workspace = true }
@@ -61,6 +62,7 @@ umf-core = { path = "crates/umf-core", version = "0.1.0" }
 umf-parser = { path = "crates/umf-parser", version = "0.1.0" }
 umf-oci = { path = "crates/umf-oci", version = "0.1.0" }
 umf-engine = { path = "crates/umf-engine", version = "0.1.0" }
+umf-vmm = { path = "crates/umf-vmm", version = "0.1.0" }
 umf-builder = { path = "crates/umf-builder", version = "0.1.0" }
 ariadne = "0.5"
 serde = { version = "1", features = ["derive"] }
@@ -103,6 +105,13 @@ backhand = { version = "0.25", default-features = false, features = ["gzip", "xz
 # Recursive directory walking for the squashfs packer (preserves sort order
 # and handles symlinks without resolving them).
 walkdir = "2"
+# Async-trait so the `VmRuntime` trait can carry async methods (the QMP
+# control loop in `umf-vmm` is built on top of tokio's QmpStreamTokio).
+async-trait = "0.1"
+# QEMU control via QMP — used by `umf-vmm`'s qemu backend. The crate
+# tracks upstream QEMU's QAPI JSON schema (types are codegen'd), so
+# device-hotplug / status-query / shutdown surfaces stay in sync.
+qapi = { version = "0.15", features = ["qmp", "async-tokio-all"] }
 # Dev-only — CLI integration tests + builder integration tests.
 assert_cmd = "2"
 insta = { version = "1", features = ["json"] }

@@ -63,6 +63,55 @@ fn run_help_lists_container_flags() {
         .stdout(contains("--keep-bundle"));
 }
 
+#[test]
+fn run_help_lists_vm_flags() {
+    umf()
+        .args(["run", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--vmm"))
+        .stdout(contains("--disk"))
+        .stdout(contains("--firmware"))
+        .stdout(contains("--memory"))
+        .stdout(contains("--cpus"))
+        .stdout(contains("--port-forward"))
+        .stdout(contains("--graphic"));
+}
+
+#[test]
+fn run_vmm_without_disk_errors_helpfully() {
+    umf()
+        .args(["run", "--vmm=qemu", "fake-ref"])
+        .assert()
+        .failure()
+        .stderr(contains("--vmm=qemu requires --disk"));
+}
+
+#[test]
+fn run_disk_without_vmm_errors_helpfully() {
+    umf()
+        .args(["run", "--disk", "/tmp/x.raw", "fake-ref"])
+        .assert()
+        .failure()
+        .stderr(contains("--disk only meaningful with --vmm"));
+}
+
+#[test]
+fn run_unknown_vmm_backend_errors_with_hint() {
+    umf()
+        .args([
+            "run",
+            "--vmm=bochs",
+            "--disk",
+            "/tmp/nonexistent.raw",
+            "fake-ref",
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("unknown --vmm backend"))
+        .stderr(contains("qemu"));
+}
+
 /// `umf run` against a VM-typed artifact should refuse with a clear
 /// "VM artifact" diagnostic and point at the future `--target=vm`
 /// follow-up (issue #106 / #107). No network involved: we stage a fake
