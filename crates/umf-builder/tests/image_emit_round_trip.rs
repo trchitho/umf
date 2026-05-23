@@ -17,11 +17,11 @@ use oci_client::client::{ClientConfig, ClientProtocol};
 use oci_client::manifest::OciImageManifest;
 use oci_client::secrets::RegistryAuth;
 use tempfile::tempdir;
-use umf_builder::image::{ContainerConfig, ImageConfig, LayerSource, emit_image};
 use umf_builder::introspect::introspect;
-use umf_builder::registry::{ImageLayout, RegistryClient};
 use umf_core::l0::L0Kind;
 use umf_core::label;
+use umf_oci::image::{ContainerConfig, ImageConfig, LayerSource, emit_image};
+use umf_oci::registry::{ImageLayout, RegistryClient};
 
 fn docker_available() -> bool {
     Command::new("docker")

@@ -41,9 +41,9 @@ use tempfile::TempDir;
 use thiserror::Error;
 use tokio::process::Command;
 
-use crate::image::LayerSource;
-use crate::registry::ImageLayout;
-use crate::registry::error::RegistryError;
+use umf_oci::image::LayerSource;
+use umf_oci::registry::ImageLayout;
+use umf_oci::registry::error::RegistryError;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 

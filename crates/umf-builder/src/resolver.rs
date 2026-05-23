@@ -24,7 +24,6 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use crate::registry::auth::{CredentialOverride, resolve_auth_for};
 use flate2::read::GzDecoder;
 use oci_client::Reference;
 use tempfile::TempDir;
@@ -33,10 +32,11 @@ use tracing::{debug, warn};
 use umf_core::architecture::Architecture;
 use umf_core::ast::BootloaderKind;
 use umf_core::l0::{L0Kind, Payload};
+use umf_oci::registry::auth::{CredentialOverride, resolve_auth_for};
 
 use crate::introspect::introspect;
-use crate::registry::error::RegistryError;
-use crate::registry::{ImageLayout, RegistryClient};
+use umf_oci::registry::error::RegistryError;
+use umf_oci::registry::{ImageLayout, RegistryClient};
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 

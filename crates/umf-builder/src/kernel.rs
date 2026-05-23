@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::debug;
 
-use crate::staging::BuildStaging;
+use umf_oci::staging::BuildStaging;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 

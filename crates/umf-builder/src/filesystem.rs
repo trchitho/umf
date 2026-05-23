@@ -23,7 +23,7 @@ use thiserror::Error;
 use tracing::{debug, info};
 use walkdir::WalkDir;
 
-use crate::staging::BuildStaging;
+use umf_oci::staging::BuildStaging;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 

@@ -33,7 +33,7 @@ use tracing::{debug, info, warn};
 
 use crate::initrd::{InitramfsFlavor, InitrdError, generate_initramfs_with_flavor};
 use crate::kernel::KernelLayout;
-use crate::staging::BuildStaging;
+use umf_oci::staging::BuildStaging;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 

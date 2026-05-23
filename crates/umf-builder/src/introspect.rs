@@ -3,7 +3,7 @@
 //! Introspection reads the manifest pinned by a ref name, fetches its config
 //! blob, and either reads the [`umf_core::label::TYPE`] label or falls back to
 //! manifest-shape inference. No network IO — callers are expected to have
-//! pulled the L0 first (typically via [`crate::registry::RegistryClient::pull`]).
+//! pulled the L0 first (typically via [`umf_oci::registry::RegistryClient::pull`]).
 //!
 //! Splitting introspect from pull keeps the function deterministic and
 //! air-gapped, and makes it trivial to unit-test against synthetic configs.
@@ -17,8 +17,8 @@ use serde::Deserialize;
 use umf_core::l0::{L0Kind, L0Source};
 use umf_core::label;
 
-use crate::registry::ImageLayout;
-use crate::registry::error::RegistryError;
+use umf_oci::registry::ImageLayout;
+use umf_oci::registry::error::RegistryError;
 
 /// Result of introspecting an L0 image.
 ///
@@ -157,7 +157,7 @@ mod tests {
     use tempfile::tempdir;
     use umf_core::l0::Payload;
 
-    use crate::registry::layout::sha256_digest;
+    use umf_oci::registry::layout::sha256_digest;
 
     /// Stage a synthetic image with the given labels into `layout`, returning
     /// the ref name it was upserted under.

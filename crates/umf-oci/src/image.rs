@@ -435,9 +435,6 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::tempdir;
-    use umf_core::l0::Payload;
-
-    use crate::introspect::introspect;
 
     fn tiny_dir(root: &Path) {
         fs::create_dir_all(root.join("bin")).expect("mkdir bin");
@@ -491,34 +488,6 @@ mod tests {
     }
 
     #[test]
-    fn emit_then_introspect_round_trips_umf_type_and_spec_label() {
-        let src = tempdir().expect("src tempdir");
-        tiny_dir(src.path());
-        let layer = LayerSource::from_directory(src.path()).expect("build layer");
-
-        let layout_dir = tempdir().expect("layout tempdir");
-        let layout = ImageLayout::init(layout_dir.path()).expect("init");
-
-        let mut cfg = ImageConfig::default();
-        cfg.container.entrypoint = Some(vec!["/bin/hello".to_string()]);
-        cfg.umf_type = L0Kind::Container;
-
-        let ref_name = "example.invalid/round-trip:v1";
-        emit_image(&layout, &[layer], &cfg, ref_name).expect("emit");
-
-        let profile = introspect(&layout, ref_name).expect("introspect");
-        assert_eq!(profile.kind, L0Kind::Container);
-        assert_eq!(
-            profile.labels.get(label::TYPE).map(String::as_str),
-            Some("container"),
-        );
-        assert_eq!(
-            profile.labels.get(label::SPEC_VERSION).map(String::as_str),
-            Some(label::CURRENT_SPEC_VERSION),
-        );
-    }
-
-    #[test]
     fn emit_is_byte_reproducible_for_identical_inputs() {
         let src = tempdir().expect("src tempdir");
         tiny_dir(src.path());
@@ -551,75 +520,6 @@ mod tests {
         assert_eq!(
             entry_a.digest, entry_b.digest,
             "manifest digest must match across runs with identical inputs",
-        );
-    }
-
-    #[test]
-    fn user_labels_are_overridden_by_umf_labels() {
-        // Even if the caller sets `org.imagilux.umf.type` to something
-        // misleading, the emitter overwrites it with the L0Kind-derived value.
-        let layout_dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(layout_dir.path()).expect("init");
-
-        let mut cfg = ImageConfig::default();
-        cfg.container
-            .labels
-            .insert(label::TYPE.to_string(), "kernel".to_string());
-        cfg.umf_type = L0Kind::Container;
-
-        emit_image(&layout, &[], &cfg, "example.invalid/y:1").expect("emit");
-        let profile = introspect(&layout, "example.invalid/y:1").expect("introspect");
-        assert_eq!(profile.kind, L0Kind::Container);
-    }
-
-    #[test]
-    fn vm_umf_type_is_round_tripped() {
-        let layout_dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(layout_dir.path()).expect("init");
-
-        let cfg = ImageConfig {
-            umf_type: L0Kind::Vm,
-            ..ImageConfig::default()
-        };
-        emit_image(&layout, &[], &cfg, "example.invalid/vm:1").expect("emit");
-
-        let profile = introspect(&layout, "example.invalid/vm:1").expect("introspect");
-        assert_eq!(profile.kind, L0Kind::Vm);
-    }
-
-    #[test]
-    fn payload_umf_type_is_round_tripped_and_flagged_invalid_as_from() {
-        let layout_dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(layout_dir.path()).expect("init");
-
-        let cfg = ImageConfig {
-            umf_type: L0Kind::Payload(Payload::Kernel),
-            ..ImageConfig::default()
-        };
-        emit_image(&layout, &[], &cfg, "example.invalid/kernel:1").expect("emit");
-
-        let profile = introspect(&layout, "example.invalid/kernel:1").expect("introspect");
-        assert!(profile.kind.is_payload());
-        // Kernel payload is a valid FROM only under VM intent (FIRMWARE present).
-        assert!(profile.kind.is_valid_from(true));
-        assert!(!profile.kind.is_valid_from(false));
-    }
-
-    #[test]
-    fn custom_spec_version_overrides_default() {
-        let layout_dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(layout_dir.path()).expect("init");
-
-        let cfg = ImageConfig {
-            umf_spec: Some("0.99".to_string()),
-            ..ImageConfig::default()
-        };
-        emit_image(&layout, &[], &cfg, "example.invalid/future:1").expect("emit");
-
-        let profile = introspect(&layout, "example.invalid/future:1").expect("introspect");
-        assert_eq!(
-            profile.labels.get(label::SPEC_VERSION).map(String::as_str),
-            Some("0.99"),
         );
     }
 

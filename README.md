@@ -17,7 +17,8 @@ A Cargo workspace in hybrid layout:
 - `src/main.rs` — the `umf` CLI (clap).
 - `crates/umf-core` — shared types, errors, AST, OCI label namespace.
 - `crates/umf-parser` — UMF source → AST.
-- `crates/umf-builder` — AST → OCI artifacts (containers, VMs, bootc, unikernels).
+- `crates/umf-oci` — OCI primitives — manifest / config / layer emission, registry client, on-disk layout cache, archive import, build staging.
+- `crates/umf-builder` — AST → artifacts (containers, VMs, bootc, unikernels) — target lowering, FROM resolution, RUN backends, sparse disk emission.
 
 ```bash
 cargo build --release    # produces target/release/umf

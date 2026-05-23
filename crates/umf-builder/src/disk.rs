@@ -36,14 +36,14 @@ use umf_core::ast::{
 use crate::filesystem::FilesystemError;
 use crate::initrd::{InitrdError, InitrdReport, generate_initramfs};
 use crate::kernel::{KernelLayout, KernelLayoutError, detect_kernel_layout};
-use crate::registry::{ImageLayout, RegistryClient};
 use crate::resolver::{
     BootloaderArtifact, BootloaderResolveError, FromKernelProvenance, FromKernelResolveError,
     RootfsProvenance, RootfsResolveError, resolve_bootloader, resolve_from_kernel, resolve_rootfs,
 };
 use crate::runtime_config::{RuntimeConfigError, RuntimeConfigReport, apply_runtime_config};
-use crate::staging::{BuildStaging, StagingError};
 use crate::vm_runner::{RunStepConfig, RunStepResult, run_step_vm};
+use umf_oci::registry::{ImageLayout, RegistryClient};
+use umf_oci::staging::{BuildStaging, StagingError};
 
 // ── Constants ───────────────────────────────────────────────────────────────
 

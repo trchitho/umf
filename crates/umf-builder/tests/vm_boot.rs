@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use tempfile::tempdir;
 use umf_builder::disk::{DiskBuildOptions, build_vm};
-use umf_builder::registry::ImageLayout;
+use umf_oci::registry::ImageLayout;
 use umf_parser::parse;
 
 /// systemd-boot menu signatures. Any one of these in the OVMF serial stream

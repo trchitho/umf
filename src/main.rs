@@ -30,14 +30,14 @@ use umf_builder::host_requirements::{
     DetectedRuntimes, KvmStatus, MissingRuntimeError, compute_requirements, detect_all,
     detect_all_for, verify_requirements, verify_requirements_for,
 };
-use umf_builder::registry::auth::{CredentialOverride, resolve_auth_for};
-use umf_builder::registry::{ImageLayout, RegistryClient, RegistryError};
 use umf_builder::runner::{ContainerRunner, RunnerError};
 use umf_builder::stage::{
     BuildError, BuilderOptions, SecretInput, SecretSource, build_multi_stage,
 };
 use umf_core::architecture::Architecture;
 use umf_core::ast::{Ast, Directive, FromSource};
+use umf_oci::registry::auth::{CredentialOverride, resolve_auth_for};
+use umf_oci::registry::{ImageLayout, RegistryClient, RegistryError};
 
 mod render;
 

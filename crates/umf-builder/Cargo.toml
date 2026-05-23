@@ -11,6 +11,7 @@ description = "UMF AST → OCI artifacts (containers, VMs, bootc, unikernels)."
 
 [dependencies]
 umf-core = { workspace = true }
+umf-oci = { workspace = true }
 bytes = { workspace = true }
 flate2 = { workspace = true }
 hex = { workspace = true }

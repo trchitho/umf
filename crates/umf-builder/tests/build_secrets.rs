@@ -14,9 +14,9 @@
 use std::process::{Command, Stdio};
 
 use tempfile::tempdir;
-use umf_builder::registry::ImageLayout;
 use umf_builder::runner::ContainerRunner;
 use umf_builder::stage::{BuilderOptions, SecretInput, SecretSource, build_multi_stage};
+use umf_oci::registry::ImageLayout;
 use umf_parser::parse;
 
 const BASE_IMAGE: &str = "alpine:3.21";

@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 umf-core = { workspace = true, features = ["serde"] }
 umf-parser = { workspace = true }
+umf-oci = { workspace = true }
 umf-builder = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 oci-client = { workspace = true }
@@ -52,6 +53,7 @@ repository = "https://github.com/imagilux/umf"
 [workspace.dependencies]
 umf-core = { path = "crates/umf-core", version = "0.1.0" }
 umf-parser = { path = "crates/umf-parser", version = "0.1.0" }
+umf-oci = { path = "crates/umf-oci", version = "0.1.0" }
 umf-builder = { path = "crates/umf-builder", version = "0.1.0" }
 ariadne = "0.5"
 serde = { version = "1", features = ["derive"] }

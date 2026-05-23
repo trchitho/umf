@@ -29,7 +29,7 @@ use tracing::{debug, info, warn};
 use umf_core::ast::{Directive, EntrypointInit, ExposeProtocol, Stage};
 use umf_core::types::{ServiceUnitName, UnitSuffix};
 
-use crate::staging::BuildStaging;
+use umf_oci::staging::BuildStaging;
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 

@@ -38,7 +38,7 @@ use thiserror::Error;
 use tracing::{debug, info};
 
 use crate::kernel::KernelLayout;
-use crate::staging::BuildStaging;
+use umf_oci::staging::BuildStaging;
 
 mod cpio_newc;
 pub use cpio_newc::{CpioEntry, CpioKind, CpioWriter};

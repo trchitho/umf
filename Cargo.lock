@@ -2474,6 +2474,7 @@ dependencies = [
  "tracing-subscriber",
  "umf-builder",
  "umf-core",
+ "umf-oci",
  "umf-parser",
 ]
 
@@ -2498,6 +2499,7 @@ dependencies = [
  "tokio",
  "tracing",
  "umf-core",
+ "umf-oci",
  "umf-parser",
  "walkdir",
 ]
@@ -2508,6 +2510,26 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "thiserror",
+]
+
+[[package]]
+name = "umf-oci"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "flate2",
+ "hex",
+ "http",
+ "oci-client",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "umf-core",
 ]
 
 [[package]]

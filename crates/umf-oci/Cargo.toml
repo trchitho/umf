@@ -1,0 +1,29 @@
+[package]
+name = "umf-oci"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "UMF OCI primitives — image emission, registry client, on-disk layout cache, build staging."
+
+[dependencies]
+umf-core = { workspace = true }
+bytes = { workspace = true }
+flate2 = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+oci-client = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tar = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

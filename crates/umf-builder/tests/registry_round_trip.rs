@@ -21,7 +21,7 @@ use oci_client::manifest::{
 };
 use oci_client::secrets::RegistryAuth;
 use tempfile::tempdir;
-use umf_builder::registry::{ImageLayout, RegistryClient, sha256_digest};
+use umf_oci::registry::{ImageLayout, RegistryClient, sha256_digest};
 
 /// Skip the test gracefully when Docker is not usable on the host.
 fn docker_available() -> bool {
