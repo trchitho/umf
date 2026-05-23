@@ -27,6 +27,19 @@ fn smoke_enabled() -> bool {
     std::env::var(SMOKE_ENV).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
 }
 
+/// Pull errors that are environmental (Docker Hub rate limit, transient
+/// network failure) shouldn't fail the test — they should mark it
+/// skipped with a clear message. We detect by inspecting the error
+/// string; brittle but tests are advisory anyway.
+fn is_pull_environmental(err: &dyn std::fmt::Display) -> bool {
+    let s = err.to_string().to_lowercase();
+    s.contains("toomanyrequests")
+        || s.contains("rate limit")
+        || s.contains("name or service not known")
+        || s.contains("connection refused")
+        || s.contains("network is unreachable")
+}
+
 #[derive(Debug, Deserialize)]
 struct InspectConfig {
     config: InspectConfigInner,
@@ -91,7 +104,7 @@ async fn single_stage_recipe_round_trips() {
     let final_ref = "example.invalid/umf-engine-smoke:1";
 
     // Build 1 — cold cache. Performs the actual libcontainer execution.
-    let entry = build_single_stage(
+    let entry = match build_single_stage(
         &layout,
         ctx.path(),
         &ast,
@@ -99,7 +112,14 @@ async fn single_stage_recipe_round_trips() {
         &EngineBuildOptions::default(),
     )
     .await
-    .expect("engine build");
+    {
+        Ok(e) => e,
+        Err(err) if is_pull_environmental(&err) => {
+            eprintln!("skipping: environmental pull failure: {err}");
+            return;
+        }
+        Err(err) => panic!("engine build: {err}"),
+    };
 
     // Inspect the manifest + image-config.
     let manifest_bytes = layout.read_blob(&entry.digest).expect("manifest blob");
@@ -211,5 +231,105 @@ async fn single_stage_recipe_round_trips() {
     assert_eq!(
         config.rootfs.diff_ids, config_2.rootfs.diff_ids,
         "cache hit should reproduce the same diff_id chain",
+    );
+}
+
+/// Two-stage build: builder stage compiles output, runtime stage
+/// `ADD --from=builder` brings it across, ENTRYPOINT runs it.
+///
+/// Verifies the multi-stage acceptance criterion from #77: the runtime
+/// image contains the artifact produced by the builder, and the
+/// `ADD --from` directive sources from the producer stage's rootfs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_stage_recipe_round_trips() {
+    if !smoke_enabled() {
+        eprintln!(
+            "skipping {SMOKE_ENV}-gated smoke test (set {SMOKE_ENV}=1 to run; needs network + CAP_SYS_ADMIN)"
+        );
+        return;
+    }
+
+    let ctx = TempDir::new().expect("ctx tempdir");
+    let recipe_path = ctx.path().join("multi.umf");
+    std::fs::write(
+        &recipe_path,
+        "FROM alpine:3.21 AS builder\n\
+         RUN mkdir -p /work && echo compiled-output > /work/output\n\
+         \n\
+         FROM alpine:3.21\n\
+         ADD --from=builder /work/output /usr/local/bin/output\n\
+         LABEL org.imagilux.umf.author=\"multi-stage-smoke\"\n\
+         ENTRYPOINT [\"/usr/local/bin/output\"]\n",
+    )
+    .expect("write recipe");
+
+    let source = std::fs::read_to_string(&recipe_path).expect("read recipe");
+    let ast = umf_parser::parse(&source).expect("parse");
+
+    let layout_dir = TempDir::new().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+    let final_ref = "example.invalid/multi-stage-smoke:1";
+
+    let entry = match umf_builder::engine_build::build(
+        &layout,
+        ctx.path(),
+        &ast,
+        final_ref,
+        &umf_builder::engine_build::EngineBuildOptions::default(),
+    )
+    .await
+    {
+        Ok(e) => e,
+        Err(err) if is_pull_environmental(&err) => {
+            eprintln!("skipping: environmental pull failure: {err}");
+            return;
+        }
+        Err(err) => panic!("multi-stage engine build: {err}"),
+    };
+
+    let manifest_bytes = layout.read_blob(&entry.digest).expect("manifest blob");
+    let manifest: OciImageManifest =
+        serde_json::from_slice(&manifest_bytes).expect("parse manifest");
+    let config_bytes = layout
+        .read_blob(&manifest.config.digest)
+        .expect("config blob");
+    let config: InspectConfig = serde_json::from_slice(&config_bytes).expect("parse image config");
+
+    // The final image should carry: alpine base layer + the ADD --from
+    // layer (carrying /usr/local/bin/output). No RUN layer in the
+    // runtime stage.
+    assert!(
+        manifest.layers.len() >= 2,
+        "expected at least 2 layers (alpine + ADD --from); got {}",
+        manifest.layers.len(),
+    );
+    assert_eq!(manifest.layers.len(), config.rootfs.diff_ids.len());
+
+    // ENTRYPOINT preserved from the runtime stage.
+    assert_eq!(
+        config.config.entrypoint,
+        vec!["/usr/local/bin/output".to_string()],
+    );
+
+    // LABEL applied in the runtime stage survives.
+    assert_eq!(
+        config
+            .config
+            .labels
+            .get("org.imagilux.umf.author")
+            .map(String::as_str),
+        Some("multi-stage-smoke"),
+    );
+
+    // History should carry the ADD --from entry.
+    let add_from_seen = config.history.iter().any(|h| {
+        h.created_by
+            .as_deref()
+            .is_some_and(|s| s.contains("ADD --from=builder"))
+    });
+    assert!(
+        add_from_seen,
+        "ADD --from history entry should be present; got history={:?}",
+        config.history,
     );
 }

@@ -26,7 +26,7 @@ use thiserror::Error;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use umf_builder::disk::{DiskBuildError, DiskBuildOptions, build_vm};
-use umf_builder::engine_build::{EngineBuildError, EngineBuildOptions, build_single_stage};
+use umf_builder::engine_build::{EngineBuildError, EngineBuildOptions, build as engine_build};
 use umf_builder::host_requirements::{
     DetectedRuntimes, KvmStatus, MissingRuntimeError, compute_requirements, detect_all,
     detect_all_for, verify_requirements, verify_requirements_for,
@@ -598,7 +598,7 @@ fn run_container_build(
         BuildEngine::Umf => {
             info!(engine = "umf", "engine-native container build");
             let engine_options = EngineBuildOptions::default();
-            rt.block_on(build_single_stage(
+            rt.block_on(engine_build(
                 layout,
                 &context_dir,
                 ast,

@@ -1,35 +1,53 @@
-//! Engine-backed single-stage container build.
+//! Engine-backed container build.
 //!
-//! Walks a single AST `Stage` directly, lowering each directive into
-//! `umf-engine` + `umf-oci` calls. Produces an OCI image in `layout`
-//! under the requested ref — no `docker build`, no Dockerfile.
+//! Walks an AST `Stage` (or sequence of stages) directly, lowering each
+//! directive into `umf-engine` + `umf-oci` calls. Produces an OCI image
+//! in `layout` under the requested ref — no `docker build`, no
+//! Dockerfile.
 //!
-//! ## Pipeline
+//! ## Per-stage pipeline
 //!
-//! 1. Pull the `FROM` image into the layout (no-op if cached).
-//! 2. Read the base image's manifest + image-config; seed our
+//! 1. Pull the `FROM` image into the layout (skipped if already cached
+//!    locally — see [`pull_into_layout`]).
+//! 2. Read the base image's manifest + image-config; seed the
 //!    in-progress [`ImageConfig`] from it.
 //! 3. Prepare a [`Bundle`] with the FROM rootfs unpacked.
 //! 4. For each directive:
-//!    - **RUN** — overlay (lower = stacked previous uppers + base
+//!    - **RUN** — stacked overlay (lower = previous uppers + base
 //!      rootfs, upper = fresh), execute via [`LibcontainerRuntime`],
 //!      persist the upper-dir, package it as a [`LayerSource`].
-//!    - **ADD** (local file/dir) — copy from `context_dir` into a
-//!      synthesised upper-dir; package as a [`LayerSource`].
+//!    - **ADD** (local) — copy from `context_dir` into a synthesised
+//!      upper-dir; package as a [`LayerSource`].
+//!    - **ADD --from=&lt;stage&gt;** — materialise the producing stage's
+//!      rootfs (via [`Bundle::from_image`] against the stage's
+//!      internal layout ref) and copy the requested path into a
+//!      fresh upper-dir.
 //!    - **WORKDIR / USER / ENV / ARG / SHELL / LABEL / ENTRYPOINT** —
 //!      mutate `ImageConfig` in place, no layer.
 //!    - **EXPOSE / ENABLE / DISABLE / HOSTNAME / LOCALE / TIMEZONE** —
 //!      rejected. UMF semantics for these land in #78.
-//! 5. Emit a final OCI image carrying:
-//!    - The base image's layer chain.
-//!    - Our newly-created layers (one per RUN/ADD).
-//!    - The mutated image-config.
+//! 5. Emit a final OCI image carrying the base image's layer chain,
+//!    the newly-created layers (one per RUN/ADD), and the mutated
+//!    image-config.
 //!
-//! ## Scope of this PR (#76)
+//! ## Multi-stage orchestration (this layer)
 //!
-//! Single-stage only — multi-stage + `ADD --from` ships in #77. URL/`git`
-//! ADD sources are rejected with a clear error; local file/directory
-//! sources work.
+//! Stages execute in AST order. Each non-final stage is emitted under
+//! a deterministic internal ref (`umf-build/stage-N:internal`) so the
+//! next stage's `ADD --from` can read its rootfs. Cross-stage refs
+//! must point *backwards*: a forward reference, an unknown name, or a
+//! self-reference produces an explicit pre-flight diagnostic
+//! ([`EngineBuildError::AddFromForwardReference`] /
+//! [`AddFromUnknownStage`](EngineBuildError::AddFromUnknownStage) /
+//! [`AddFromSelf`](EngineBuildError::AddFromSelf)). The final stage
+//! emits under the user-supplied `final_ref`.
+//!
+//! ## Scope of #76 + #77
+//!
+//! Single-stage + multi-stage container recipes with FROM, RUN, ADD
+//! (local + cross-stage), WORKDIR, USER, ENV, ARG, SHELL, LABEL,
+//! ENTRYPOINT. URL/`git` ADD sources, EXPOSE/ENABLE/.../TIMEZONE, and
+//! `FROM scratch` arrive in subsequent issues.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -54,7 +72,9 @@ use umf_engine::runtime::{ContainerRuntime, RunSpec};
 use umf_oci::image::{ContainerConfig, HistoryEntry, ImageConfig, LayerSource, emit_image};
 use umf_oci::registry::error::RegistryError;
 use umf_oci::registry::layout::sha256_digest;
-use umf_oci::registry::{ImageLayout, Reference, RegistryAuth, RegistryClient};
+use umf_oci::registry::{
+    CredentialOverride, ImageLayout, Reference, RegistryClient, resolve_auth_for,
+};
 
 use oci_client::manifest::ImageIndexEntry;
 
@@ -116,6 +136,34 @@ pub enum EngineBuildError {
         use a local path or route through the docker dispatch"
     )]
     AddUrlNotSupported,
+
+    /// `ADD --from=<name>` references a stage name that hasn't been
+    /// declared anywhere in the AST.
+    #[error("ADD --from={stage} references an undefined stage")]
+    AddFromUnknownStage {
+        /// The stage name the directive asked for.
+        stage: String,
+    },
+
+    /// `ADD --from=<name>` references a stage that's declared *later*
+    /// in the AST. UMF (like Docker) requires backward references only;
+    /// a forward ref would either be a typo or a cycle.
+    #[error(
+        "ADD --from={stage} references a stage declared later in the recipe — \
+        cross-stage references must point at a prior stage"
+    )]
+    AddFromForwardReference {
+        /// The stage name the directive asked for.
+        stage: String,
+    },
+
+    /// `ADD --from=<name>` where `<name>` is the consumer stage's own
+    /// name. Trivial cycle.
+    #[error("ADD --from={stage} references the stage itself — that's a trivial cycle")]
+    AddFromSelf {
+        /// The stage's own name.
+        stage: String,
+    },
 
     /// ADD source not found on disk relative to the build context.
     #[error("ADD source `{path}` not found relative to the build context `{context}`")]
@@ -181,46 +229,66 @@ pub enum EngineBuildError {
 /// - [`EngineBuildError::Engine`] wrapping a libcontainer-side failure
 ///   (most commonly "operation not permitted" for the overlay mount
 ///   without `CAP_SYS_ADMIN`).
-pub async fn build_single_stage(
+pub async fn build(
     layout: &ImageLayout,
     context_dir: &Path,
     ast: &Ast,
     final_ref: &str,
     options: &EngineBuildOptions,
 ) -> Result<ImageIndexEntry, EngineBuildError> {
-    if ast.stages.len() > 1 {
-        return Err(EngineBuildError::MultiStageNotSupported);
+    if ast.stages.is_empty() {
+        return Err(EngineBuildError::Engine(EngineError::runtime(
+            "AST has no stages",
+            None,
+        )));
     }
-    let stage = ast
+
+    // Pre-check: each ADD --from must reference a *previously declared*
+    // stage. Since we walk stages in AST order, a forward reference is
+    // a backward-cycle in disguise and means the AST is malformed. We
+    // surface the diagnostic eagerly so the caller doesn't waste
+    // execution on the producer stages first.
+    let names_in_order: Vec<Option<String>> = ast
         .stages
-        .first()
-        .ok_or_else(|| EngineBuildError::Engine(EngineError::runtime("AST has no stages", None)))?;
+        .iter()
+        .map(|s| s.name.as_ref().map(|n| n.value.as_str().to_string()))
+        .collect();
+    let mut seen_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (stage_idx, stage) in ast.stages.iter().enumerate() {
+        for directive in &stage.directives {
+            if let Directive::Add(add) = directive
+                && let Some(from) = add.from.as_ref()
+            {
+                let target = from.value.as_str();
+                if !seen_names.contains(target) {
+                    let exists_later = names_in_order[stage_idx + 1..]
+                        .iter()
+                        .any(|n| n.as_deref() == Some(target));
+                    let exists_self = names_in_order[stage_idx]
+                        .as_deref()
+                        .is_some_and(|n| n == target);
+                    return Err(if exists_self {
+                        EngineBuildError::AddFromSelf {
+                            stage: target.to_string(),
+                        }
+                    } else if exists_later {
+                        EngineBuildError::AddFromForwardReference {
+                            stage: target.to_string(),
+                        }
+                    } else {
+                        EngineBuildError::AddFromUnknownStage {
+                            stage: target.to_string(),
+                        }
+                    });
+                }
+            }
+        }
+        if let Some(name) = &names_in_order[stage_idx] {
+            seen_names.insert(name.clone());
+        }
+    }
 
-    let from_ref_str = match &stage.from.source {
-        FromSource::Scratch => return Err(EngineBuildError::FromScratchNotSupported),
-        FromSource::Reference(spanned) => spanned.value.as_str().to_string(),
-    };
-
-    info!(from = %from_ref_str, "engine build: pulling FROM");
-    let canonical_from = pull_into_layout(layout, &from_ref_str).await?;
-
-    // Read the base image's manifest + image-config; we'll inherit env,
-    // entrypoint defaults, working dir, etc. and pre-load its layer
-    // chain so the final image carries them at the bottom of the stack.
-    let base = resolve_base_image(layout, &canonical_from)?;
-
-    // Bundle the FROM rootfs once; subsequent RUN steps stack their
-    // upper-dirs as additional lowers on top.
-    let bundle_opts = BundleOptions {
-        hostname: "umf-build".to_string(),
-        rootless: false,
-        host_uid: 0,
-        host_gid: 0,
-    };
-    let mut bundle = Bundle::from_image(layout, &canonical_from, &bundle_opts)?;
-
-    // libcontainer state directory. A per-build tempdir keeps state
-    // isolated; operators only override for diagnostics.
+    // Shared libcontainer state directory across stages.
     let state_tempdir = if options.state_root.is_none() {
         Some(TempDir::new()?)
     } else {
@@ -235,9 +303,91 @@ pub async fn build_single_stage(
     };
     let runtime = LibcontainerRuntime::new(&state_root_path)?;
 
-    // Persistent build state across directives.
-    let mut state = BuildState::new(base);
+    // Walk stages in AST order. Each non-final stage emits an internal
+    // OCI image into the layout under a deterministic temp ref so the
+    // next stage's `ADD --from` can read its rootfs back. The last
+    // stage emits under the user-supplied `final_ref`.
     let cache = StepCache::for_layout(layout);
+    let mut produced: BTreeMap<String, String> = BTreeMap::new();
+    let mut last_entry: Option<ImageIndexEntry> = None;
+
+    for (i, stage) in ast.stages.iter().enumerate() {
+        let is_last = i + 1 == ast.stages.len();
+        let stage_ref = if is_last {
+            final_ref.to_string()
+        } else {
+            format!("umf-build/stage-{i}:internal")
+        };
+        let entry = build_one_stage(
+            layout,
+            context_dir,
+            stage,
+            &produced,
+            &stage_ref,
+            &runtime,
+            &cache,
+        )
+        .await?;
+        if let Some(name) = stage.name.as_ref() {
+            produced.insert(name.value.as_str().to_string(), stage_ref.clone());
+        }
+        last_entry = Some(entry);
+    }
+
+    last_entry
+        .ok_or_else(|| EngineBuildError::Engine(EngineError::runtime("no stages built", None)))
+}
+
+/// Single-stage convenience wrapper kept for backwards compatibility.
+/// Equivalent to [`build`] but explicitly errors if the AST has more
+/// than one stage — useful for callers that want to assert the
+/// recipe is single-stage before invoking the engine.
+///
+/// # Errors
+/// [`EngineBuildError::MultiStageNotSupported`] if the AST has more than
+/// one stage; otherwise propagates the error from [`build`].
+pub async fn build_single_stage(
+    layout: &ImageLayout,
+    context_dir: &Path,
+    ast: &Ast,
+    final_ref: &str,
+    options: &EngineBuildOptions,
+) -> Result<ImageIndexEntry, EngineBuildError> {
+    if ast.stages.len() > 1 {
+        return Err(EngineBuildError::MultiStageNotSupported);
+    }
+    build(layout, context_dir, ast, final_ref, options).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_one_stage(
+    layout: &ImageLayout,
+    context_dir: &Path,
+    stage: &umf_core::ast::Stage,
+    produced: &BTreeMap<String, String>,
+    stage_ref: &str,
+    runtime: &LibcontainerRuntime,
+    cache: &StepCache,
+) -> Result<ImageIndexEntry, EngineBuildError> {
+    let from_ref_str = match &stage.from.source {
+        FromSource::Scratch => return Err(EngineBuildError::FromScratchNotSupported),
+        FromSource::Reference(spanned) => spanned.value.as_str().to_string(),
+    };
+
+    info!(from = %from_ref_str, stage_ref = %stage_ref, "engine build: stage starting");
+    let canonical_from = pull_into_layout(layout, &from_ref_str).await?;
+
+    let base = resolve_base_image(layout, &canonical_from)?;
+
+    let bundle_opts = BundleOptions {
+        hostname: "umf-build".to_string(),
+        rootless: false,
+        host_uid: 0,
+        host_gid: 0,
+    };
+    let mut bundle = Bundle::from_image(layout, &canonical_from, &bundle_opts)?;
+
+    let mut state = BuildState::new(base);
     let mut step_n: u32 = 0;
 
     for directive in &stage.directives {
@@ -247,25 +397,23 @@ pub async fn build_single_stage(
             directive,
             context_dir,
             &mut bundle,
-            &runtime,
+            runtime,
             step_n,
             layout,
-            &cache,
+            cache,
+            produced,
         )?;
     }
 
-    // Final image-config: stitch the inherited base config with our
-    // mutations, plus the UMF type label injection that emit_image does
-    // for us.
     let final_config = state.finalise_image_config();
     let final_layers = state.assemble_layer_chain()?;
 
     info!(
         layers = final_layers.len(),
-        ref_name = final_ref,
-        "engine build: emitting final image"
+        ref_name = stage_ref,
+        "engine build: emitting stage image"
     );
-    let entry = emit_image(layout, &final_layers, &final_config, final_ref)?;
+    let entry = emit_image(layout, &final_layers, &final_config, stage_ref)?;
     Ok(entry)
 }
 
@@ -590,10 +738,11 @@ fn apply_directive(
     step_n: u32,
     layout: &ImageLayout,
     cache: &StepCache,
+    produced: &BTreeMap<String, String>,
 ) -> Result<(), EngineBuildError> {
     match directive {
         Directive::Run(run) => apply_run(state, run, bundle, runtime, step_n, layout, cache),
-        Directive::Add(add) => apply_add(state, add, context_dir, layout, cache),
+        Directive::Add(add) => apply_add(state, add, context_dir, layout, cache, produced),
         Directive::Workdir(wd) => {
             apply_workdir(state, wd);
             Ok(())
@@ -746,6 +895,7 @@ fn apply_add(
     context_dir: &Path,
     layout: &ImageLayout,
     cache: &StepCache,
+    produced: &BTreeMap<String, String>,
 ) -> Result<(), EngineBuildError> {
     // Reject URL sources for #76; they land in a follow-up.
     let src_path_str = match &add.source {
@@ -753,6 +903,24 @@ fn apply_add(
         AddSource::Url(_) => return Err(EngineBuildError::AddUrlNotSupported),
     };
     let dst = add.destination.value.as_str().to_string();
+
+    // Dispatch on whether this is a cross-stage `ADD --from=<stage>`
+    // or a regular local-context ADD. Cross-stage sources resolve
+    // against the producing stage's rootfs (which we materialise from
+    // its OCI image in the layout); local sources resolve against
+    // `context_dir`.
+    if let Some(from) = add.from.as_ref() {
+        return apply_add_from_stage(
+            state,
+            &src_path_str,
+            &dst,
+            from.value.as_str(),
+            layout,
+            cache,
+            produced,
+        );
+    }
+
     let history_line = format!("ADD {src_path_str} {dst}");
 
     // Resolve source relative to context_dir.
@@ -814,6 +982,121 @@ fn apply_add(
         },
     )?;
     Ok(())
+}
+
+/// Handle `ADD --from=<stage> /src /dst`. Materialise the producing
+/// stage's rootfs (from its in-layout OCI image), copy the requested
+/// path out of it into a fresh upper-dir, and package as a layer.
+///
+/// Cache key folds in the producing stage's manifest digest plus the
+/// requested source path inside it — so changes to the upstream stage
+/// invalidate downstream consumers naturally.
+fn apply_add_from_stage(
+    state: &mut BuildState,
+    src_path_str: &str,
+    dst: &str,
+    from_stage: &str,
+    layout: &ImageLayout,
+    cache: &StepCache,
+    produced: &BTreeMap<String, String>,
+) -> Result<(), EngineBuildError> {
+    let history_line = format!("ADD --from={from_stage} {src_path_str} {dst}");
+
+    let producer_ref =
+        produced
+            .get(from_stage)
+            .ok_or_else(|| EngineBuildError::AddFromUnknownStage {
+                stage: from_stage.to_string(),
+            })?;
+
+    let producer_manifest_digest = layout
+        .lookup_ref(producer_ref)?
+        .ok_or_else(|| RegistryError::NotFound(producer_ref.clone()))?
+        .digest;
+
+    // Cache lookup keyed on the producer's manifest digest plus the
+    // src path inside it. A no-change rebuild reuses the existing
+    // layer blob.
+    let parent = parent_state_hash(state);
+    let key = cross_stage_add_cache_key(&parent, &producer_manifest_digest, src_path_str, dst);
+    if let Some(entry) = cache.lookup(&key)
+        && let Some(reused) = layer_from_cache(layout, &entry)?
+    {
+        info!("engine build: ADD --from cache hit (skipping copy)");
+        state.adopt_cached_layer(reused, entry.history_line);
+        return Ok(());
+    }
+
+    // Materialise the producer's rootfs in a tempdir so we can copy
+    // the requested path out of it. Bundle::from_image handles the
+    // OCI layer unpacking (with whiteouts). The Bundle's TempDir
+    // cleans up when we drop it at end of scope.
+    let bundle_opts = BundleOptions {
+        hostname: "umf-build-xref".to_string(),
+        rootless: false,
+        host_uid: 0,
+        host_gid: 0,
+    };
+    let producer_bundle = Bundle::from_image(layout, producer_ref, &bundle_opts)?;
+
+    // The producer's rootfs is at `producer_bundle.rootfs()`. Resolve
+    // `src_path_str` relative to it.
+    let src_rel = src_path_str.trim_start_matches('/');
+    let src_abs = producer_bundle.rootfs().join(src_rel);
+    if !src_abs.exists() {
+        return Err(EngineBuildError::AddSourceNotFound {
+            path: src_path_str.to_string(),
+            context: format!("stage `{from_stage}` rootfs"),
+        });
+    }
+
+    // Build the consumer's upper-dir.
+    let upper_holder = TempDir::new()?;
+    let upper_root = upper_holder.path().join("upper");
+    std::fs::create_dir_all(&upper_root)?;
+    let dst_inside = compute_add_destination(dst, &src_abs);
+    let dst_in_upper = path_within_upper(&upper_root, &dst_inside);
+    if let Some(parent) = dst_in_upper.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if src_abs.is_dir() {
+        copy_dir_recursive(&src_abs, &dst_in_upper)?;
+    } else {
+        std::fs::copy(&src_abs, &dst_in_upper)?;
+    }
+
+    let persisted = PersistedUpper::from_owned_tempdir(upper_holder, upper_root);
+    let layer = state.push_new_layer(persisted, history_line.clone())?;
+    cache.store(
+        &key,
+        &CachedStep {
+            blob_digest: sha256_digest(&layer.data),
+            diff_id: layer.diff_id.clone(),
+            media_type: layer.media_type.clone(),
+            history_line,
+        },
+    )?;
+    Ok(())
+}
+
+/// Cache key for `ADD --from=<stage>`. Uses the producer's manifest
+/// digest so any change upstream busts the cache.
+fn cross_stage_add_cache_key(
+    parent: &str,
+    producer_manifest_digest: &str,
+    src_path: &str,
+    dst: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ADD-FROM\n");
+    hasher.update(parent.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(producer_manifest_digest.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(src_path.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(dst.as_bytes());
+    hex::encode(hasher.finalize())
 }
 
 fn apply_workdir(state: &mut BuildState, wd: &Workdir) {
@@ -909,6 +1192,13 @@ fn apply_entrypoint(state: &mut BuildState, init: &EntrypointInit) -> Result<(),
 /// repository-canonicalized) form under which the pull was recorded —
 /// callers should use *that* form when looking the ref up in the layout
 /// (which is what the registry client stored).
+///
+/// Skips the network round-trip if the layout already contains the ref —
+/// callers building the same recipe twice (or building a recipe whose
+/// FROM is also in their local layout from a separate build) don't burn
+/// a Docker Hub rate-limit slot on every invocation. The FROM image is
+/// content-addressed by digest; refreshing a moving tag is the caller's
+/// responsibility (`docker pull`/equivalent explicitly).
 async fn pull_into_layout(
     layout: &ImageLayout,
     ref_name: &str,
@@ -916,11 +1206,19 @@ async fn pull_into_layout(
     let reference: Reference = ref_name.parse().map_err(|e: oci_client::ParseError| {
         EngineBuildError::InvalidReference(ref_name.to_string(), e.to_string())
     })?;
+    let canonical = reference.whole();
+    if layout.lookup_ref(&canonical)?.is_some() {
+        debug!(ref_name = %canonical, "FROM image already in layout; skipping pull");
+        return Ok(canonical);
+    }
     let client = RegistryClient::new();
-    let _ = client
-        .pull(&reference, &RegistryAuth::Anonymous, layout)
-        .await?;
-    Ok(reference.whole())
+    // Pick up creds from env / ~/.docker/config.json; fall back to
+    // Anonymous when nothing is configured. Mirrors the docker-dispatch
+    // path's behaviour so a working `docker login` produces the same
+    // effective auth on both engine and docker-dispatch builds.
+    let auth = resolve_auth_for(Some(reference.registry()), &CredentialOverride::default());
+    let _ = client.pull(&reference, &auth, layout).await?;
+    Ok(canonical)
 }
 
 fn resolve_base_image(layout: &ImageLayout, ref_name: &str) -> Result<BaseImage, EngineBuildError> {
@@ -1175,7 +1473,7 @@ mod tests {
     use umf_parser::parse;
 
     #[tokio::test]
-    async fn multi_stage_is_rejected() {
+    async fn build_single_stage_rejects_multi_stage_input() {
         let src = "FROM alpine:3.21\nRUN echo a\n\nFROM scratch\nRUN echo b\n";
         let ast = parse(src).expect("parse");
         let layout_dir = TempDir::new().unwrap();
@@ -1193,6 +1491,87 @@ mod tests {
             matches!(err, EngineBuildError::MultiStageNotSupported),
             "expected MultiStageNotSupported, got {err:?}",
         );
+    }
+
+    #[tokio::test]
+    async fn add_from_unknown_stage_is_rejected() {
+        // ADD --from=builder references nothing.
+        let src = "FROM alpine:3.21\nADD --from=builder /a /b\n";
+        let ast = parse(src).expect("parse");
+        let layout_dir = TempDir::new().unwrap();
+        let layout = ImageLayout::init(layout_dir.path()).unwrap();
+        let err = build(
+            &layout,
+            std::path::Path::new("."),
+            &ast,
+            "example.invalid/x:1",
+            &EngineBuildOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            EngineBuildError::AddFromUnknownStage { stage } => {
+                assert_eq!(stage, "builder");
+            }
+            other => panic!("expected AddFromUnknownStage, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn add_from_forward_reference_is_rejected() {
+        // Stage 1 (unnamed) references "builder" — which is declared LATER
+        // as the second stage. Should error before any execution.
+        let src = "\
+FROM alpine:3.21
+ADD --from=builder /work/output /usr/local/bin/app
+
+FROM debian:bookworm AS builder
+RUN make
+";
+        let ast = parse(src).expect("parse");
+        let layout_dir = TempDir::new().unwrap();
+        let layout = ImageLayout::init(layout_dir.path()).unwrap();
+        let err = build(
+            &layout,
+            std::path::Path::new("."),
+            &ast,
+            "example.invalid/x:1",
+            &EngineBuildOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            EngineBuildError::AddFromForwardReference { stage } => {
+                assert_eq!(stage, "builder");
+            }
+            other => panic!("expected AddFromForwardReference, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn add_from_self_reference_is_rejected() {
+        let src = "\
+FROM debian:bookworm AS builder
+ADD --from=builder /work/output /usr/local/bin/app
+";
+        let ast = parse(src).expect("parse");
+        let layout_dir = TempDir::new().unwrap();
+        let layout = ImageLayout::init(layout_dir.path()).unwrap();
+        let err = build(
+            &layout,
+            std::path::Path::new("."),
+            &ast,
+            "example.invalid/x:1",
+            &EngineBuildOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        match err {
+            EngineBuildError::AddFromSelf { stage } => {
+                assert_eq!(stage, "builder");
+            }
+            other => panic!("expected AddFromSelf, got {other:?}"),
+        }
     }
 
     #[tokio::test]
