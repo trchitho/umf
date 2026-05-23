@@ -26,6 +26,7 @@ use thiserror::Error;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use umf_builder::disk::{DiskBuildError, DiskBuildOptions, build_vm};
+use umf_builder::engine_build::{EngineBuildError, EngineBuildOptions, build_single_stage};
 use umf_builder::host_requirements::{
     DetectedRuntimes, KvmStatus, MissingRuntimeError, compute_requirements, detect_all,
     detect_all_for, verify_requirements, verify_requirements_for,
@@ -75,6 +76,14 @@ enum Command {
     Build {
         /// Path to a `.umf` source file.
         path: PathBuf,
+        /// Container target: build backend. `docker` (default) shells out
+        /// to `docker build`; `umf` uses the UMF-native engine. The
+        /// engine path is gated for now — it currently supports
+        /// single-stage container recipes only (multi-stage and the
+        /// UMF-specific directives land in later issues). The flag will
+        /// be removed once #79 cuts docker dispatch entirely.
+        #[arg(long, value_enum, default_value_t = BuildEngine::Docker)]
+        engine: BuildEngine,
         /// Container target: reference under which the built image is
         /// registered (e.g. `registry.example.com/repo:tag`). Required for
         /// container builds. The same value is used as the runtime image tag,
@@ -182,6 +191,24 @@ enum ParseFormat {
     Debug,
 }
 
+/// Container build backend selector.
+///
+/// Default is the docker-dispatch path (`docker build` + import into the
+/// OCI layout). `umf` selects the UMF-native engine — an internal flag
+/// while #76/#77/#78 close the parity gap; once issue #79 lands the
+/// engine becomes unconditional and this flag goes away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Default)]
+enum BuildEngine {
+    /// Translate the AST to a Dockerfile and shell out to `docker build`.
+    #[default]
+    Docker,
+    /// UMF-native build engine — bundle prep + libcontainer + overlay
+    /// in-process, no docker dispatch. Requires kernel overlayfs +
+    /// `CAP_SYS_ADMIN` in this revision (see issue #84 for the rootless
+    /// follow-up).
+    Umf,
+}
+
 fn main() -> ExitCode {
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
@@ -192,6 +219,7 @@ fn main() -> ExitCode {
         Command::Parse { path, format } => run_parse(&path, format),
         Command::Build {
             path,
+            engine,
             tag,
             platform,
             secret,
@@ -212,6 +240,7 @@ fn main() -> ExitCode {
             staging_keep,
         } => match run_build(BuildArgs {
             path: &path,
+            engine,
             tag: tag.as_deref(),
             platform,
             secret_specs: &secret,
@@ -431,6 +460,8 @@ enum CliBuildError {
     Runner(#[from] RunnerError),
     #[error("build (container): {0}")]
     Build(#[from] BuildError),
+    #[error("build (engine): {0}")]
+    EngineBuild(#[from] EngineBuildError),
     #[error("build (vm): {0}")]
     Disk(#[from] DiskBuildError),
     #[error("I/O: {0}")]
@@ -441,6 +472,7 @@ enum CliBuildError {
 /// many-argument function signature.
 struct BuildArgs<'a> {
     path: &'a Path,
+    engine: BuildEngine,
     tag: Option<&'a str>,
     platform: Option<String>,
     secret_specs: &'a [String],
@@ -559,23 +591,41 @@ fn run_container_build(
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let runner = ContainerRunner::detect()?;
-    info!(runtime = runner.name(), binary = %runner.binary().display(), "runtime detected");
+    // Engine selection: --engine=umf routes through the UMF-native
+    // build engine (no docker). --engine=docker (default) shells out
+    // to `docker build` as before.
+    let entry = match args.engine {
+        BuildEngine::Umf => {
+            info!(engine = "umf", "engine-native container build");
+            let engine_options = EngineBuildOptions::default();
+            rt.block_on(build_single_stage(
+                layout,
+                &context_dir,
+                ast,
+                tag,
+                &engine_options,
+            ))?
+        }
+        BuildEngine::Docker => {
+            let runner = ContainerRunner::detect()?;
+            info!(runtime = runner.name(), binary = %runner.binary().display(), "runtime detected");
 
-    let options = BuilderOptions {
-        secrets,
-        platform: args.platform.clone(),
-        keep_runtime_tag: true,
+            let options = BuilderOptions {
+                secrets,
+                platform: args.platform.clone(),
+                keep_runtime_tag: true,
+            };
+
+            rt.block_on(build_multi_stage(
+                &runner,
+                layout,
+                &context_dir,
+                ast,
+                tag,
+                &options,
+            ))?
+        }
     };
-
-    let entry = rt.block_on(build_multi_stage(
-        &runner,
-        layout,
-        &context_dir,
-        ast,
-        tag,
-        &options,
-    ))?;
     info!(
         manifest = %entry.digest,
         size = entry.size,

@@ -9,22 +9,20 @@
 //!
 //! 1. Network access to pull `alpine:3.21` from Docker Hub (the umf-oci
 //!    registry client does the pull).
-//! 2. Kernel overlayfs + `CAP_SYS_ADMIN` for the mount. In this revision
-//!    that means root or a setuid umf-engine binary. Rootless support
-//!    needs fuse-overlayfs (follow-up issue).
+//! 2. Kernel overlayfs + `CAP_SYS_ADMIN` for the overlay mount. In this
+//!    revision that means root or a setuid umf-engine binary; rootless
+//!    overlay needs fuse-overlayfs (issue #84).
 //!
 //! When the env var isn't set, the test prints a one-line "skipping"
 //! note and returns. When it is set but the requirements aren't met,
-//! the test fails with a clear diagnostic so the operator can fix the
-//! environment.
+//! the test fails with a clear diagnostic.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
-
-use std::path::PathBuf;
 
 use tempfile::TempDir;
 use umf_engine::backends::LibcontainerRuntime;
 use umf_engine::bundle::{Bundle, BundleOptions};
+use umf_engine::overlay::Overlay;
 use umf_engine::runtime::{ContainerRuntime, RunSpec};
 use umf_oci::registry::{ImageLayout, Reference, RegistryAuth, RegistryClient};
 
@@ -66,7 +64,15 @@ async fn alpine_echo_lands_in_upper_dir() {
     };
     let mut bundle = Bundle::from_image(&layout, ref_name, &opts).expect("bundle prep");
 
-    // 3. Run `/bin/sh -c 'echo hi > /out'` via libcontainer.
+    // 3. Mount overlay over the bundle's rootfs; the upper-dir captures
+    //    the diff. The engine itself doesn't care about overlays — this
+    //    is the caller's responsibility under the post-#76 contract.
+    let overlay = Overlay::mount(&[bundle.rootfs()]).expect("overlay mount");
+    bundle
+        .set_root_path(overlay.merged())
+        .expect("redirect bundle rootfs");
+
+    // 4. Run `/bin/sh -c 'echo hi > /out'` via libcontainer.
     let state_root = TempDir::new().expect("state-root tempdir");
     let runtime = LibcontainerRuntime::new(state_root.path()).expect("runtime ctor");
     let spec = RunSpec {
@@ -88,13 +94,15 @@ async fn alpine_echo_lands_in_upper_dir() {
         outcome.exit_code,
     );
 
-    // 4. Confirm /out is captured in the upper-dir.
-    let upper_dir: PathBuf = outcome.upper_dir.expect("upper-dir should be captured");
+    // 5. Persist the upper-dir before the overlay is dropped, then
+    //    confirm /out is captured.
+    let upper = overlay.persist_upper().expect("persist upper");
+    let upper_dir: &std::path::Path = upper.path();
     let written = std::fs::read_to_string(upper_dir.join("out")).unwrap_or_else(|e| {
         panic!(
             "expected /out in upper-dir {upper_dir:?}; got error: {e}. \
             Upper-dir contents:\n{:#?}",
-            std::fs::read_dir(&upper_dir)
+            std::fs::read_dir(upper_dir)
                 .ok()
                 .map(|rd| rd.flatten().map(|e| e.path()).collect::<Vec<_>>())
         );

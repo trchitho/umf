@@ -1,13 +1,22 @@
 //! [`ContainerRuntime`] trait — the seam between bundle prep and the
 //! underlying OCI runtime (youki/`libcontainer`, runc shell-out, …).
 //!
-//! Backends own one job: given a prepared OCI bundle (rootfs + config.json),
-//! execute the bundle's `process.args` to completion, return the exit
-//! status plus the captured stdout/stderr. Bundle creation, overlay setup,
-//! and upper-dir capture are the *caller's* concerns — those live in
-//! [`crate::bundle`] (prep) and the upcoming overlay module (snapshot).
-
-use std::path::PathBuf;
+//! Backends own one job: given a prepared OCI bundle (rootfs +
+//! config.json), execute the bundle's `process.args` to completion,
+//! return the exit status plus the captured stdout/stderr. **Bundle
+//! creation, overlay setup, and upper-dir capture are the caller's
+//! responsibility** — bundle prep is in [`crate::bundle`], overlay
+//! setup is in [`crate::overlay`]. The runtime backend doesn't know or
+//! care whether the bundle's rootfs is a flat directory or a mounted
+//! overlay's merged view; from its perspective it's just a path.
+//!
+//! The caller flow for a single build step:
+//!
+//! 1. Construct (or re-use) a [`Bundle`] with its `root.path` pointing
+//!    at the rootfs the container should see.
+//! 2. Call `runtime.run(&mut bundle, &spec)`.
+//! 3. If the rootfs was an overlay, persist its upper-dir after the
+//!    run completes — that's the captured layer diff.
 
 use crate::bundle::Bundle;
 use crate::error::EngineError;
@@ -64,10 +73,6 @@ pub struct RunOutcome {
     pub stdout: Vec<u8>,
     /// Captured stderr bytes. Empty if the backend didn't capture.
     pub stderr: Vec<u8>,
-    /// Upper-dir directory the overlay produced. The caller packages this
-    /// into a layer; the engine doesn't compress it. `None` if no
-    /// overlay was requested (e.g. read-only smoke tests).
-    pub upper_dir: Option<PathBuf>,
 }
 
 impl RunOutcome {

@@ -12,6 +12,7 @@
 //! `umf-parser` — the AST is the shared interface between the two.
 
 pub mod disk;
+pub mod engine_build;
 pub mod filesystem;
 pub mod host_requirements;
 pub mod initrd;

@@ -55,18 +55,31 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    /// Mount an overlayfs with `lower` as the read-only lower layer.
+    /// Mount an overlayfs with `lowers` as the read-only layer stack.
     ///
-    /// Creates a fresh tempdir holding `upper/`, `work/`, and
-    /// `merged/`, then issues a `mount -t overlay`. The caller points
-    /// the container's spec at [`Self::merged`] before running.
+    /// `lowers` is ordered **top → bottom** (first entry takes precedence
+    /// over later ones). For a single-lower mount, pass a slice of length 1.
+    /// For stacked builds (one lower per RUN-step diff plus a base
+    /// rootfs at the bottom), pass them in that order.
+    ///
+    /// Creates a fresh tempdir holding `upper/`, `work/`, and `merged/`,
+    /// then issues `mount -t overlay`. The caller points the container's
+    /// spec at [`Self::merged`] before running.
     ///
     /// # Errors
-    /// Filesystem or mount syscall failure. The most common failure on
-    /// a developer machine is "operation not permitted" — kernel
-    /// overlayfs requires `CAP_SYS_ADMIN`. Rootless setups need
-    /// fuse-overlayfs or a wrapping user namespace.
-    pub fn mount(lower: &Path) -> Result<Self, EngineError> {
+    /// - `lowers` is empty (overlayfs requires at least one lowerdir).
+    /// - Filesystem or mount syscall failure. The most common failure on a
+    ///   developer machine is "operation not permitted" — kernel overlayfs
+    ///   requires `CAP_SYS_ADMIN`. Rootless setups need fuse-overlayfs or
+    ///   a wrapping user namespace.
+    pub fn mount(lowers: &[&Path]) -> Result<Self, EngineError> {
+        if lowers.is_empty() {
+            return Err(EngineError::runtime(
+                "Overlay::mount requires at least one lower directory",
+                None,
+            ));
+        }
+
         let tempdir = TempDir::new()?;
         let upper = tempdir.path().join("upper");
         let work = tempdir.path().join("work");
@@ -75,9 +88,16 @@ impl Overlay {
         std::fs::create_dir_all(&work)?;
         std::fs::create_dir_all(&merged)?;
 
+        // Build the lowerdir string. Overlayfs uses `:` as the separator;
+        // we don't quote (paths with `:` would break, but no recipe-emitted
+        // path should contain one — and we'd notice immediately).
+        let lowerdir = lowers
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
         let options = format!(
-            "lowerdir={},upperdir={},workdir={}",
-            lower.display(),
+            "lowerdir={lowerdir},upperdir={},workdir={}",
             upper.display(),
             work.display(),
         );
@@ -91,10 +111,9 @@ impl Overlay {
         .map_err(|e| {
             EngineError::runtime(
                 format!(
-                    "overlayfs mount failed (lower={}, upper={}, work={}, merged={}): {}. \
+                    "overlayfs mount failed (lowers=[{lowerdir}], upper={}, work={}, merged={}): {}. \
                     Kernel overlayfs needs CAP_SYS_ADMIN. \
                     Rootless overlay support is a follow-up to issue #75.",
-                    lower.display(),
                     upper.display(),
                     work.display(),
                     merged.display(),
@@ -144,22 +163,28 @@ impl Overlay {
         Ok(())
     }
 
-    /// Unmount + move the upper-dir out of the staging tempdir so the
-    /// captured diff outlives this `Overlay`. The returned path is
-    /// usable until the caller decides to delete it.
+    /// Unmount the overlay and move the upper-dir into a caller-owned
+    /// tempdir, returning a [`PersistedUpper`] guard.
+    ///
+    /// The captured diff outlives this `Overlay` (which is consumed) and
+    /// stays on disk until the returned [`PersistedUpper`] is dropped.
+    /// Use this when the upper-dir needs to be retained for layer
+    /// packaging or for stacking under future overlays.
     ///
     /// # Errors
     /// Surfaces unmount and rename failures.
-    pub fn persist_upper(mut self) -> Result<PathBuf, EngineError> {
+    pub fn persist_upper(mut self) -> Result<PersistedUpper, EngineError> {
         self.unmount()?;
-        // Move upper/ out of the tempdir so the TempDir drop doesn't take
-        // it with it.
-        let persisted = TempDir::new()?.keep();
-        let dest = persisted.join("upper");
-        std::fs::rename(&self.upper, &dest)?;
-        // Drop the tempdir explicitly now — we've extracted what we need.
+        let persist = TempDir::new()?;
+        let dst = persist.path().join("upper");
+        std::fs::rename(&self.upper, &dst)?;
+        // We've extracted the upper; let the staging tempdir drop normally
+        // (it now only contains the work/ + merged/ directories).
         self.tempdir = None;
-        Ok(dest)
+        Ok(PersistedUpper {
+            _tempdir: persist,
+            path: dst,
+        })
     }
 
     /// Borrow the work-dir path (overlayfs scratch). Exposed mostly for
@@ -176,6 +201,47 @@ impl Drop for Overlay {
         // a leftover mount is the kernel's problem (it cleans up when
         // the last fd closes).
         let _ = self.unmount();
+    }
+}
+
+/// A captured overlayfs upper-dir, owned by a tempdir whose lifetime is
+/// tied to this wrapper.
+///
+/// Returned by [`Overlay::persist_upper`]; drop it to delete the upper
+/// from disk. Use [`Self::path`] to get the directory's path (e.g. to
+/// pack it as a layer or stack it as a lower under future overlays).
+#[derive(Debug)]
+pub struct PersistedUpper {
+    /// Drop guard. The captured upper-dir lives at `_tempdir/upper/`.
+    _tempdir: TempDir,
+    /// Absolute path to the captured upper directory.
+    path: PathBuf,
+}
+
+impl PersistedUpper {
+    /// Path to the captured upper directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Wrap a caller-owned tempdir + directory path into a
+    /// `PersistedUpper`-shaped guard.
+    ///
+    /// Used by build orchestrators that synthesise an upper-dir
+    /// out-of-band (e.g. for `ADD` steps, which copy files directly
+    /// into a fresh directory rather than capturing the diff of a
+    /// container run) and want it to integrate with the rest of the
+    /// upper-dir plumbing.
+    ///
+    /// The caller is responsible for guaranteeing that `path` lives
+    /// under `tempdir` — drop semantics rely on it.
+    #[must_use]
+    pub fn from_owned_tempdir(tempdir: TempDir, path: PathBuf) -> Self {
+        Self {
+            _tempdir: tempdir,
+            path,
+        }
     }
 }
 
@@ -202,7 +268,7 @@ mod tests {
         let lower = TempDir::new().expect("lower tempdir");
         fs::write(lower.path().join("hello"), b"lower\n").expect("write lower");
 
-        let overlay = Overlay::mount(lower.path()).expect("overlay mount");
+        let overlay = Overlay::mount(&[lower.path()]).expect("overlay mount");
         // Merged should see the lower file.
         assert_eq!(
             fs::read(overlay.merged().join("hello")).expect("read merged"),
@@ -213,7 +279,7 @@ mod tests {
         fs::write(overlay.merged().join("new"), b"upper\n").expect("write merged");
         let persisted = overlay.persist_upper().expect("persist upper");
         assert_eq!(
-            fs::read(persisted.join("new")).expect("read upper"),
+            fs::read(persisted.path().join("new")).expect("read upper"),
             b"upper\n"
         );
     }

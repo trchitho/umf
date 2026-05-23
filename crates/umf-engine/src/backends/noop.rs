@@ -30,7 +30,6 @@ impl ContainerRuntime for NoopRuntime {
             exit_code: Some(0),
             stdout: Vec::new(),
             stderr: Vec::new(),
-            upper_dir: None,
         })
     }
 }

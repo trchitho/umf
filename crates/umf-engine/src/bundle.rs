@@ -241,6 +241,33 @@ impl Bundle {
         fs::write(config_path, bytes)?;
         Ok(())
     }
+
+    /// Override the runtime spec's `root.path` to point at `path` instead
+    /// of the bundle's own unpacked rootfs.
+    ///
+    /// Used when the caller wraps the rootfs in an overlay (or any other
+    /// stacking layer) before handing the bundle to a runtime backend.
+    /// Callers should follow this with [`Self::write_spec`] to flush the
+    /// change before the runtime reads `config.json`.
+    ///
+    /// # Errors
+    /// `RootBuilder` rejects the path (should not happen with any valid
+    /// path; surfaced for safety).
+    pub fn set_root_path(&mut self, path: &Path) -> Result<(), EngineError> {
+        use oci_spec::runtime::RootBuilder;
+        let root = RootBuilder::default()
+            .path(path.to_path_buf())
+            .readonly(false)
+            .build()
+            .map_err(|e| {
+                EngineError::runtime(
+                    format!("RootBuilder rejected `{}`: {e}", path.display()),
+                    None,
+                )
+            })?;
+        self.spec.set_root(Some(root));
+        Ok(())
+    }
 }
 
 // ── Layer unpacking with OCI whiteout support ───────────────────────────────

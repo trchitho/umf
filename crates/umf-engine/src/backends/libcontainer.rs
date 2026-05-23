@@ -1,18 +1,23 @@
 //! Youki-`libcontainer`-backed [`ContainerRuntime`].
 //!
-//! Wraps an OCI bundle in a kernel overlayfs (so RUN-step writes land in
-//! a captured upper-dir), points `libcontainer`'s `ContainerBuilder` at
-//! the bundle, runs the container to completion, and returns the
-//! captured upper-dir to the caller.
+//! Thin wrapper around `libcontainer::container::ContainerBuilder`:
+//! installs the per-RUN-step `RunSpec` mutations onto the bundle's
+//! `config.json`, drives the builder through `as_init → build → start →
+//! waitpid → delete`, and returns the exit status.
 //!
-//! ## Privilege model in this revision
+//! **Out of scope (intentional):** overlay setup, upper-dir capture,
+//! image-config persistence between steps. Those are caller concerns —
+//! see [`crate::overlay::Overlay`] and the per-target lowering code in
+//! `umf-builder` for the orchestration layer.
 //!
-//! Kernel overlayfs needs `CAP_SYS_ADMIN`, so this backend currently
-//! requires root or an explicitly-capability-bearing umf binary on the
-//! host. Rootless support (fuse-overlayfs or a host-side user-namespace
-//! wrapper) is a follow-up — the bundle spec we produce is already
-//! rootless-shaped, the gap is purely about how the overlay gets
-//! mounted.
+//! ## Privilege requirement
+//!
+//! Kernel namespaces + cgroup setup are libcontainer's job; the backend
+//! doesn't request additional capabilities beyond what libcontainer
+//! needs for an unprivileged init. Rootless support depends on the
+//! host having user-namespace setup and (if the caller wraps with
+//! [`crate::overlay::Overlay`]) `CAP_SYS_ADMIN` for the overlay mount,
+//! which is the actual blocker — see #84.
 
 use std::path::PathBuf;
 
@@ -23,7 +28,6 @@ use nix::sys::wait::{WaitStatus, waitpid};
 use crate::backends::noop::apply_run_spec_to_bundle;
 use crate::bundle::Bundle;
 use crate::error::EngineError;
-use crate::overlay::Overlay;
 use crate::runtime::{ContainerRuntime, RunOutcome, RunSpec};
 
 /// libcontainer-backed [`ContainerRuntime`].
@@ -65,20 +69,11 @@ impl LibcontainerRuntime {
 
 impl ContainerRuntime for LibcontainerRuntime {
     fn run(&self, bundle: &mut Bundle, spec: &RunSpec) -> Result<RunOutcome, EngineError> {
-        // 1. Apply per-RUN-step mutations to the spec, then wrap the
-        //    bundle's rootfs in an overlay. The overlay's `merged` dir
-        //    becomes the container's actual rootfs; its `upper` is the
-        //    captured diff we return.
+        // 1. Install the per-RUN-step mutations on the spec and flush to disk.
         apply_run_spec_to_bundle(bundle, spec)?;
-
-        let overlay = Overlay::mount(bundle.rootfs())?;
-        rewrite_root_to_overlay(bundle, overlay.merged())?;
         bundle.write_spec()?;
 
-        // 2. Hand the bundle to libcontainer.
-        //
-        // Map any LibcontainerError → EngineError::Runtime carrying the
-        // original error as `source`.
+        // 2. Drive libcontainer.
         let bundle_path = bundle.path().to_path_buf();
         let container_id = spec.id.clone();
         let state_root = self.state_root.clone();
@@ -99,50 +94,27 @@ impl ContainerRuntime for LibcontainerRuntime {
                 EngineError::runtime(format!("Container build failed: {e}"), Some(Box::new(e)))
             })?;
 
-        // 3. Start the container and wait for its init process to exit.
         container.start().map_err(|e| {
             EngineError::runtime(format!("Container start failed: {e}"), Some(Box::new(e)))
         })?;
 
         let exit_code = wait_for_container_exit(&container)?;
 
-        // 4. Tear down container state.
+        // 3. Tear down container state. Best-effort — we've already
+        //    captured the exit code and the upper-dir is the caller's
+        //    responsibility, so a delete failure is informational.
         let _ = container.delete(true);
-
-        // 5. Snapshot the upper-dir before the overlay drops.
-        let upper_dir = overlay.persist_upper()?;
 
         Ok(RunOutcome {
             exit_code: Some(exit_code),
             stdout: Vec::new(),
             stderr: Vec::new(),
-            upper_dir: Some(upper_dir),
         })
     }
 }
 
-/// Update the bundle's runtime spec to point `root.path` at the overlay's
-/// merged directory. Backends call this after [`Overlay::mount`] so the
-/// container runtime sees the overlay rather than the bare lower layer.
-fn rewrite_root_to_overlay(
-    bundle: &mut Bundle,
-    merged: &std::path::Path,
-) -> Result<(), EngineError> {
-    use oci_spec::runtime::RootBuilder;
-    let spec = bundle.spec_mut();
-    let root = RootBuilder::default()
-        .path(merged.to_path_buf())
-        .readonly(false)
-        .build()
-        .map_err(|e| {
-            EngineError::runtime(format!("RootBuilder rejected merged path: {e}"), None)
-        })?;
-    spec.set_root(Some(root));
-    Ok(())
-}
-
 /// Wait for the container's init process to exit and return its
-/// numeric exit code (or `137` for SIGKILL etc. — best-effort signal
+/// numeric exit code (or `128 + signal` for signal kills — best-effort
 /// translation).
 fn wait_for_container_exit(
     container: &libcontainer::container::Container,
