@@ -118,6 +118,11 @@ qapi = { version = "0.15", features = ["qmp", "async-tokio-all"] }
 # we can regenerate locally via the `xtask regen-ch-client` step
 # (see crates/xtask/) without changing the public dep.
 cloud-hypervisor-client = "0.6"
+# In-process OCI distribution test registry — used by `umf-oci`'s
+# `test-server` feature to spin up a tiny v2 registry inside the
+# test binary, replacing the podman + `registry:2` round-trip tests.
+axum = "0.8"
+uuid = { version = "1", features = ["v4"] }
 # Dev-only — CLI integration tests + builder integration tests.
 assert_cmd = "2"
 insta = { version = "1", features = ["json"] }

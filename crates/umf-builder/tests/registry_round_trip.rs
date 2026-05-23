@@ -1,18 +1,16 @@
-//! Round-trip test: synthesise a minimal OCI image in a local layout, push it
-//! to a `registry:2` container running on a random host port, pull it back into
-//! a fresh layout, and verify the manifest digest survives byte-for-byte.
+//! Round-trip test: synthesise a minimal OCI image in a local layout,
+//! push it to an in-process OCI distribution v2 server (no external
+//! container runtime), pull it back into a fresh layout, and verify
+//! the manifest digest survives byte-for-byte.
 //!
-//! Skipped automatically when no OCI runtime (podman) is available: this is the spec's
-//! defining acceptance criterion for #9, but most contributor laptops and CI
-//! runners do not always have a container runtime at hand. The skip prints a
-//! reason so the omission is visible.
+//! Runs unconditionally — the in-process server is provided by
+//! `umf_oci::test_registry` behind the `test-server` cargo feature
+//! (enabled here via the `umf-oci` dev-dep). No `podman` or `docker`
+//! on the host required.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::collections::BTreeMap;
-use std::process::{Command, Stdio};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
 
 use oci_client::Reference;
 use oci_client::client::{ClientConfig, ClientProtocol};
@@ -22,104 +20,7 @@ use oci_client::manifest::{
 use oci_client::secrets::RegistryAuth;
 use tempfile::tempdir;
 use umf_oci::registry::{ImageLayout, RegistryClient, sha256_digest};
-
-/// Skip the test gracefully when no OCI runtime is usable on the host.
-fn oci_runtime_available() -> bool {
-    Command::new("podman")
-        .arg("info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-/// A `registry:2` container, dropped on scope exit.
-struct LocalRegistry {
-    container_id: String,
-    host_port: u16,
-}
-
-impl LocalRegistry {
-    fn start() -> Self {
-        // Pre-pull the image so the `podman run` below is fast and deterministic.
-        let _ = Command::new("podman")
-            .args(["pull", "registry:2"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
-        let output = Command::new("podman")
-            .args(["run", "-d", "--rm", "-P", "registry:2"])
-            .output()
-            .expect("podman run failed to spawn");
-        assert!(
-            output.status.success(),
-            "podman run failed: {}",
-            String::from_utf8_lossy(&output.stderr),
-        );
-        let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-
-        let host_port = resolve_published_port(&container_id, 5000);
-        let registry = Self {
-            container_id,
-            host_port,
-        };
-        registry.wait_for_ready(Duration::from_secs(15));
-        registry
-    }
-
-    fn endpoint(&self) -> String {
-        format!("localhost:{}", self.host_port)
-    }
-
-    fn wait_for_ready(&self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        let url = format!("http://{}/v2/", self.endpoint());
-        while Instant::now() < deadline {
-            let res = Command::new("curl")
-                .args(["-fsS", "-o", "/dev/null", &url])
-                .status();
-            if matches!(res, Ok(s) if s.success()) {
-                return;
-            }
-            sleep(Duration::from_millis(200));
-        }
-        panic!("registry did not become ready within {timeout:?}");
-    }
-}
-
-impl Drop for LocalRegistry {
-    fn drop(&mut self) {
-        let _ = Command::new("podman")
-            .args(["kill", &self.container_id])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-fn resolve_published_port(container_id: &str, container_port: u16) -> u16 {
-    let out = Command::new("podman")
-        .args(["port", container_id, &format!("{container_port}/tcp")])
-        .output()
-        .expect("podman port failed to spawn");
-    assert!(
-        out.status.success(),
-        "podman port failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    // Output is one or more lines like "0.0.0.0:32768" or "[::]:32768".
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
-        if let Some(port) = line.rsplit(':').next()
-            && let Ok(n) = port.trim().parse::<u16>()
-        {
-            return n;
-        }
-    }
-    panic!("could not parse podman port output: {stdout:?}");
-}
+use umf_oci::test_registry::TestRegistry;
 
 /// Synthesise a tiny OCI image directly in the layout and return its ref entry.
 ///
@@ -195,14 +96,9 @@ fn http_client_for(endpoint: &str) -> RegistryClient {
 }
 
 #[tokio::test]
-async fn synthetic_image_round_trips_through_registry_2() {
-    if !oci_runtime_available() {
-        eprintln!("skipping: no podman runtime found");
-        return;
-    }
-
-    let registry = LocalRegistry::start();
-    let endpoint = registry.endpoint();
+async fn synthetic_image_round_trips_through_in_process_registry() {
+    let registry = TestRegistry::start().await.expect("start test registry");
+    let endpoint = registry.endpoint().to_string();
     let client = http_client_for(&endpoint);
 
     // ── Stage a synthetic image in a source layout ────────────────────────
@@ -248,4 +144,6 @@ async fn synthetic_image_round_trips_through_registry_2() {
     // ── Verify the source layout still resolves the ref ──────────────────
     let src_entry = src.lookup_ref(&local_ref).expect("lookup").expect("found");
     assert_eq!(src_entry.digest, source_manifest_digest);
+
+    registry.shutdown().await;
 }

@@ -9,8 +9,16 @@ homepage.workspace = true
 repository.workspace = true
 description = "UMF OCI primitives — image emission, registry client, on-disk layout cache, build staging."
 
+[features]
+# Enables `umf_oci::test_registry` — an in-process OCI distribution v2
+# server used by round-trip tests to push/pull against a real HTTP
+# endpoint without spinning up a `registry:2` container. Off by
+# default to keep the production dep footprint minimal.
+test-server = ["dep:axum", "dep:uuid"]
+
 [dependencies]
 umf-core = { workspace = true }
+axum = { workspace = true, optional = true }
 bytes = { workspace = true }
 flate2 = { workspace = true }
 hex = { workspace = true }
@@ -24,6 +32,7 @@ tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true, optional = true }
 
 [lints]
 workspace = true

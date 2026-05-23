@@ -1,16 +1,15 @@
-//! End-to-end: build a layer from a directory tree, emit an image via the
-//! producer path (`emit_image`), push it through a local `registry:2`, pull it
-//! back into a fresh layout, and verify the manifest digest survives.
+//! End-to-end: build a layer from a directory tree, emit an image via
+//! the producer path (`emit_image`), push it through an in-process OCI
+//! distribution v2 server, pull it back into a fresh layout, and
+//! verify the manifest digest + UMF labels survive the round trip.
 //!
-//! Skipped automatically when no OCI runtime (podman) is available, same as the
-//! `registry_round_trip` test.
+//! Runs unconditionally — the in-process server is provided by
+//! `umf_oci::test_registry`. No `podman` or `docker` on the host
+//! required.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 use std::fs;
-use std::process::{Command, Stdio};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
 
 use oci_client::Reference;
 use oci_client::client::{ClientConfig, ClientProtocol};
@@ -22,99 +21,7 @@ use umf_core::l0::L0Kind;
 use umf_core::label;
 use umf_oci::image::{ContainerConfig, ImageConfig, LayerSource, emit_image};
 use umf_oci::registry::{ImageLayout, RegistryClient};
-
-fn oci_runtime_available() -> bool {
-    Command::new("podman")
-        .arg("info")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-
-struct LocalRegistry {
-    container_id: String,
-    host_port: u16,
-}
-
-impl LocalRegistry {
-    fn start() -> Self {
-        let _ = Command::new("podman")
-            .args(["pull", "registry:2"])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-
-        let output = Command::new("podman")
-            .args(["run", "-d", "--rm", "-P", "registry:2"])
-            .output()
-            .expect("podman run failed to spawn");
-        assert!(
-            output.status.success(),
-            "podman run failed: {}",
-            String::from_utf8_lossy(&output.stderr),
-        );
-        let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let host_port = resolve_published_port(&container_id, 5000);
-        let registry = Self {
-            container_id,
-            host_port,
-        };
-        registry.wait_for_ready(Duration::from_secs(15));
-        registry
-    }
-
-    fn endpoint(&self) -> String {
-        format!("localhost:{}", self.host_port)
-    }
-
-    fn wait_for_ready(&self, timeout: Duration) {
-        let deadline = Instant::now() + timeout;
-        let url = format!("http://{}/v2/", self.endpoint());
-        while Instant::now() < deadline {
-            let status = Command::new("curl")
-                .args(["-fsS", "-o", "/dev/null", &url])
-                .status();
-            if matches!(status, Ok(s) if s.success()) {
-                return;
-            }
-            sleep(Duration::from_millis(200));
-        }
-        panic!("registry did not become ready within {timeout:?}");
-    }
-}
-
-impl Drop for LocalRegistry {
-    fn drop(&mut self) {
-        let _ = Command::new("podman")
-            .args(["kill", &self.container_id])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-}
-
-fn resolve_published_port(container_id: &str, container_port: u16) -> u16 {
-    let out = Command::new("podman")
-        .args(["port", container_id, &format!("{container_port}/tcp")])
-        .output()
-        .expect("podman port failed to spawn");
-    assert!(
-        out.status.success(),
-        "podman port failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    for line in stdout.lines() {
-        if let Some(port) = line.rsplit(':').next()
-            && let Ok(n) = port.trim().parse::<u16>()
-        {
-            return n;
-        }
-    }
-    panic!("could not parse podman port output: {stdout:?}");
-}
+use umf_oci::test_registry::TestRegistry;
 
 fn http_client_for(endpoint: &str) -> RegistryClient {
     let cfg = ClientConfig {
@@ -141,10 +48,8 @@ fn populate_tree(root: &std::path::Path) {
 
 #[tokio::test]
 async fn emit_then_push_then_pull_preserves_manifest_digest() {
-    if !oci_runtime_available() {
-        eprintln!("skipping: no podman runtime found");
-        return;
-    }
+    let registry = TestRegistry::start().await.expect("start test registry");
+    let endpoint = registry.endpoint().to_string();
 
     // ── Build a layer from a tree ─────────────────────────────────────────
     let tree = tempdir().expect("tree tempdir");
@@ -155,8 +60,6 @@ async fn emit_then_push_then_pull_preserves_manifest_digest() {
     let producer_dir = tempdir().expect("producer tempdir");
     let producer = ImageLayout::init(producer_dir.path()).expect("init producer");
 
-    let registry = LocalRegistry::start();
-    let endpoint = registry.endpoint();
     let ref_name = format!("{endpoint}/umf-it/emit-round-trip:latest");
 
     let cfg = ImageConfig {
@@ -220,4 +123,6 @@ async fn emit_then_push_then_pull_preserves_manifest_digest() {
             .read_blob(&layer.digest)
             .expect("layer blob present");
     }
+
+    registry.shutdown().await;
 }

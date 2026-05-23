@@ -21,7 +21,15 @@
 //! - [`staging`] — temporary directory that accumulates filesystem content
 //!   across a build (rootfs unpack, kernel install, RUN-step diffs, …)
 //!   before it gets packed into a layer or written into a disk image.
+//! - [`test_registry`] (feature `test-server`) — in-process OCI
+//!   distribution v2 server used by round-trip tests. Replaces the
+//!   `registry:2` container the build-time tests used to spin up via
+//!   podman, so the test suite runs unconditionally with no host
+//!   container runtime needed.
 
 pub mod image;
 pub mod registry;
 pub mod staging;
+
+#[cfg(feature = "test-server")]
+pub mod test_registry;

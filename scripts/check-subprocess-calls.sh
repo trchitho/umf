@@ -21,18 +21,9 @@ report() {
 # OCI container runtime is linked-in via libcontainer (umf-engine);
 # the VMM control surfaces are `umf-vmm` backends. None of these
 # binaries should ever be invoked from our source.
-#
-# Temporary allowlist: the two round-trip tests that boot a
-# `registry:2` container via podman are scheduled for removal once
-# #100 (in-process OCI distribution test registry) lands; their
-# podman use is the prod-shaped OCI-interop verification that will
-# move to the in-process server. The allowlist below is removed
-# when #100 closes.
 forbidden_runtimes=$(
     grep -rEn --include='*.rs' 'Command::new\("(runc|crun|youki|docker|podman)"\)' \
-        crates/ src/ tests/ 2>/dev/null \
-        | grep -v -E '^(crates/umf-builder/tests/image_emit_round_trip\.rs|crates/umf-builder/tests/registry_round_trip\.rs):' \
-        || true
+        crates/ src/ tests/ 2>/dev/null || true
 )
 report "$forbidden_runtimes" "forbidden runtime invocation"
 
