@@ -12,6 +12,7 @@ description = "UMF source → AST parser."
 [dependencies]
 umf-core = { workspace = true }
 ariadne = { workspace = true }
+tracing = { workspace = true }
 
 [lints]
 workspace = true

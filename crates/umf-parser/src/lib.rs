@@ -33,6 +33,7 @@ use diagnostics::Diagnostic;
 /// Returns a non-empty `Vec<Diagnostic>` when the source contains any lexical,
 /// grammatical, or semantic errors. Render each one with
 /// [`diagnostics::report`].
+#[tracing::instrument(level = "info", name = "umf.parse", skip(source), fields(source.bytes = source.len()))]
 pub fn parse(source: &str) -> Result<Ast, Vec<Diagnostic>> {
     let (tokens, mut diagnostics) = lexer::tokenize(source);
     match grammar::parse(source, tokens) {

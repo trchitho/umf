@@ -93,6 +93,12 @@ impl RegistryClient {
     /// resolved manifest is an index, every child manifest and its transitively
     /// referenced blobs are pulled as well — the caller can select a platform
     /// later, against the cached layout, without further network access.
+    #[tracing::instrument(
+        level = "info",
+        name = "umf.oci.pull",
+        skip(self, auth, layout),
+        fields(reference = %reference)
+    )]
     pub async fn pull(
         &self,
         reference: &Reference,
@@ -113,6 +119,12 @@ impl RegistryClient {
     /// blob tree is pushed first, then the child manifest itself, and finally
     /// the index. The manifest is uploaded as its original on-disk bytes, so
     /// its digest is preserved.
+    #[tracing::instrument(
+        level = "info",
+        name = "umf.oci.push",
+        skip(self, layout, auth),
+        fields(reference = %reference, ref_name = %ref_name)
+    )]
     pub async fn push(
         &self,
         reference: &Reference,

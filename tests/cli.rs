@@ -52,6 +52,79 @@ fn help_prints_subcommands() {
 }
 
 #[test]
+fn help_lists_global_trace_flags() {
+    umf()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(contains("--trace-format"))
+        .stdout(contains("--trace-output"))
+        .stdout(contains("--trace-level"));
+}
+
+#[test]
+fn trace_format_json_emits_structured_spans_on_stderr() {
+    // Run any subcommand that exercises an instrumented phase. `parse`
+    // is the simplest — it hits `umf.parse` via `umf_parser::parse`.
+    let out = umf()
+        .args([
+            "--trace-format=json",
+            "parse",
+            fixture("minimal.umf").to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let text = String::from_utf8(out).expect("stderr utf8");
+
+    // Each non-empty stderr line must be valid JSON.
+    let mut saw_umf_parse = false;
+    for line in text.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let parsed: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| {
+            panic!("non-JSON line in --trace-format=json output: {line:?} — {e}")
+        });
+        if parsed
+            .get("span")
+            .and_then(|s| s.get("name"))
+            .and_then(|n| n.as_str())
+            == Some("umf.parse")
+        {
+            saw_umf_parse = true;
+        }
+    }
+    assert!(
+        saw_umf_parse,
+        "expected at least one span named `umf.parse` in stderr — got: {text}",
+    );
+}
+
+#[test]
+fn trace_format_text_is_default_unchanged() {
+    // Without the flag, output shape stays text. `umf parse` should not
+    // litter stderr with structured span JSON — i.e. no `{"timestamp":`
+    // prefix on any stderr line.
+    let out = umf()
+        .args(["parse", fixture("minimal.umf").to_str().unwrap()])
+        .assert()
+        .success()
+        .get_output()
+        .stderr
+        .clone();
+    let text = String::from_utf8(out).expect("stderr utf8");
+    for line in text.lines() {
+        assert!(
+            !line.starts_with(r#"{"timestamp""#),
+            "default format leaked JSON span event: {line:?}",
+        );
+    }
+}
+
+#[test]
 fn run_help_lists_container_flags() {
     umf()
         .args(["run", "--help"])

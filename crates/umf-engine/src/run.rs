@@ -115,6 +115,16 @@ pub struct RunResult {
 /// # Errors
 /// Any [`EngineError`] from bundle prep, spec construction, or the
 /// libcontainer driver.
+#[tracing::instrument(
+        level = "info",
+        name = "umf.engine.run_image",
+    skip(layout, options),
+    fields(
+        ref_name = %ref_name,
+        interactive = options.interactive,
+        keep_bundle = options.keep_bundle,
+    )
+)]
 pub fn run_image(
     layout: &ImageLayout,
     ref_name: &str,

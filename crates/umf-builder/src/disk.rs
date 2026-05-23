@@ -373,6 +373,12 @@ pub struct DiskBuildOutput {
 ///
 /// On success the disk file at `disk_path` is overwritten with a new sparse
 /// image of the configured size; a [`DiskBuildOutput`] describes the layout.
+#[tracing::instrument(
+        level = "info",
+        name = "umf.build.vm",
+    skip(ast, layout, registry, options),
+    fields(disk = %disk_path.display())
+)]
 pub async fn build_vm(
     ast: &Ast,
     layout: &ImageLayout,

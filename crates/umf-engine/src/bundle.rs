@@ -114,6 +114,15 @@ impl Bundle {
     /// - [`EngineError::UnsupportedLayerMediaType`] for layer
     ///   media-types we don't know how to unpack.
     /// - [`EngineError::Io`] for filesystem errors during the unpack.
+    #[tracing::instrument(
+        level = "info",
+        name = "umf.engine.bundle.prepare",
+        skip(layout, options),
+        fields(
+            ref_name = %ref_name,
+            rootless = options.rootless,
+        )
+    )]
     pub fn from_image(
         layout: &ImageLayout,
         ref_name: &str,

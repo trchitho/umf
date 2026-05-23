@@ -128,10 +128,14 @@ fn run_state_to_vm_status(state: RunState) -> VmStatus {
 
 #[async_trait]
 impl VmRuntime for QemuRuntime {
+    #[tracing::instrument(level = "info",
+        name = "umf.vmm.qemu.create", skip(self, spec), fields(binary = %self.binary))]
     async fn create(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
         spawn::spawn_qemu(&self.binary, spec).await
     }
 
+    #[tracing::instrument(level = "info",
+        name = "umf.vmm.qemu.boot", skip(self, vm), fields(id = %vm.id))]
     async fn boot(&self, vm: &mut VmHandle) -> Result<(), VmError> {
         let Some(socket) = vm.control_socket.clone() else {
             debug!(id = %vm.id, "qemu boot: no control channel; nothing to wait for");
@@ -159,6 +163,8 @@ impl VmRuntime for QemuRuntime {
         }
     }
 
+    #[tracing::instrument(level = "info",
+        name = "umf.vmm.qemu.info", skip(self, vm), fields(id = %vm.id))]
     async fn info(&self, vm: &VmHandle) -> Result<VmInfo, VmError> {
         let Some(socket) = vm.control_socket.clone() else {
             return Ok(VmInfo {
@@ -177,6 +183,12 @@ impl VmRuntime for QemuRuntime {
         })
     }
 
+    #[tracing::instrument(
+        level = "info",
+        name = "umf.vmm.qemu.shutdown",
+        skip(self, vm),
+        fields(id = %vm.id, graceful = graceful)
+    )]
     async fn shutdown(&self, vm: &mut VmHandle, graceful: bool) -> Result<(), VmError> {
         let Some(socket) = vm.control_socket.clone() else {
             if let Some(child) = vm.child.as_mut() {
@@ -219,6 +231,8 @@ impl VmRuntime for QemuRuntime {
         Ok(())
     }
 
+    #[tracing::instrument(level = "info",
+        name = "umf.vmm.qemu.wait", skip(self, vm), fields(id = %vm.id))]
     async fn wait(&self, vm: &mut VmHandle) -> Result<Option<i32>, VmError> {
         let Some(mut child) = vm.child.take() else {
             return Ok(None);

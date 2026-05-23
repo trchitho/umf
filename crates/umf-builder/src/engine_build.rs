@@ -333,6 +333,16 @@ fn resolve_secrets(inputs: &[SecretInput]) -> Result<ResolvedSecrets, EngineBuil
 ///   — invalid cross-stage `ADD --from`.
 /// - [`EngineBuildError::MissingSecret`] — RUN referenced a secret id not supplied via `options.secrets`.
 /// - [`EngineBuildError::RunFailed`] — a RUN step exited non-zero.
+#[tracing::instrument(
+        level = "info",
+        name = "umf.engine.build",
+    skip(layout, context_dir, ast, options),
+    fields(
+        final_ref = %final_ref,
+        stages = ast.stages.len(),
+        context = %context_dir.display(),
+    )
+)]
 pub async fn build(
     layout: &ImageLayout,
     context_dir: &Path,
@@ -471,6 +481,12 @@ pub async fn build_single_stage(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(
+        level = "info",
+        name = "umf.engine.build.stage",
+    skip(layout, context_dir, stage, produced, runtime, cache, secrets),
+    fields(stage_ref = %stage_ref, directives = stage.directives.len())
+)]
 async fn build_one_stage(
     layout: &ImageLayout,
     context_dir: &Path,

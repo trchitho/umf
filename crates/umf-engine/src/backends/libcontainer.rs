@@ -68,6 +68,12 @@ impl LibcontainerRuntime {
 }
 
 impl ContainerRuntime for LibcontainerRuntime {
+    #[tracing::instrument(
+        level = "info",
+        name = "umf.engine.run_step",
+        skip(self, bundle, spec),
+        fields(id = %spec.id, argv_len = spec.argv.len())
+    )]
     fn run(&self, bundle: &mut Bundle, spec: &RunSpec) -> Result<RunOutcome, EngineError> {
         // 1. Install the per-RUN-step mutations on the spec and flush to disk.
         apply_run_spec_to_bundle(bundle, spec)?;

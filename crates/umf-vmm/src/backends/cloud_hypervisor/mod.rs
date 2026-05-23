@@ -199,6 +199,8 @@ fn collect_port_forwards(forwards: &[PortForward]) -> Vec<(u16, u16, &'static st
 
 #[async_trait]
 impl VmRuntime for CloudHypervisorRuntime {
+    #[tracing::instrument(level = "info",
+        name = "umf.vmm.ch.create", skip(self, spec), fields(binary = %self.binary))]
     async fn create(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
         let handle = spawn::spawn_cloud_hypervisor(&self.binary, spec).await?;
 
@@ -224,6 +226,8 @@ impl VmRuntime for CloudHypervisorRuntime {
         Ok(handle)
     }
 
+    #[tracing::instrument(level = "info",
+        name = "umf.vmm.ch.boot", skip(self, vm), fields(id = %vm.id))]
     async fn boot(&self, vm: &mut VmHandle) -> Result<(), VmError> {
         let Some(socket) = vm.control_socket.clone() else {
             debug!(id = %vm.id, "cloud-hypervisor boot: no control socket; nothing to wait for");
@@ -254,6 +258,8 @@ impl VmRuntime for CloudHypervisorRuntime {
         }
     }
 
+    #[tracing::instrument(level = "info",
+        name = "umf.vmm.ch.info", skip(self, vm), fields(id = %vm.id))]
     async fn info(&self, vm: &VmHandle) -> Result<VmInfo, VmError> {
         let Some(socket) = vm.control_socket.clone() else {
             return Ok(VmInfo {
@@ -272,6 +278,12 @@ impl VmRuntime for CloudHypervisorRuntime {
         })
     }
 
+    #[tracing::instrument(
+        level = "info",
+        name = "umf.vmm.ch.shutdown",
+        skip(self, vm),
+        fields(id = %vm.id, graceful = graceful)
+    )]
     async fn shutdown(&self, vm: &mut VmHandle, graceful: bool) -> Result<(), VmError> {
         let Some(socket) = vm.control_socket.clone() else {
             if let Some(child) = vm.child.as_mut() {
@@ -319,6 +331,8 @@ impl VmRuntime for CloudHypervisorRuntime {
         Ok(())
     }
 
+    #[tracing::instrument(level = "info",
+        name = "umf.vmm.ch.wait", skip(self, vm), fields(id = %vm.id))]
     async fn wait(&self, vm: &mut VmHandle) -> Result<Option<i32>, VmError> {
         let Some(mut child) = vm.child.take() else {
             return Ok(None);
