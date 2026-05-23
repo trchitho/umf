@@ -164,6 +164,62 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         staging_keep: Option<PathBuf>,
     },
+    /// Execute a previously-built image. The target type is detected from
+    /// the image's `org.imagilux.umf.type` label: container artifacts run
+    /// via the linked-in libcontainer runtime (no host container CLI
+    /// needed); VM / bootc / unikernel artifacts require a backend that
+    /// isn't shipped yet and are rejected with a diagnostic pointing at
+    /// the relevant follow-up issue.
+    Run {
+        /// OCI reference (`registry/repo:tag` or `registry/repo@digest`).
+        /// Looked up in the on-disk layout first; pulled from the
+        /// registry implied by the ref if absent.
+        reference: String,
+        /// Allocate a pseudo-TTY for the container — same shape as
+        /// `podman run -i`. Required when running an interactive shell
+        /// or any program that checks `isatty(0)`.
+        #[arg(short, long)]
+        interactive: bool,
+        /// Set an environment variable inside the container in
+        /// `KEY=VALUE` form. Merged with the image's `Env`; on key
+        /// collision, the CLI value wins. Repeatable.
+        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+        env_overrides: Vec<String>,
+        /// Override the image's `ENTRYPOINT`. Passed verbatim as the
+        /// first argv element; the image's `CMD` is dropped (mirrors
+        /// the standard `--entrypoint` convention).
+        #[arg(long, value_name = "CMD")]
+        entrypoint: Option<String>,
+        /// Preserve the on-disk OCI bundle prepared for this run after
+        /// the container exits. Path is printed to stderr on completion.
+        /// Use for debugging the bundle contents libcontainer saw.
+        #[arg(long)]
+        keep_bundle: bool,
+        /// Override the OCI image-layout directory. Defaults to
+        /// `$XDG_CACHE_HOME/umf/oci-layout` or `~/.cache/umf/oci-layout`.
+        #[arg(long)]
+        layout_dir: Option<PathBuf>,
+        /// Container target: allow plain-HTTP pull (e.g. for a local
+        /// `registry:2` on `localhost:<port>`). Off by default.
+        #[arg(long)]
+        insecure_registry: bool,
+        /// Registry username. When omitted, UMF looks up credentials
+        /// in `UMF_REGISTRY_USERNAME`/`UMF_REGISTRY_PASSWORD` env vars
+        /// and then in `~/.docker/config.json`. Combine with
+        /// `--password-stdin`.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read the registry password from stdin. Use with
+        /// `--username`; ignored otherwise.
+        #[arg(long)]
+        password_stdin: bool,
+        /// Override the image's `CMD` and arguments. Everything after
+        /// the reference (or after a literal `--`) is collected as
+        /// argv after the entrypoint. Use `--` if the args start with
+        /// a dash.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+    },
     /// Inspect a resolved OCI artifact's UMF labels and shape.
     Inspect {
         /// OCI reference (`registry/repo:tag` or `registry/repo@digest`).
@@ -239,6 +295,35 @@ fn main() -> ExitCode {
             staging_keep: staging_keep.as_deref(),
         }) {
             Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Run {
+            reference,
+            interactive,
+            env_overrides,
+            entrypoint,
+            keep_bundle,
+            layout_dir,
+            insecure_registry,
+            username,
+            password_stdin,
+            cmd,
+        } => match run_run(RunArgs {
+            reference: &reference,
+            interactive,
+            env_overrides: &env_overrides,
+            entrypoint: entrypoint.as_deref(),
+            keep_bundle,
+            layout_dir_override: layout_dir.as_deref(),
+            insecure_registry,
+            username: username.as_deref(),
+            password_stdin,
+            cmd: &cmd,
+        }) {
+            Ok(exit_code) => ExitCode::from(u8::try_from(exit_code.clamp(0, 255)).unwrap_or(0)),
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE
@@ -384,7 +469,8 @@ fn print_doctor_report(detected: &DetectedRuntimes) {
     );
     println!(
         "  container runtime: linked-in (umf-engine + libcontainer) \
-         — no external container CLI required",
+         — always available; powers both `umf build` and `umf run` \
+         without any external container CLI",
     );
 }
 
@@ -776,4 +862,180 @@ fn registry_client_for(reference: &Reference, insecure: bool) -> RegistryClient 
         ClientConfig::default()
     };
     RegistryClient::with_config(cfg)
+}
+
+// ── `umf run` ───────────────────────────────────────────────────────────────
+
+/// Errors surfaced by `umf run`. Distinct from [`CliBuildError`] so the
+/// run-path can report its own concerns (image not runnable, container
+/// runtime failure, target mismatch) with target-appropriate diagnostics.
+#[derive(Debug, Error)]
+enum CliRunError {
+    #[error("layout dir: {0}")]
+    LayoutDir(String),
+    #[error("read password from stdin: {0}")]
+    PasswordStdin(std::io::Error),
+    #[error("--password-stdin requires --username")]
+    PasswordStdinWithoutUsername,
+    #[error("invalid OCI reference {reference:?}: {err}")]
+    BadReference {
+        reference: String,
+        err: oci_client::ParseError,
+    },
+    #[error("registry: {0}")]
+    Registry(#[from] umf_oci::registry::RegistryError),
+    #[error("engine: {0}")]
+    Engine(#[from] umf_engine::EngineError),
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(
+        "{reference} is a {kind} artifact — `umf run` only supports container artifacts in \
+         this release. VM / bootc / unikernel target support lands with #106 and #107 \
+         (`--target=vm --vmm=qemu|ch`)."
+    )]
+    NotRunnableTarget { reference: String, kind: String },
+    #[error(
+        "{reference} is a {kind} component artifact (consumed by `FROM` / `ROOTFS` / \
+         `BOOTLOADER` directives in downstream builds); it isn't intended to run \
+         standalone."
+    )]
+    NotRunnableComponent { reference: String, kind: String },
+}
+
+/// Bundled `umf run` flags. Threaded through `run_run` to avoid a
+/// many-argument function signature.
+struct RunArgs<'a> {
+    reference: &'a str,
+    interactive: bool,
+    env_overrides: &'a [String],
+    entrypoint: Option<&'a str>,
+    keep_bundle: bool,
+    layout_dir_override: Option<&'a Path>,
+    insecure_registry: bool,
+    username: Option<&'a str>,
+    password_stdin: bool,
+    cmd: &'a [String],
+}
+
+fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
+    let layout_dir = match args.layout_dir_override {
+        Some(p) => p.to_path_buf(),
+        None => default_layout_dir_for_run()?,
+    };
+    let layout = ImageLayout::init(&layout_dir)?;
+    info!(layout = %layout_dir.display(), "layout ready");
+
+    // Resolve the image: try the layout first; pull from the implied
+    // registry on miss. Pulling is async (oci-client); the rest of the
+    // run path is sync (libcontainer waitpid).
+    let reference: Reference = args
+        .reference
+        .parse()
+        .map_err(|err: oci_client::ParseError| CliRunError::BadReference {
+            reference: args.reference.to_string(),
+            err,
+        })?;
+
+    if umf_builder::introspect::introspect(&layout, args.reference).is_err() {
+        info!(reference = %reference, "image not in layout; pulling");
+        let credentials = run_credential_override(args.username, args.password_stdin)?;
+        let auth = resolve_auth_for(Some(reference.registry()), &credentials);
+        let client = registry_client_for(&reference, args.insecure_registry);
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(client.pull(&reference, &auth, &layout))?;
+    }
+
+    // Now the image is in the layout. Introspect to find the target type.
+    let profile = umf_builder::introspect::introspect(&layout, args.reference)?;
+    dispatch_runnable(args.reference, &profile.kind)?;
+
+    let options = umf_engine::RunOptions {
+        entrypoint_override: args.entrypoint.map(|s| vec![s.to_string()]),
+        cmd_override: if args.cmd.is_empty() {
+            None
+        } else {
+            Some(args.cmd.to_vec())
+        },
+        env_overrides: args.env_overrides.to_vec(),
+        interactive: args.interactive,
+        keep_bundle: args.keep_bundle,
+        ..umf_engine::RunOptions::default()
+    };
+
+    let result = umf_engine::run_image(&layout, args.reference, &options)?;
+    if let Some(path) = result.bundle_path {
+        eprintln!("bundle preserved at: {}", path.display());
+    }
+    Ok(result.exit_code.unwrap_or(1))
+}
+
+/// Reject non-container artifacts up front with a target-aware diagnostic.
+/// Container-shaped kinds (Container, KernelBuildEnv, and the lenient
+/// Unknown bucket) fall through to the engine.
+fn dispatch_runnable(reference: &str, kind: &umf_core::l0::L0Kind) -> Result<(), CliRunError> {
+    use umf_core::l0::{L0Kind, Payload};
+    match kind {
+        L0Kind::Container | L0Kind::KernelBuildEnv | L0Kind::Unknown(_) | L0Kind::Scratch => Ok(()),
+        L0Kind::Vm => Err(CliRunError::NotRunnableTarget {
+            reference: reference.to_string(),
+            kind: "VM".into(),
+        }),
+        L0Kind::Bootc => Err(CliRunError::NotRunnableTarget {
+            reference: reference.to_string(),
+            kind: "bootc".into(),
+        }),
+        L0Kind::Unikernel => Err(CliRunError::NotRunnableTarget {
+            reference: reference.to_string(),
+            kind: "unikernel".into(),
+        }),
+        L0Kind::Payload(p) => {
+            let kind_str = match p {
+                Payload::Kernel => "kernel",
+                Payload::Rootfs => "rootfs",
+                Payload::Bootloader => "bootloader",
+                Payload::Firmware => "firmware",
+            };
+            Err(CliRunError::NotRunnableComponent {
+                reference: reference.to_string(),
+                kind: kind_str.into(),
+            })
+        }
+    }
+}
+
+fn default_layout_dir_for_run() -> Result<PathBuf, CliRunError> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        return Ok(PathBuf::from(xdg).join("umf").join("oci-layout"));
+    }
+    let home = std::env::var("HOME")
+        .map_err(|_| CliRunError::LayoutDir("$HOME not set; pass --layout-dir".into()))?;
+    Ok(PathBuf::from(home)
+        .join(".cache")
+        .join("umf")
+        .join("oci-layout"))
+}
+
+fn run_credential_override(
+    username: Option<&str>,
+    password_stdin: bool,
+) -> Result<CredentialOverride, CliRunError> {
+    if password_stdin && username.is_none() {
+        return Err(CliRunError::PasswordStdinWithoutUsername);
+    }
+    let Some(user) = username else {
+        return Ok(CredentialOverride::default());
+    };
+    let password = if password_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_line(&mut buf)
+            .map_err(CliRunError::PasswordStdin)?;
+        Some(buf.trim_end_matches(['\r', '\n']).to_string())
+    } else {
+        None
+    };
+    Ok(CredentialOverride {
+        username: Some(user.to_string()),
+        password,
+    })
 }

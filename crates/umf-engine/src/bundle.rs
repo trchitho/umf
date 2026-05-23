@@ -94,6 +94,12 @@ pub struct Bundle {
     /// (to install per-RUN argv / env / cwd) and then call
     /// [`Self::write_spec`] to flush to `config.json`.
     spec: Spec,
+    /// The image-config's `Entrypoint` field as pulled from `config.json`.
+    /// Kept verbatim so the run-path can distinguish "this came from the
+    /// image" from "the caller overrode it" when applying CLI flags.
+    image_entrypoint: Vec<String>,
+    /// The image-config's `Cmd` field. Same rationale as `image_entrypoint`.
+    image_cmd: Vec<String>,
 }
 
 impl Bundle {
@@ -201,7 +207,40 @@ impl Bundle {
             path,
             rootfs,
             spec,
+            image_entrypoint: image_config.config.entrypoint.clone(),
+            image_cmd: image_config.config.cmd.clone(),
         })
+    }
+
+    /// The image-config's `Entrypoint` field as parsed from the manifest's
+    /// config blob. Read-only; already applied to the runtime spec at
+    /// bundle creation. The run-path uses this to distinguish "image
+    /// default" from "caller override" when constructing the final argv.
+    #[must_use]
+    pub fn image_entrypoint(&self) -> &[String] {
+        &self.image_entrypoint
+    }
+
+    /// The image-config's `Cmd` field. Same rationale as
+    /// [`Self::image_entrypoint`].
+    #[must_use]
+    pub fn image_cmd(&self) -> &[String] {
+        &self.image_cmd
+    }
+
+    /// Take ownership of the bundle's `TempDir`, returning the absolute
+    /// path. After this call, the on-disk bundle is no longer
+    /// auto-cleaned — the caller is responsible for the directory's
+    /// lifecycle. Used by [`crate::run::run_image`] to implement
+    /// `--keep-bundle`.
+    #[must_use]
+    pub fn into_persistent(self) -> PathBuf {
+        let path = self.path.clone();
+        // Intentional leak: relinquish the TempDir's drop-time cleanup
+        // so the directory survives. The user asked for it; they own
+        // the cleanup.
+        std::mem::forget(self._tempdir);
+        path
     }
 
     /// Absolute path to the bundle root (contains `rootfs/` + `config.json`).

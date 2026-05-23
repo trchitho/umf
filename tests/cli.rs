@@ -46,8 +46,98 @@ fn help_prints_subcommands() {
         .success()
         .stdout(contains("parse"))
         .stdout(contains("build"))
+        .stdout(contains("run"))
         .stdout(contains("inspect"))
         .stdout(contains("doctor"));
+}
+
+#[test]
+fn run_help_lists_container_flags() {
+    umf()
+        .args(["run", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--interactive"))
+        .stdout(contains("--env"))
+        .stdout(contains("--entrypoint"))
+        .stdout(contains("--keep-bundle"));
+}
+
+/// `umf run` against a VM-typed artifact should refuse with a clear
+/// "VM artifact" diagnostic and point at the future `--target=vm`
+/// follow-up (issue #106 / #107). No network involved: we stage a fake
+/// image directly in a temp layout so the test runs unconditionally.
+#[test]
+fn run_rejects_vm_artifact_with_helpful_diagnostic() {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+
+    let ref_name = "example.invalid/fake-vm:dispatch-test";
+    let cfg = ImageConfig {
+        container: ContainerConfig::default(),
+        umf_type: L0Kind::Vm,
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit fake vm");
+
+    umf()
+        .args(["run", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg(ref_name)
+        .assert()
+        .failure()
+        .stderr(contains("VM artifact"))
+        .stderr(contains("#106"))
+        .stderr(contains("#107"));
+}
+
+/// Full CLI end-to-end: `umf build` a tiny recipe, then `umf run` the
+/// resulting tag and assert exit propagation. The acceptance criterion
+/// of issue #105 / #101 in one test.
+///
+/// Gated on `UMF_ENGINE_SMOKE=1` — same gate as the build smoke tests
+/// (needs network for the base-image pull + `CAP_SYS_ADMIN` for the
+/// overlay mount the build engine uses).
+#[test]
+fn build_then_run_round_trips_exit_code() {
+    if std::env::var("UMF_ENGINE_SMOKE")
+        .map(|v| v != "1")
+        .unwrap_or(true)
+    {
+        eprintln!("skipping: set UMF_ENGINE_SMOKE=1 to run this test");
+        return;
+    }
+
+    let ctx = tempfile::tempdir().expect("ctx tempdir");
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let recipe = ctx.path().join("smoke.umf");
+    std::fs::write(
+        &recipe,
+        "FROM alpine:3.21\nENTRYPOINT [\"/bin/sh\", \"-c\", \"exit 17\"]\n",
+    )
+    .expect("write recipe");
+
+    let tag = "example.invalid/run-smoke:latest";
+
+    // Build.
+    umf()
+        .args(["build", "--tag", tag, "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg(&recipe)
+        .assert()
+        .success();
+
+    // Run. Exit 17 must propagate as the CLI's exit code.
+    umf()
+        .args(["run", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg(tag)
+        .assert()
+        .code(17);
 }
 
 #[test]

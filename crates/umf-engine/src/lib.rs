@@ -34,6 +34,10 @@
 //!   actual execution.
 //! - [`overlay`] — kernel overlayfs setup so RUN-step writes land in a
 //!   captured upper-dir the caller can package as a layer.
+//! - [`run`] — user-facing "run a pre-built image" entrypoint that powers
+//!   `umf run <ref>`. Translates an image's ENTRYPOINT + CMD into a
+//!   runtime spec (with caller overrides on top) and drives libcontainer
+//!   end-to-end.
 //! - [`error`] — [`EngineError`](error::EngineError) is the crate's single
 //!   public error type; backends map their native errors into it.
 
@@ -41,7 +45,9 @@ pub mod backends;
 pub mod bundle;
 pub mod error;
 pub mod overlay;
+pub mod run;
 pub mod runtime;
 
 pub use error::EngineError;
+pub use run::{RunOptions, RunResult, run_image};
 pub use runtime::{ContainerRuntime, RunOutcome, RunSpec};

@@ -2826,6 +2826,7 @@ dependencies = [
  "tracing-subscriber",
  "umf-builder",
  "umf-core",
+ "umf-engine",
  "umf-oci",
  "umf-parser",
 ]

@@ -18,6 +18,7 @@ path = "src/main.rs"
 umf-core = { workspace = true, features = ["serde"] }
 umf-parser = { workspace = true }
 umf-oci = { workspace = true }
+umf-engine = { workspace = true }
 umf-builder = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 oci-client = { workspace = true }
@@ -33,6 +34,11 @@ insta = { workspace = true }
 predicates = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
+# Used by `tests/cli.rs` to stage fake OCI artifacts under a temp layout
+# so dispatch-mismatch tests (e.g. `umf run` against a VM artifact) can
+# exercise the rejection path without spinning up a registry.
+umf-core = { workspace = true }
+umf-oci = { workspace = true }
 
 [lints]
 workspace = true
