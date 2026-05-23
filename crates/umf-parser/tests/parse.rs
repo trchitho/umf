@@ -485,31 +485,88 @@ fn secret_id_invalid_char_is_rejected() {
 // ── Path / OCI ref / URL negative tests (PR2) ────────────────────────────────
 
 #[test]
-fn workdir_relative_path_is_rejected() {
+fn workdir_relative_path_is_accepted() {
+    // Dockerfile compat: a relative WORKDIR is joined against the previous
+    // WORKDIR (or `/` if none). The parser preserves the spelling verbatim;
+    // the join is the builder's job.
     let src = "FROM scratch\nWORKDIR relative/path\n";
-    let diag = first_diag(src);
-    assert!(diag.message.contains("WORKDIR"));
+    let ast = parse(src).expect("relative WORKDIR should parse");
+    let wd = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Workdir(w) => Some(w),
+            _ => None,
+        })
+        .expect("WORKDIR present");
+    assert_eq!(wd.path.value.as_str(), "relative/path");
 }
 
 #[test]
-fn workdir_double_slash_is_rejected() {
+fn workdir_double_slash_is_accepted() {
+    // Dockerfile compat: `//` runs are tolerated and preserved verbatim.
     let src = "FROM scratch\nWORKDIR /etc//foo\n";
-    let diag = first_diag(src);
-    assert!(diag.message.contains("WORKDIR"));
+    let ast = parse(src).expect("`//` WORKDIR should parse");
+    let wd = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Workdir(w) => Some(w),
+            _ => None,
+        })
+        .expect("WORKDIR present");
+    assert_eq!(wd.path.value.as_str(), "/etc//foo");
 }
 
 #[test]
-fn workdir_trailing_slash_is_rejected() {
+fn workdir_trailing_slash_is_accepted() {
+    // Dockerfile compat: a trailing `/` is allowed and preserved verbatim.
     let src = "FROM scratch\nWORKDIR /etc/\n";
-    let diag = first_diag(src);
-    assert!(diag.message.contains("WORKDIR"));
+    let ast = parse(src).expect("trailing-slash WORKDIR should parse");
+    let wd = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Workdir(w) => Some(w),
+            _ => None,
+        })
+        .expect("WORKDIR present");
+    assert_eq!(wd.path.value.as_str(), "/etc/");
 }
 
 #[test]
-fn add_destination_relative_is_rejected() {
+fn add_destination_relative_is_accepted() {
+    // Dockerfile compat: a relative destination is resolved against the
+    // current WORKDIR. The parser preserves the spelling verbatim.
     let src = "FROM scratch\nADD ./foo bar/baz\n";
-    let diag = first_diag(src);
-    assert!(diag.message.contains("ADD"));
+    let ast = parse(src).expect("relative ADD destination should parse");
+    let add = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Add(a) => Some(a),
+            _ => None,
+        })
+        .expect("ADD present");
+    assert_eq!(add.destination.value.as_str(), "bar/baz");
+}
+
+#[test]
+fn add_destination_trailing_slash_is_preserved() {
+    // Dockerfile semantics: a trailing `/` on ADD/COPY forces directory
+    // semantics. We preserve the slash verbatim so that signal survives.
+    let src = "FROM scratch\nADD https://example.com/x.tar.gz /opt/\n";
+    let ast = parse(src).expect("trailing-slash ADD destination should parse");
+    let add = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Add(a) => Some(a),
+            _ => None,
+        })
+        .expect("ADD present");
+    assert_eq!(add.destination.value.as_str(), "/opt/");
+    assert!(add.destination.value.has_trailing_slash());
 }
 
 #[test]
@@ -580,14 +637,23 @@ fn rootfs_invalid_ref_is_rejected() {
 }
 
 #[test]
-fn secret_target_relative_path_is_rejected() {
+fn secret_target_relative_path_is_accepted() {
+    // BuildKit accepts a relative target for `--mount=type=secret`,
+    // resolving it against the build's WORKDIR. We accept the same.
     let src = "FROM debian:bookworm\nRUN --mount=type=secret,id=k,target=relative cat foo\n";
-    let diag = first_diag(src);
-    assert!(
-        diag.message.contains("target") || diag.message.contains("path"),
-        "got: {}",
-        diag.message
-    );
+    let ast = parse(src).expect("relative secret target should parse");
+    let run = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Run(r) => Some(r),
+            _ => None,
+        })
+        .expect("RUN present");
+    use umf_core::ast::RunMountKind;
+    let RunMountKind::Secret { target, .. } = &run.mounts[0].kind;
+    let target = target.as_ref().expect("target present");
+    assert_eq!(target.value.as_str(), "relative");
 }
 
 // ── Hostname / locale / timezone negative tests (PR3) ────────────────────────

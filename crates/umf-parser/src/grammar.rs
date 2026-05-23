@@ -30,8 +30,8 @@ use umf_core::ast::{
     ShellKind, Span, Spanned, Stage, Timezone, User, Workdir,
 };
 use umf_core::types::{
-    AbsolutePath, EnvVarName, EnvVarValue, HostnameValue, HttpsUrl, IanaTimezone, LabelKey,
-    LabelValue, LocaleValue, OciReference, SecretId, ServiceUnitName, StageName, Username,
+    EnvVarName, EnvVarValue, HostnameValue, HttpsUrl, IanaTimezone, LabelKey, LabelValue,
+    LocaleValue, OciReference, RecipePath, SecretId, ServiceUnitName, StageName, Username,
     ValidationError,
 };
 
@@ -420,7 +420,7 @@ impl<'a> Parser<'a> {
 
     fn parse_workdir(&mut self, start: usize) -> Option<Directive> {
         let (text, span) = self.expect_ident_arg("WORKDIR")?;
-        let path = self.validated(&text, span, "WORKDIR", "path", AbsolutePath::new)?;
+        let path = self.validated(&text, span, "WORKDIR", "path", RecipePath::new)?;
         self.expect_newline_after("WORKDIR");
         Some(Directive::Workdir(Workdir {
             path,
@@ -572,7 +572,7 @@ impl<'a> Parser<'a> {
             dst_tok.span,
             "ADD",
             "destination",
-            AbsolutePath::new,
+            RecipePath::new,
         )?;
 
         let end = destination.span.end;
@@ -1123,7 +1123,7 @@ fn parse_run_mount_value(value: &str, span: Span) -> Result<RunMount, Diagnostic
             })?;
             let target = target
                 .map(|t| {
-                    AbsolutePath::new(t.clone())
+                    RecipePath::new(t.clone())
                         .map(|p| Spanned::new(p, span))
                         .map_err(|err| {
                             diagnostics::from_validation_error(

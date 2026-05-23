@@ -1200,7 +1200,7 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
         // level — but the dockerfile generator handles it if the AST has
         // multiple. This is a forward-compat smoke test on the emitter.
         use umf_core::ast::{Run, RunCommand, RunMount, RunMountKind, Span, Spanned};
-        use umf_core::types::{AbsolutePath, SecretId};
+        use umf_core::types::{RecipePath, SecretId};
         let dummy = Span::new(0, 0);
         let run = Run {
             command: RunCommand::Shell(Spanned::new("echo hi".to_string(), dummy)),
@@ -1216,7 +1216,7 @@ RUN --mount=type=secret,id=signing-key,target=/run/secrets/sk cat /run/secrets/s
                     kind: RunMountKind::Secret {
                         id: Spanned::new(SecretId::new("b").expect("valid id"), dummy),
                         target: Some(Spanned::new(
-                            AbsolutePath::new("/tmp/b").expect("valid path"),
+                            RecipePath::new("/tmp/b").expect("valid path"),
                             dummy,
                         )),
                     },

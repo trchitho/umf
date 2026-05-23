@@ -15,8 +15,8 @@
 
 use super::{Span, Spanned};
 use crate::types::{
-    AbsolutePath, EnvVarName, EnvVarValue, HostnameValue, HttpsUrl, IanaTimezone, LabelKey,
-    LabelValue, LocaleValue, OciReference, SecretId, ServiceUnitName, Username,
+    EnvVarName, EnvVarValue, HostnameValue, HttpsUrl, IanaTimezone, LabelKey, LabelValue,
+    LocaleValue, OciReference, RecipePath, SecretId, ServiceUnitName, Username,
 };
 
 /// All current spec directives. Each variant carries its parsed arguments and source span.
@@ -232,8 +232,12 @@ pub struct User {
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workdir {
-    /// Working directory path (must be absolute).
-    pub path: Spanned<AbsolutePath>,
+    /// Working directory path.
+    ///
+    /// May be absolute or relative (resolved against the previous WORKDIR by
+    /// the builder, matching Dockerfile semantics). A trailing `/` is
+    /// preserved verbatim.
+    pub path: Spanned<RecipePath>,
     /// Source span of the full directive.
     pub span: Span,
 }
@@ -284,7 +288,11 @@ pub enum RunMountKind {
         id: Spanned<SecretId>,
         /// Optional target path inside the container (defaults to
         /// `/run/secrets/<id>` when omitted).
-        target: Option<Spanned<AbsolutePath>>,
+        ///
+        /// May be absolute or relative (BuildKit resolves a relative target
+        /// against the build's current WORKDIR), so the same Docker-flavored
+        /// path rules as ADD/WORKDIR apply.
+        target: Option<Spanned<RecipePath>>,
     },
 }
 
@@ -299,8 +307,14 @@ pub enum RunMountKind {
 pub struct Add {
     /// Source — discriminated by what the user wrote (URL vs. path).
     pub source: AddSource,
-    /// Destination path inside the image (must be absolute).
-    pub destination: Spanned<AbsolutePath>,
+    /// Destination path inside the image.
+    ///
+    /// May be absolute or relative (relative is resolved against the current
+    /// WORKDIR by the builder, matching Dockerfile semantics). A trailing
+    /// `/` is preserved verbatim and forces directory semantics on the
+    /// destination — `ADD foo /target/` always treats `/target` as a
+    /// directory, while `ADD foo /target` may create a file `/target`.
+    pub destination: Spanned<RecipePath>,
     /// Optional `--from=<stage-name>` for multi-stage cross-stage copy.
     pub from: Option<Spanned<crate::types::StageName>>,
     /// Source span of the full directive.

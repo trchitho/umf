@@ -36,7 +36,7 @@ pub use identifier::{
     StageName, StageNameError, UnitSuffix, Username, UsernameError,
 };
 pub use oci::{OciDigest, OciReference, OciReferenceError};
-pub use path::{AbsolutePath, AbsolutePathError};
+pub use path::{AbsolutePath, AbsolutePathError, RecipePath, RecipePathError};
 pub use url::{HttpsUrl, HttpsUrlError};
 
 /// A validation error that knows where in its input string the problem started.
