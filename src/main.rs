@@ -288,10 +288,39 @@ enum Command {
         #[arg(long)]
         graphic: bool,
     },
-    /// Inspect a resolved OCI artifact's UMF labels and shape.
+    /// Inspect a resolved OCI artifact's UMF labels, runtime config,
+    /// layer composition, and history. Pulls the image from the
+    /// registry implied by the reference if it isn't already in the
+    /// local layout.
     Inspect {
         /// OCI reference (`registry/repo:tag` or `registry/repo@digest`).
         reference: String,
+        /// Output format. `table` (default) is the human-readable
+        /// summary; `json` dumps the full structured data the
+        /// table is built from (target type, runtime config, layers,
+        /// history, labels, manifest + config digests).
+        #[arg(long, value_enum, default_value_t = InspectFormat::Table)]
+        format: InspectFormat,
+        /// In the table view, also enumerate blob digests + sizes per
+        /// layer. No-op for `--format=json` (which always includes
+        /// blob info).
+        #[arg(long)]
+        show_blobs: bool,
+        /// Override the OCI image-layout directory. Defaults to
+        /// `$XDG_CACHE_HOME/umf/oci-layout` or `~/.cache/umf/oci-layout`.
+        #[arg(long)]
+        layout_dir: Option<PathBuf>,
+        /// Allow plain-HTTP pull (e.g. for a local `registry:2` on
+        /// `localhost:<port>`).
+        #[arg(long)]
+        insecure_registry: bool,
+        /// Registry username for the pull-on-miss path. Same
+        /// resolution chain as `umf build --push` / `umf run`.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read the registry password from stdin. Use with `--username`.
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Report which host runtimes UMF needs and what's actually
     /// installed. Pass a `.umf` file to scope the report to a specific
@@ -311,6 +340,16 @@ enum ParseFormat {
     Json,
     /// Rust `Debug` representation (verbose; mostly for debugging the parser).
     Debug,
+}
+
+/// Output format for `umf inspect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum InspectFormat {
+    /// Human-readable table summary (default).
+    Table,
+    /// Structured JSON for tooling — the full L0 profile, runtime
+    /// config, layers, history, labels.
+    Json,
 }
 
 fn main() -> ExitCode {
@@ -417,7 +456,29 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Inspect { .. } => run_stub("inspect"),
+        Command::Inspect {
+            reference,
+            format,
+            show_blobs,
+            layout_dir,
+            insecure_registry,
+            username,
+            password_stdin,
+        } => match run_inspect(InspectArgs {
+            reference: &reference,
+            format,
+            show_blobs,
+            layout_dir_override: layout_dir.as_deref(),
+            insecure_registry,
+            username: username.as_deref(),
+            password_stdin,
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Command::Doctor { path } => run_doctor(path.as_deref()),
     }
 }
@@ -579,9 +640,523 @@ fn run_parse(path: &Path, format: ParseFormat) -> ExitCode {
     }
 }
 
-fn run_stub(name: &str) -> ExitCode {
-    eprintln!("error: `{name}` subcommand not yet implemented");
-    ExitCode::FAILURE
+// ── `umf inspect` ───────────────────────────────────────────────────────────
+
+#[derive(Debug, Error)]
+enum CliInspectError {
+    #[error("layout dir: {0}")]
+    LayoutDir(String),
+    #[error("read password from stdin: {0}")]
+    PasswordStdin(std::io::Error),
+    #[error("--password-stdin requires --username")]
+    PasswordStdinWithoutUsername,
+    #[error("invalid OCI reference {reference:?}: {err}")]
+    BadReference {
+        reference: String,
+        err: oci_client::ParseError,
+    },
+    #[error("registry: {0}")]
+    Registry(#[from] RegistryError),
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("manifest / config JSON: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+struct InspectArgs<'a> {
+    reference: &'a str,
+    format: InspectFormat,
+    show_blobs: bool,
+    layout_dir_override: Option<&'a Path>,
+    insecure_registry: bool,
+    username: Option<&'a str>,
+    password_stdin: bool,
+}
+
+fn run_inspect(args: InspectArgs<'_>) -> Result<(), CliInspectError> {
+    let layout_dir = match args.layout_dir_override {
+        Some(p) => p.to_path_buf(),
+        None => default_layout_dir_for_inspect()?,
+    };
+    let layout = ImageLayout::init(&layout_dir)?;
+    info!(layout = %layout_dir.display(), "layout ready");
+
+    let reference: Reference = args
+        .reference
+        .parse()
+        .map_err(
+            |err: oci_client::ParseError| CliInspectError::BadReference {
+                reference: args.reference.to_string(),
+                err,
+            },
+        )?;
+
+    // Pull-on-miss using the same chain `umf run` / `umf build --push` use.
+    if umf_builder::introspect::introspect(&layout, args.reference).is_err() {
+        info!(reference = %reference, "image not in layout; pulling");
+        let credentials = inspect_credential_override(args.username, args.password_stdin)?;
+        let auth = resolve_auth_for(Some(reference.registry()), &credentials);
+        let client = registry_client_for(&reference, args.insecure_registry);
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(client.pull(&reference, &auth, &layout))?;
+    }
+
+    let report = build_inspect_report(&layout, args.reference)?;
+    match args.format {
+        InspectFormat::Table => render_inspect_table(&report, args.show_blobs),
+        InspectFormat::Json => {
+            let json = serde_json::to_string_pretty(&report)?;
+            println!("{json}");
+        }
+    }
+    Ok(())
+}
+
+fn default_layout_dir_for_inspect() -> Result<PathBuf, CliInspectError> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        return Ok(PathBuf::from(xdg).join("umf").join("oci-layout"));
+    }
+    let home = std::env::var("HOME")
+        .map_err(|_| CliInspectError::LayoutDir("$HOME not set; pass --layout-dir".into()))?;
+    Ok(PathBuf::from(home)
+        .join(".cache")
+        .join("umf")
+        .join("oci-layout"))
+}
+
+fn inspect_credential_override(
+    username: Option<&str>,
+    password_stdin: bool,
+) -> Result<CredentialOverride, CliInspectError> {
+    if password_stdin && username.is_none() {
+        return Err(CliInspectError::PasswordStdinWithoutUsername);
+    }
+    let Some(user) = username else {
+        return Ok(CredentialOverride::default());
+    };
+    let password = if password_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_line(&mut buf)
+            .map_err(CliInspectError::PasswordStdin)?;
+        Some(buf.trim_end_matches(['\r', '\n']).to_string())
+    } else {
+        None
+    };
+    Ok(CredentialOverride {
+        username: Some(user.to_string()),
+        password,
+    })
+}
+
+/// Structured inspect report — what we serialise to JSON and use to
+/// drive the table renderer. Lives in `main.rs` (rather than in a
+/// library crate) because it's a CLI-shaped view of an OCI image
+/// composed from `umf-builder::introspect` + raw manifest + raw
+/// image-config reads. Other callers wouldn't reach for this shape.
+#[derive(Debug, serde::Serialize)]
+struct InspectReport {
+    reference: String,
+    manifest: ManifestSummary,
+    target: TargetSummary,
+    image: ImageMetadata,
+    runtime: RuntimeConfig,
+    layers: Vec<LayerSummary>,
+    history: Vec<HistoryEntry>,
+    labels: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ManifestSummary {
+    digest: String,
+    schema_version: u8,
+    media_type: Option<String>,
+    config_digest: String,
+    layer_count: usize,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct TargetSummary {
+    kind: String,
+    provenance: String,
+    spec_version: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+struct ImageMetadata {
+    architecture: Option<String>,
+    os: Option<String>,
+    created: Option<String>,
+    author: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+struct RuntimeConfig {
+    entrypoint: Vec<String>,
+    cmd: Vec<String>,
+    env: Vec<String>,
+    working_dir: Option<String>,
+    user: Option<String>,
+    exposed_ports: Vec<String>,
+    volumes: Vec<String>,
+    stop_signal: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct LayerSummary {
+    index: usize,
+    digest: String,
+    media_type: String,
+    size_bytes: i64,
+    diff_id: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct HistoryEntry {
+    created: Option<String>,
+    created_by: Option<String>,
+    author: Option<String>,
+    comment: Option<String>,
+    empty_layer: bool,
+}
+
+fn build_inspect_report(
+    layout: &ImageLayout,
+    ref_name: &str,
+) -> Result<InspectReport, CliInspectError> {
+    use oci_client::manifest::OciManifest;
+
+    let profile = umf_builder::introspect::introspect(layout, ref_name)?;
+
+    // Resolve manifest bytes; for image-index entries, pick the linux/amd64
+    // child manifest the same way `umf-engine::bundle::Bundle::from_image`
+    // does. Inspect doesn't unpack layers so this stays cheap.
+    let entry = layout
+        .lookup_ref(ref_name)?
+        .ok_or_else(|| RegistryError::NotFound(ref_name.to_string()))?;
+    let top_bytes = layout.read_blob(&entry.digest)?;
+    let parsed: OciManifest = serde_json::from_slice(&top_bytes)?;
+    let (manifest_digest, manifest_bytes) = match parsed {
+        OciManifest::Image(_) => (entry.digest.clone(), top_bytes),
+        OciManifest::ImageIndex(index) => {
+            use oci_spec::image::{Arch, Os};
+            let chosen = index
+                .manifests
+                .iter()
+                .find(|m| {
+                    m.platform.as_ref().is_some_and(|p| {
+                        p.os == Os::Linux
+                            && p.architecture == Arch::Amd64
+                            && p.variant.as_deref().is_none_or(str::is_empty)
+                    })
+                })
+                .or_else(|| index.manifests.first())
+                .ok_or_else(|| {
+                    RegistryError::InvalidLayout("image index has no manifests".into())
+                })?;
+            let child = layout.read_blob(&chosen.digest)?;
+            (chosen.digest.clone(), child)
+        }
+    };
+    let manifest: oci_client::manifest::OciImageManifest = serde_json::from_slice(&manifest_bytes)?;
+    let config_bytes = layout.read_blob(&manifest.config.digest)?;
+    let config: InspectImageConfig = serde_json::from_slice(&config_bytes).unwrap_or_default();
+
+    let layers = manifest
+        .layers
+        .iter()
+        .enumerate()
+        .map(|(i, l)| LayerSummary {
+            index: i,
+            digest: l.digest.clone(),
+            media_type: l.media_type.clone(),
+            size_bytes: l.size,
+            diff_id: config.rootfs.diff_ids.get(i).cloned(),
+        })
+        .collect();
+
+    let history = config
+        .history
+        .iter()
+        .map(|h| HistoryEntry {
+            created: h.created.clone(),
+            created_by: h.created_by.clone(),
+            author: h.author.clone(),
+            comment: h.comment.clone(),
+            empty_layer: h.empty_layer.unwrap_or(false),
+        })
+        .collect();
+
+    let spec_version = profile.labels.get(umf_core::label::SPEC_VERSION).cloned();
+
+    let report = InspectReport {
+        reference: ref_name.to_string(),
+        manifest: ManifestSummary {
+            digest: manifest_digest,
+            schema_version: manifest.schema_version,
+            media_type: manifest.media_type.clone(),
+            config_digest: manifest.config.digest.clone(),
+            layer_count: manifest.layers.len(),
+        },
+        target: TargetSummary {
+            kind: format!("{:?}", profile.kind),
+            provenance: format!("{:?}", profile.source),
+            spec_version,
+        },
+        image: ImageMetadata {
+            architecture: config.architecture.clone(),
+            os: config.os.clone(),
+            created: config.created.clone(),
+            author: config.author.clone(),
+        },
+        runtime: RuntimeConfig {
+            entrypoint: config.config.entrypoint.clone(),
+            cmd: config.config.cmd.clone(),
+            env: config.config.env.clone(),
+            working_dir: nonempty(&config.config.working_dir),
+            user: nonempty(&config.config.user),
+            exposed_ports: config.config.exposed_ports.keys().cloned().collect(),
+            volumes: config.config.volumes.keys().cloned().collect(),
+            stop_signal: config.config.stop_signal.clone(),
+        },
+        layers,
+        history,
+        labels: profile.labels.clone(),
+    };
+    Ok(report)
+}
+
+fn nonempty(s: &str) -> Option<String> {
+    if s.is_empty() {
+        None
+    } else {
+        Some(s.to_string())
+    }
+}
+
+/// Local mirror of the OCI image-config JSON shape — richer than what
+/// `umf-engine::bundle` reads (we need user / exposed-ports / volumes /
+/// stop-signal / history / labels for the inspect view).
+#[derive(Debug, Default, serde::Deserialize)]
+struct InspectImageConfig {
+    #[serde(default)]
+    architecture: Option<String>,
+    #[serde(default)]
+    os: Option<String>,
+    #[serde(default)]
+    created: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    config: InspectContainerConfig,
+    #[serde(default)]
+    rootfs: InspectRootfs,
+    #[serde(default)]
+    history: Vec<InspectHistoryEntry>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct InspectContainerConfig {
+    #[serde(default, rename = "User")]
+    user: String,
+    #[serde(default, rename = "Env")]
+    env: Vec<String>,
+    #[serde(default, rename = "Entrypoint")]
+    entrypoint: Vec<String>,
+    #[serde(default, rename = "Cmd")]
+    cmd: Vec<String>,
+    #[serde(default, rename = "WorkingDir")]
+    working_dir: String,
+    #[serde(default, rename = "ExposedPorts")]
+    exposed_ports: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default, rename = "Volumes")]
+    volumes: std::collections::BTreeMap<String, serde_json::Value>,
+    #[serde(default, rename = "StopSignal")]
+    stop_signal: Option<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct InspectRootfs {
+    #[serde(default)]
+    diff_ids: Vec<String>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct InspectHistoryEntry {
+    #[serde(default)]
+    created: Option<String>,
+    #[serde(default)]
+    created_by: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    comment: Option<String>,
+    #[serde(default)]
+    empty_layer: Option<bool>,
+}
+
+fn render_inspect_table(r: &InspectReport, show_blobs: bool) {
+    println!("Reference: {}", r.reference);
+    println!("Manifest:  {}", r.manifest.digest);
+    println!(
+        "Schema:    v{} ({})",
+        r.manifest.schema_version,
+        r.manifest.media_type.as_deref().unwrap_or("unknown"),
+    );
+    println!();
+    println!(
+        "Target type:  {} (from {})",
+        r.target.kind, r.target.provenance
+    );
+    if let Some(spec) = &r.target.spec_version {
+        println!("Spec version: {spec}");
+    }
+    println!();
+    println!(
+        "Architecture: {}",
+        r.image.architecture.as_deref().unwrap_or("(unknown)"),
+    );
+    println!(
+        "OS:           {}",
+        r.image.os.as_deref().unwrap_or("(unknown)")
+    );
+    println!(
+        "Created:      {}",
+        r.image.created.as_deref().unwrap_or("(unset)")
+    );
+    println!(
+        "Author:       {}",
+        r.image.author.as_deref().unwrap_or("(unset)")
+    );
+    println!();
+    println!("Runtime config:");
+    println!(
+        "  ENTRYPOINT  {}",
+        if r.runtime.entrypoint.is_empty() {
+            "(none)".to_string()
+        } else {
+            r.runtime.entrypoint.join(" ")
+        },
+    );
+    println!(
+        "  CMD         {}",
+        if r.runtime.cmd.is_empty() {
+            "(none)".to_string()
+        } else {
+            r.runtime.cmd.join(" ")
+        },
+    );
+    if r.runtime.env.is_empty() {
+        println!("  ENV         (none)");
+    } else {
+        println!("  ENV         {}", r.runtime.env[0]);
+        for entry in &r.runtime.env[1..] {
+            println!("              {entry}");
+        }
+    }
+    println!(
+        "  WORKDIR     {}",
+        r.runtime.working_dir.as_deref().unwrap_or("(default)"),
+    );
+    println!(
+        "  USER        {}",
+        r.runtime.user.as_deref().unwrap_or("(default)")
+    );
+    println!(
+        "  EXPOSE      {}",
+        if r.runtime.exposed_ports.is_empty() {
+            "(none)".to_string()
+        } else {
+            r.runtime.exposed_ports.join(", ")
+        },
+    );
+    println!(
+        "  VOLUME      {}",
+        if r.runtime.volumes.is_empty() {
+            "(none)".to_string()
+        } else {
+            r.runtime.volumes.join(", ")
+        },
+    );
+    println!(
+        "  STOPSIGNAL  {}",
+        r.runtime.stop_signal.as_deref().unwrap_or("(default)"),
+    );
+    println!();
+    println!("Layers ({}):", r.layers.len());
+    for layer in &r.layers {
+        if show_blobs {
+            println!(
+                "  [{:>2}] {} ({}B {})  diff: {}",
+                layer.index,
+                layer.digest,
+                human_size(layer.size_bytes),
+                short_media(&layer.media_type),
+                layer.diff_id.as_deref().unwrap_or("(unknown)"),
+            );
+        } else {
+            println!(
+                "  [{:>2}] {}  {}B {}",
+                layer.index,
+                &layer.digest[..layer.digest.len().min(19)],
+                human_size(layer.size_bytes),
+                short_media(&layer.media_type),
+            );
+        }
+    }
+    println!();
+    if !r.history.is_empty() {
+        println!("History ({}):", r.history.len());
+        for (i, h) in r.history.iter().enumerate() {
+            let marker = if h.empty_layer { "·" } else { "✓" };
+            println!(
+                "  [{:>2}] {} {} {}",
+                i,
+                marker,
+                h.created.as_deref().unwrap_or("(no time)"),
+                h.created_by.as_deref().unwrap_or("(no command)"),
+            );
+        }
+        println!();
+    }
+    println!("Labels ({}):", r.labels.len());
+    let mut umf_labels: Vec<_> = r
+        .labels
+        .iter()
+        .filter(|(k, _)| k.starts_with("org.imagilux.umf."))
+        .collect();
+    let mut other_labels: Vec<_> = r
+        .labels
+        .iter()
+        .filter(|(k, _)| !k.starts_with("org.imagilux.umf."))
+        .collect();
+    umf_labels.sort_by(|a, b| a.0.cmp(b.0));
+    other_labels.sort_by(|a, b| a.0.cmp(b.0));
+    for (k, v) in umf_labels.iter().chain(other_labels.iter()) {
+        println!("  {k} = {v}");
+    }
+}
+
+fn human_size(bytes: i64) -> String {
+    let bytes = bytes.max(0) as f64;
+    const KI: f64 = 1024.0;
+    const MI: f64 = KI * 1024.0;
+    const GI: f64 = MI * 1024.0;
+    if bytes >= GI {
+        format!("{:>6.2} Gi", bytes / GI)
+    } else if bytes >= MI {
+        format!("{:>6.2} Mi", bytes / MI)
+    } else if bytes >= KI {
+        format!("{:>6.2} Ki", bytes / KI)
+    } else {
+        format!("{bytes:>6}  ")
+    }
+}
+
+fn short_media(m: &str) -> &str {
+    // Trim the noisy `application/vnd.oci.image.layer.v1.tar+gzip`
+    // shape to just the last segment for the compact view.
+    m.rsplit('.').next().unwrap_or(m)
 }
 
 // ── `umf doctor` ────────────────────────────────────────────────────────────

@@ -197,6 +197,95 @@ fn run_help_mentions_both_vmm_backends() {
         .stdout(contains("Cloud Hypervisor"));
 }
 
+/// `umf inspect <ref>` for a staged container image surfaces every
+/// piece of the report (target type, entrypoint, env, labels, layer
+/// count). No network — uses the umf-oci primitives to stage a real
+/// emitted image in a temp layout.
+#[test]
+fn inspect_renders_table_with_expected_fields() {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+
+    let ref_name = "example.invalid/inspect-test:latest";
+    let cfg = ImageConfig {
+        container: ContainerConfig {
+            entrypoint: Some(vec!["/usr/local/bin/hello".to_string()]),
+            cmd: Some(vec!["--foo".to_string()]),
+            env: vec![
+                "PATH=/usr/local/bin:/usr/bin".to_string(),
+                "FOO=bar".to_string(),
+            ],
+            ..ContainerConfig::default()
+        },
+        umf_type: L0Kind::Container,
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit");
+
+    umf()
+        .args(["inspect", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg(ref_name)
+        .assert()
+        .success()
+        .stdout(contains("Reference:"))
+        .stdout(contains("Target type:"))
+        .stdout(contains("Container"))
+        .stdout(contains("ENTRYPOINT  /usr/local/bin/hello"))
+        .stdout(contains("CMD         --foo"))
+        .stdout(contains("FOO=bar"))
+        .stdout(contains("Labels"))
+        .stdout(contains("org.imagilux.umf.type"));
+}
+
+#[test]
+fn inspect_json_format_produces_parseable_output() {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+
+    let ref_name = "example.invalid/inspect-json:latest";
+    let cfg = ImageConfig {
+        container: ContainerConfig {
+            entrypoint: Some(vec!["/bin/sh".to_string()]),
+            ..ContainerConfig::default()
+        },
+        umf_type: L0Kind::Container,
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit");
+
+    let output = umf()
+        .args(["inspect", "--format=json", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg(ref_name)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(output).expect("stdout utf8");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).expect("inspect --format=json should produce valid JSON");
+    assert_eq!(parsed["reference"].as_str(), Some(ref_name));
+    assert!(parsed["target"]["kind"].is_string());
+    assert_eq!(parsed["runtime"]["entrypoint"][0].as_str(), Some("/bin/sh"));
+    assert!(parsed["labels"].is_object());
+    assert!(
+        parsed["manifest"]["digest"]
+            .as_str()
+            .unwrap()
+            .starts_with("sha256:")
+    );
+}
+
 /// `umf run` against a VM-typed artifact should refuse with a clear
 /// "VM artifact" diagnostic and point at the future `--target=vm`
 /// follow-up (issue #106 / #107). No network involved: we stage a fake

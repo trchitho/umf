@@ -23,6 +23,8 @@ umf-vmm = { workspace = true }
 umf-builder = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 oci-client = { workspace = true }
+oci-spec = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
