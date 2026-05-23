@@ -48,10 +48,21 @@ async fn alpine_echo_lands_in_upper_dir() {
     let ref_name = "docker.io/library/alpine:3.21";
     let reference: Reference = ref_name.parse().expect("parse alpine reference");
     let client = RegistryClient::new();
-    client
+    if let Err(err) = client
         .pull(&reference, &RegistryAuth::Anonymous, &layout)
         .await
-        .expect("pull alpine:3.21 — needs network");
+    {
+        let s = err.to_string().to_lowercase();
+        if s.contains("toomanyrequests")
+            || s.contains("rate limit")
+            || s.contains("name or service not known")
+            || s.contains("connection refused")
+        {
+            eprintln!("skipping: environmental pull failure: {err}");
+            return;
+        }
+        panic!("pull alpine:3.21 failed: {err}");
+    }
 
     // 2. Bundle prep with rootful options (overlay needs CAP_SYS_ADMIN
     //    and the libcontainer backend needs to map uid 0 → uid 0 in
