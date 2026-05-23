@@ -18,6 +18,8 @@
 //! 3. If the rootfs was an overlay, persist its upper-dir after the
 //!    run completes — that's the captured layer diff.
 
+use std::path::PathBuf;
+
 use crate::bundle::Bundle;
 use crate::error::EngineError;
 
@@ -46,6 +48,11 @@ pub struct RunSpec {
     pub working_dir: Option<String>,
     /// User override (`uid` or `uid:gid`). `None` ⇒ inherit.
     pub user: Option<String>,
+    /// Bind-mounts to inject into the container's runtime spec before
+    /// it starts. Used by the builder to expose
+    /// `RUN --mount=type=secret` material at a known path inside the
+    /// container without writing it into a layer.
+    pub bind_mounts: Vec<BindMount>,
 }
 
 impl RunSpec {
@@ -58,8 +65,30 @@ impl RunSpec {
             env: Vec::new(),
             working_dir: None,
             user: None,
+            bind_mounts: Vec::new(),
         }
     }
+}
+
+/// One bind-mount injected into the container at run time.
+///
+/// Used for `RUN --mount=type=secret` and (in the future) for any other
+/// caller-driven bind-mount that needs to appear inside the container
+/// without ending up in a layer.
+///
+/// The host path must exist when [`ContainerRuntime::run`] is called —
+/// the caller is responsible for materialising secret content into a
+/// file on disk first (e.g. via [`tempfile::NamedTempFile`]) and
+/// removing it after the run.
+#[derive(Debug, Clone)]
+pub struct BindMount {
+    /// Absolute host path of the source file / directory.
+    pub host_path: PathBuf,
+    /// Absolute container path where the source appears.
+    pub container_path: PathBuf,
+    /// `true` to mount read-only (the default for secrets); `false` for
+    /// read-write.
+    pub read_only: bool,
 }
 
 /// What the runtime reports back after the container exits.

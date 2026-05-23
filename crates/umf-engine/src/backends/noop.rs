@@ -81,6 +81,29 @@ pub(crate) fn apply_run_spec_to_bundle(
         .build()
         .map_err(|e| EngineError::runtime(format!("ProcessBuilder rejected RunSpec: {e}"), None))?;
     spec.set_process(Some(new_process));
+
+    // Append caller-provided bind mounts (e.g. `RUN --mount=type=secret`).
+    // The mounts already in the spec (proc, sys, dev, …) stay; we add to
+    // them rather than replace, since the secret bind doesn't conflict
+    // with the standard set.
+    if !run_spec.bind_mounts.is_empty() {
+        let mut mounts: Vec<oci_spec::runtime::Mount> = spec.mounts().clone().unwrap_or_default();
+        for bm in &run_spec.bind_mounts {
+            let mut options = vec!["bind".to_string(), "rprivate".to_string()];
+            options.push(if bm.read_only { "ro" } else { "rw" }.to_string());
+            let mount = oci_spec::runtime::MountBuilder::default()
+                .destination(&bm.container_path)
+                .typ("bind".to_string())
+                .source(&bm.host_path)
+                .options(options)
+                .build()
+                .map_err(|e| {
+                    EngineError::runtime(format!("MountBuilder rejected bind mount: {e}"), None)
+                })?;
+            mounts.push(mount);
+        }
+        spec.set_mounts(Some(mounts));
+    }
     Ok(())
 }
 

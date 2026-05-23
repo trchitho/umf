@@ -82,15 +82,39 @@ use oci_client::manifest::ImageIndexEntry;
 // ── Public API ──────────────────────────────────────────────────────────────
 
 /// Options the caller can override.
-///
-/// Intentionally narrow for #76 — secrets, platform, and cross-arch
-/// support arrive with subsequent issues.
 #[derive(Debug, Clone, Default)]
 pub struct EngineBuildOptions {
     /// libcontainer state-root override. `None` ⇒ a per-build tempdir,
     /// cleaned up automatically. Operators only set this for diagnostics
     /// (peeking at runtime state directly).
     pub state_root: Option<PathBuf>,
+    /// Build-time secrets exposed to `RUN --mount=type=secret` steps by
+    /// matching `id`. Resolved once per build; missing references
+    /// produce a clear pre-flight error.
+    pub secrets: Vec<SecretInput>,
+}
+
+/// A build-time secret: identified by an id and sourced from a file
+/// or an environment variable. Mirrors BuildKit's
+/// `--secret id=<id>,src=<path>` / `--secret id=<id>,env=<NAME>` shape.
+#[derive(Debug, Clone)]
+pub struct SecretInput {
+    /// Id matched against the `RUN --mount=type=secret,id=<id>` field.
+    pub id: String,
+    /// Where to read the secret's content from at build time.
+    pub source: SecretSource,
+}
+
+/// Where a [`SecretInput`]'s bytes come from.
+#[derive(Debug, Clone)]
+pub enum SecretSource {
+    /// Path to a file on the host.
+    File(PathBuf),
+    /// Name of an environment variable whose value is the secret.
+    Env {
+        /// The env-var name to read.
+        name: String,
+    },
 }
 
 /// Errors produced by the engine-backed builder.
@@ -180,6 +204,21 @@ pub enum EngineBuildError {
         unit: String,
     },
 
+    /// `RUN --mount=type=secret,id=<id>` referenced an id that wasn't
+    /// supplied to the build via `--secret`.
+    #[error("RUN --mount=type=secret references id `{0}` but no matching --secret was supplied")]
+    MissingSecret(String),
+
+    /// Failed to read a secret source — file unreadable or env var
+    /// unset.
+    #[error("secret `{id}`: {reason}")]
+    SecretResolution {
+        /// Which secret id failed to resolve.
+        id: String,
+        /// Human-readable reason.
+        reason: String,
+    },
+
     /// ADD source not found on disk relative to the build context.
     #[error("ADD source `{path}` not found relative to the build context `{context}`")]
     AddSourceNotFound {
@@ -230,20 +269,87 @@ pub enum EngineBuildError {
     Json(#[from] serde_json::Error),
 }
 
-/// Build a single-stage UMF AST into an OCI image under `final_ref`.
+/// Materialised, build-lifetime bag of secret bytes.
 ///
-/// `context_dir` resolves local-path `ADD` sources; pass the recipe
-/// file's parent directory (`umf build foo/recipe.umf` ⇒ `foo/`).
+/// File-sourced secrets stay where they are on disk; env-sourced secrets
+/// get written to a `tempfile::NamedTempFile` whose drop guard lives
+/// here so the file vanishes when the build ends. Either way the
+/// host-side path is stable for the build's lifetime.
+struct ResolvedSecrets {
+    /// Drop guards for env-sourced tempfiles. Empty when no `--secret
+    /// id=…,env=…` was supplied.
+    _tempfiles: Vec<tempfile::NamedTempFile>,
+    /// `id → host_path` lookup. `host_path` is either the file source's
+    /// original path or the env-tempfile's path.
+    by_id: BTreeMap<String, PathBuf>,
+}
+
+impl ResolvedSecrets {
+    fn host_path_for(&self, id: &str) -> Option<&Path> {
+        self.by_id.get(id).map(PathBuf::as_path)
+    }
+}
+
+/// Resolve every secret input into a host-side path the engine can
+/// bind-mount. Env-sourced secrets land in a `NamedTempFile` whose
+/// permissions are 0600 (owner-only); file-sourced secrets are used
+/// in place (the caller is responsible for the file's permissions).
+fn resolve_secrets(inputs: &[SecretInput]) -> Result<ResolvedSecrets, EngineBuildError> {
+    let mut tempfiles: Vec<tempfile::NamedTempFile> = Vec::with_capacity(inputs.len());
+    let mut by_id: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for input in inputs {
+        match &input.source {
+            SecretSource::File(p) => {
+                if !p.exists() {
+                    return Err(EngineBuildError::SecretResolution {
+                        id: input.id.clone(),
+                        reason: format!("source file `{}` does not exist", p.display()),
+                    });
+                }
+                by_id.insert(input.id.clone(), p.clone());
+            }
+            SecretSource::Env { name } => {
+                let value =
+                    std::env::var(name).map_err(|_| EngineBuildError::SecretResolution {
+                        id: input.id.clone(),
+                        reason: format!("environment variable `{name}` is not set"),
+                    })?;
+                let mut tf = tempfile::NamedTempFile::new()?;
+                use std::io::Write as _;
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(tf.path(), std::fs::Permissions::from_mode(0o600))?;
+                tf.write_all(value.as_bytes())?;
+                tf.flush()?;
+                by_id.insert(input.id.clone(), tf.path().to_path_buf());
+                tempfiles.push(tf);
+            }
+        }
+    }
+    Ok(ResolvedSecrets {
+        _tempfiles: tempfiles,
+        by_id,
+    })
+}
+
+/// Build the recipe and emit the result under `final_ref` in `layout`.
+///
+/// Walks `ast.stages` in order. Each non-final stage emits an internal
+/// OCI image at `umf-build/stage-N:internal`; the final stage emits
+/// under `final_ref`. Cross-stage `ADD --from=<name>` reads from the
+/// producer stage's rootfs (which must be a previously-declared stage).
+///
+/// `context_dir` is the recipe file's parent — local-source `ADD`
+/// destinations resolve against it. `options.secrets` are materialised
+/// once up front and bind-mounted into RUN steps that reference them
+/// via `RUN --mount=type=secret,id=<id>`.
 ///
 /// # Errors
-/// See [`EngineBuildError`]. The most common are:
-///
-/// - [`EngineBuildError::MultiStageNotSupported`] when the AST has > 1
-///   stage.
-/// - [`EngineBuildError::RunFailed`] when a `RUN` step exits non-zero.
-/// - [`EngineBuildError::Engine`] wrapping a libcontainer-side failure
-///   (most commonly "operation not permitted" for the overlay mount
-///   without `CAP_SYS_ADMIN`).
+/// See [`EngineBuildError`]. Common cases:
+/// - [`EngineBuildError::FromScratchNotSupported`] — `FROM scratch` not yet handled.
+/// - [`EngineBuildError::AddFromUnknownStage`] / [`EngineBuildError::AddFromForwardReference`] / [`EngineBuildError::AddFromSelf`]
+///   — invalid cross-stage `ADD --from`.
+/// - [`EngineBuildError::MissingSecret`] — RUN referenced a secret id not supplied via `options.secrets`.
+/// - [`EngineBuildError::RunFailed`] — a RUN step exited non-zero.
 pub async fn build(
     layout: &ImageLayout,
     context_dir: &Path,
@@ -318,6 +424,12 @@ pub async fn build(
     };
     let runtime = LibcontainerRuntime::new(&state_root_path)?;
 
+    // Materialise build-time secrets once, up front. Each
+    // `RUN --mount=type=secret,id=<id>` step looks the id up in this
+    // bag at execution time. Drop guards in `ResolvedSecrets` clean up
+    // env-sourced tempfiles when this function returns.
+    let secrets = resolve_secrets(&options.secrets)?;
+
     // Walk stages in AST order. Each non-final stage emits an internal
     // OCI image into the layout under a deterministic temp ref so the
     // next stage's `ADD --from` can read its rootfs back. The last
@@ -341,6 +453,7 @@ pub async fn build(
             &stage_ref,
             &runtime,
             &cache,
+            &secrets,
         )
         .await?;
         if let Some(name) = stage.name.as_ref() {
@@ -383,6 +496,7 @@ async fn build_one_stage(
     stage_ref: &str,
     runtime: &LibcontainerRuntime,
     cache: &StepCache,
+    secrets: &ResolvedSecrets,
 ) -> Result<ImageIndexEntry, EngineBuildError> {
     let from_ref_str = match &stage.from.source {
         FromSource::Scratch => return Err(EngineBuildError::FromScratchNotSupported),
@@ -417,6 +531,7 @@ async fn build_one_stage(
             layout,
             cache,
             produced,
+            secrets,
         )?;
     }
 
@@ -722,12 +837,18 @@ fn add_source_digest(src: &Path) -> Result<String, EngineBuildError> {
 }
 
 /// Build a cache key for a RUN step.
+///
+/// Folds in parent diff-id chain + argv + env + cwd + user +
+/// referenced-secret IDs. Secret *content* is never hashed — that's
+/// BuildKit's convention too (unchanged recipe + rotated secret = cache
+/// hit). Changing which secret a RUN references DOES bust the cache.
 fn run_cache_key(
     parent: &str,
     argv: &[String],
     env: &[String],
     cwd: Option<&str>,
     user: Option<&str>,
+    secret_ids: &[String],
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"RUN\n");
@@ -746,6 +867,14 @@ fn run_cache_key(
     hasher.update(cwd.unwrap_or("").as_bytes());
     hasher.update(b"\nuser:");
     hasher.update(user.unwrap_or("").as_bytes());
+    hasher.update(b"\nsecrets:\n");
+    // Sort so cache key is independent of declaration order.
+    let mut ids = secret_ids.to_vec();
+    ids.sort();
+    for id in &ids {
+        hasher.update(id.as_bytes());
+        hasher.update(b"\n");
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -792,9 +921,12 @@ fn apply_directive(
     layout: &ImageLayout,
     cache: &StepCache,
     produced: &BTreeMap<String, String>,
+    secrets: &ResolvedSecrets,
 ) -> Result<(), EngineBuildError> {
     match directive {
-        Directive::Run(run) => apply_run(state, run, bundle, runtime, step_n, layout, cache),
+        Directive::Run(run) => {
+            apply_run(state, run, bundle, runtime, step_n, layout, cache, secrets)
+        }
         Directive::Add(add) => apply_add(state, add, context_dir, layout, cache, produced),
         Directive::Workdir(wd) => {
             apply_workdir(state, wd);
@@ -863,6 +995,7 @@ fn apply_run(
     step_n: u32,
     layout: &ImageLayout,
     cache: &StepCache,
+    secrets: &ResolvedSecrets,
 ) -> Result<(), EngineBuildError> {
     // Build argv: exec form → as-is; shell form → current_shell + command.
     let (argv, history_summary) = match &run.command {
@@ -883,11 +1016,45 @@ fn apply_run(
     let cwd = state.image_config.container.working_dir.clone();
     let user = state.image_config.container.user.clone();
 
+    // Build secret bind-mounts requested by this RUN's `--mount=type=secret`
+    // options. The cache key folds in the secret IDs (so a recipe edit
+    // referencing a different secret busts the cache) but NOT the
+    // secret bytes (matching BuildKit: an unchanged recipe gets a
+    // cache hit even if the underlying secret value rotates).
+    let mut bind_mounts: Vec<umf_engine::runtime::BindMount> = Vec::new();
+    let mut referenced_secret_ids: Vec<String> = Vec::new();
+    for mount in &run.mounts {
+        match &mount.kind {
+            umf_core::ast::RunMountKind::Secret { id, target } => {
+                let id_str = id.value.as_str().to_string();
+                referenced_secret_ids.push(id_str.clone());
+                let host_path = secrets
+                    .host_path_for(&id_str)
+                    .ok_or_else(|| EngineBuildError::MissingSecret(id_str.clone()))?;
+                let container_path = match target {
+                    Some(t) => PathBuf::from(t.value.as_str()),
+                    None => PathBuf::from(format!("/run/secrets/{id_str}")),
+                };
+                bind_mounts.push(umf_engine::runtime::BindMount {
+                    host_path: host_path.to_path_buf(),
+                    container_path,
+                    read_only: true,
+                });
+            }
+        }
+    }
+
     // Cache lookup. The key folds in cumulative parent state, argv,
-    // env, working dir, and user — so any of those changing busts
-    // the cache.
+    // env, working dir, user, and the IDs of any referenced secrets.
     let parent = parent_state_hash(state);
-    let key = run_cache_key(&parent, &argv, &env, cwd.as_deref(), user.as_deref());
+    let key = run_cache_key(
+        &parent,
+        &argv,
+        &env,
+        cwd.as_deref(),
+        user.as_deref(),
+        &referenced_secret_ids,
+    );
     if let Some(entry) = cache.lookup(&key)
         && let Some(reused) = layer_from_cache(layout, &entry)?
     {
@@ -915,6 +1082,7 @@ fn apply_run(
         env,
         working_dir: cwd,
         user,
+        bind_mounts,
     };
 
     let outcome = runtime.run(bundle, &spec)?;
@@ -1898,6 +2066,7 @@ ADD --from=builder /work/output /usr/local/bin/app
             &["PATH=/usr/bin".into()],
             Some("/"),
             None,
+            &[],
         );
         let b = run_cache_key(
             "parent-state",
@@ -1905,15 +2074,60 @@ ADD --from=builder /work/output /usr/local/bin/app
             &["PATH=/usr/bin".into()],
             Some("/"),
             None,
+            &[],
         );
         assert_eq!(a, b);
     }
 
     #[test]
     fn run_cache_key_changes_when_argv_changes() {
-        let a = run_cache_key("parent", &["echo".into(), "hi".into()], &[], None, None);
-        let b = run_cache_key("parent", &["echo".into(), "bye".into()], &[], None, None);
+        let a = run_cache_key(
+            "parent",
+            &["echo".into(), "hi".into()],
+            &[],
+            None,
+            None,
+            &[],
+        );
+        let b = run_cache_key(
+            "parent",
+            &["echo".into(), "bye".into()],
+            &[],
+            None,
+            None,
+            &[],
+        );
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn run_cache_key_changes_when_referenced_secrets_change() {
+        let none = run_cache_key("parent", &["sh".into()], &[], None, None, &[]);
+        let one = run_cache_key(
+            "parent",
+            &["sh".into()],
+            &[],
+            None,
+            None,
+            &["signing-key".into()],
+        );
+        let two = run_cache_key(
+            "parent",
+            &["sh".into()],
+            &[],
+            None,
+            None,
+            &["signing-key".into(), "registry-token".into()],
+        );
+        assert_ne!(none, one);
+        assert_ne!(one, two);
+    }
+
+    #[test]
+    fn run_cache_key_independent_of_secret_id_order() {
+        let a = run_cache_key("p", &[], &[], None, None, &["a".into(), "b".into()]);
+        let b = run_cache_key("p", &[], &[], None, None, &["b".into(), "a".into()]);
+        assert_eq!(a, b);
     }
 
     // ── UMF-native semantics — directives that emit synthesised

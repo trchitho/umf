@@ -85,6 +85,7 @@ async fn alpine_echo_lands_in_upper_dir() {
         env: Vec::new(),
         working_dir: Some("/".to_string()),
         user: None,
+        bind_mounts: Vec::new(),
     };
 
     let outcome = runtime.run(&mut bundle, &spec).expect("engine run");

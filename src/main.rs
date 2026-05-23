@@ -29,7 +29,9 @@ use thiserror::Error;
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use umf_builder::disk::{DiskBuildError, DiskBuildOptions, build_vm};
-use umf_builder::engine_build::{EngineBuildError, EngineBuildOptions, build as engine_build};
+use umf_builder::engine_build::{
+    EngineBuildError, EngineBuildOptions, SecretInput, SecretSource, build as engine_build,
+};
 use umf_builder::host_requirements::{
     DetectedRuntimes, KvmStatus, MissingRuntimeError, compute_requirements, detect_all,
     detect_all_for, verify_requirements, verify_requirements_for,
@@ -87,6 +89,14 @@ enum Command {
         /// preflight (qemu-system-<arch> detection).
         #[arg(long)]
         platform: Option<String>,
+        /// Build-time secret in `id=<id>,src=<path>` or
+        /// `id=<id>,env=<NAME>` form, matching BuildKit. Repeatable.
+        /// Secrets are bind-mounted at `/run/secrets/<id>` (or the
+        /// directive's explicit `target=`) for the duration of any
+        /// RUN step that references them via `RUN --mount=type=secret,
+        /// id=<id>`. Never enters a layer.
+        #[arg(long, value_name = "SPEC")]
+        secret: Vec<String>,
         /// Container target: push the built image to the registry implied
         /// by `--tag`.
         #[arg(long)]
@@ -190,6 +200,7 @@ fn main() -> ExitCode {
             path,
             tag,
             platform,
+            secret,
             push,
             layout_dir,
             insecure_registry,
@@ -209,6 +220,7 @@ fn main() -> ExitCode {
             path: &path,
             tag: tag.as_deref(),
             platform,
+            secret_specs: &secret,
             push,
             layout_dir_override: layout_dir.as_deref(),
             insecure_registry,
@@ -385,6 +397,8 @@ enum CliBuildError {
     Parse,
     #[error("--tag must be a valid OCI reference: {0}")]
     InvalidTag(String),
+    #[error("--secret spec {0:?}: {1}")]
+    InvalidSecretSpec(String, String),
     #[error("cannot resolve layout directory: {0}")]
     LayoutDir(String),
     #[error("--tag is required for container builds (got `FROM {0}`)")]
@@ -393,6 +407,8 @@ enum CliBuildError {
     MissingDiskOut,
     #[error("--push is only meaningful for container builds")]
     PushOnVm,
+    #[error("--secret is only meaningful for container builds")]
+    SecretOnVm,
     #[error("--password-stdin requires --username")]
     PasswordStdinWithoutUsername,
     #[error("failed to read password from stdin: {0}")]
@@ -417,6 +433,7 @@ struct BuildArgs<'a> {
     path: &'a Path,
     tag: Option<&'a str>,
     platform: Option<String>,
+    secret_specs: &'a [String],
     push: bool,
     layout_dir_override: Option<&'a Path>,
     insecure_registry: bool,
@@ -526,8 +543,17 @@ fn run_container_build(
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let secrets = args
+        .secret_specs
+        .iter()
+        .map(|s| parse_secret_spec(s).map_err(|e| CliBuildError::InvalidSecretSpec(s.clone(), e)))
+        .collect::<Result<Vec<_>, _>>()?;
+
     info!(engine = "umf", "container build");
-    let engine_options = EngineBuildOptions::default();
+    let engine_options = EngineBuildOptions {
+        secrets,
+        ..EngineBuildOptions::default()
+    };
     let entry = rt.block_on(engine_build(
         layout,
         &context_dir,
@@ -568,9 +594,14 @@ fn run_vm_build(
 ) -> Result<(), CliBuildError> {
     let disk_out = args.disk_out.ok_or(CliBuildError::MissingDiskOut)?;
 
-    // Container-only flag — VM target doesn't get a manifest to push.
+    // Container-only flags — VM target doesn't get a manifest to push,
+    // and secrets are container-engine specific (the VM target's RUN
+    // backend is qemu, which is wired separately).
     if args.push {
         return Err(CliBuildError::PushOnVm);
+    }
+    if !args.secret_specs.is_empty() {
+        return Err(CliBuildError::SecretOnVm);
     }
     let architecture = match &args.platform {
         Some(p) => Architecture::from_platform_str(p)
@@ -662,6 +693,33 @@ fn run_vm_build(
         staging = staging_descr,
     );
     Ok(())
+}
+
+/// Parse a `--secret id=<id>,src=<path>` / `id=<id>,env=<NAME>` spec
+/// string. Mirrors BuildKit's CLI shape.
+fn parse_secret_spec(spec: &str) -> Result<SecretInput, String> {
+    let mut id: Option<String> = None;
+    let mut src: Option<PathBuf> = None;
+    let mut env: Option<String> = None;
+    for pair in spec.split(',') {
+        let (k, v) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("missing `=` in `{pair}`"))?;
+        match k {
+            "id" => id = Some(v.to_string()),
+            "src" => src = Some(PathBuf::from(v)),
+            "env" => env = Some(v.to_string()),
+            other => return Err(format!("unknown key {other:?} (expected id, src, env)")),
+        }
+    }
+    let id = id.ok_or_else(|| "missing id=<id>".to_string())?;
+    let source = match (src, env) {
+        (Some(p), None) => SecretSource::File(p),
+        (None, Some(name)) => SecretSource::Env { name },
+        (Some(_), Some(_)) => return Err("specify exactly one of src= or env=".to_string()),
+        (None, None) => return Err("specify src=<path> or env=<NAME>".to_string()),
+    };
+    Ok(SecretInput { id, source })
 }
 
 fn default_layout_dir() -> Result<PathBuf, CliBuildError> {
