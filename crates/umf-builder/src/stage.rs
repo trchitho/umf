@@ -52,16 +52,16 @@ pub enum BuildError {
         hint: &'static str,
     },
 
-    /// A directive whose UMF semantics the current docker-dispatch backend
-    /// cannot faithfully honor was encountered.
+    /// A directive whose UMF semantics the docker-dispatch backend cannot
+    /// faithfully honor was encountered. The umf-engine path handles these
+    /// natively — the actionable fix is to switch backends.
     ///
-    /// Temporary measure while the UMF-native engine is being built — once
-    /// the new engine ships the gated semantics, this variant goes away.
     /// The `span` carries the directive's source position so the CLI can
-    /// render an ariadne diagnostic if it wants.
+    /// render an ariadne diagnostic if it wants. This whole variant
+    /// disappears when #79 cuts the docker dispatch entirely.
     #[error(
         "{directive} cannot be lowered through the docker-dispatch backend ({reason}); \
-        this is a temporary restriction while the UMF-native build engine is being implemented"
+        rebuild with `--engine=umf` — the UMF-native engine implements these semantics directly"
     )]
     DockerDispatchUnsupported {
         /// Name of the directive that was rejected.
