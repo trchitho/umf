@@ -22,7 +22,7 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use thiserror::Error;
 use tracing::{debug, info, warn};
@@ -201,31 +201,15 @@ fn pick_init_system(stage: &Stage) -> Result<Option<InitSystemKind>, RuntimeConf
 }
 
 fn write_hostname(root: &Path, value: &str) -> Result<(), RuntimeConfigError> {
-    let etc = root.join("etc");
-    fs::create_dir_all(&etc)?;
-    let mut f = fs::File::create(etc.join("hostname"))?;
-    writeln!(f, "{value}")?;
-    Ok(())
+    Ok(crate::runtime_writer::write_hostname(root, value)?)
 }
 
 fn write_locale_conf(root: &Path, value: &str) -> Result<(), RuntimeConfigError> {
-    let etc = root.join("etc");
-    fs::create_dir_all(&etc)?;
-    let mut f = fs::File::create(etc.join("locale.conf"))?;
-    writeln!(f, "LANG={value}")?;
-    Ok(())
+    Ok(crate::runtime_writer::write_locale(root, value)?)
 }
 
 fn write_localtime_symlink(root: &Path, zone: &str) -> Result<(), RuntimeConfigError> {
-    let etc = root.join("etc");
-    fs::create_dir_all(&etc)?;
-    let localtime = etc.join("localtime");
-    if localtime.exists() || localtime.is_symlink() {
-        fs::remove_file(&localtime)?;
-    }
-    let target = PathBuf::from("/usr/share/zoneinfo").join(zone);
-    std::os::unix::fs::symlink(&target, &localtime)?;
-    Ok(())
+    Ok(crate::runtime_writer::write_timezone(root, zone)?)
 }
 
 fn write_nftables(
@@ -268,37 +252,17 @@ fn enable_service(
     init_system: Option<InitSystemKind>,
     service: &ServiceUnitName,
 ) -> Result<bool, RuntimeConfigError> {
-    match init_system {
-        Some(InitSystemKind::Systemd) => {
-            let unit = service.with_default_suffix(UnitSuffix::Service);
-            let wants_dir = root
-                .join("etc")
-                .join("systemd")
-                .join("system")
-                .join("multi-user.target.wants");
-            fs::create_dir_all(&wants_dir)?;
-            let link = wants_dir.join(&unit);
-            if link.exists() || link.is_symlink() {
-                fs::remove_file(&link)?;
-            }
-            let target = PathBuf::from("/usr/lib/systemd/system").join(&unit);
-            std::os::unix::fs::symlink(&target, &link)?;
-            Ok(true)
-        }
-        Some(InitSystemKind::OpenRc) => {
-            let service_name = service.bare_name();
-            let runlevel_dir = root.join("etc").join("runlevels").join("default");
-            fs::create_dir_all(&runlevel_dir)?;
-            let link = runlevel_dir.join(service_name);
-            if link.exists() || link.is_symlink() {
-                fs::remove_file(&link)?;
-            }
-            let target = PathBuf::from("/etc/init.d").join(service_name);
-            std::os::unix::fs::symlink(&target, &link)?;
-            Ok(true)
-        }
-        Some(InitSystemKind::Binary) | None => Ok(false),
-    }
+    use crate::runtime_writer::{InitSystem as RwInit, write_enable_link};
+    let (unit, init) = match init_system {
+        Some(InitSystemKind::Systemd) => (
+            service.with_default_suffix(UnitSuffix::Service),
+            RwInit::Systemd,
+        ),
+        Some(InitSystemKind::OpenRc) => (service.bare_name().to_string(), RwInit::OpenRc),
+        Some(InitSystemKind::Binary) | None => return Ok(false),
+    };
+    write_enable_link(root, init, &unit)?;
+    Ok(true)
 }
 
 /// Disable a service. For systemd this is a "mask" — symlink to /dev/null
@@ -313,17 +277,16 @@ fn disable_service(
     match init_system {
         Some(InitSystemKind::Systemd) => {
             let unit = service.with_default_suffix(UnitSuffix::Service);
-            // Mask: symlink the unit to /dev/null in /etc/systemd/system.
-            let system_dir = root.join("etc").join("systemd").join("system");
-            fs::create_dir_all(&system_dir)?;
-            let link = system_dir.join(&unit);
-            if link.exists() || link.is_symlink() {
-                fs::remove_file(&link)?;
-            }
-            std::os::unix::fs::symlink(PathBuf::from("/dev/null"), &link)?;
+            crate::runtime_writer::write_systemd_mask(root, &unit)?;
             Ok(true)
         }
         Some(InitSystemKind::OpenRc) => {
+            // VM target writes directly to the staging rootfs, so we
+            // physically remove the runlevel symlink rather than emit
+            // an OCI whiteout (whiteouts only make sense for layer
+            // formats). The container target's `apply_disable` in
+            // `engine_build.rs` handles its own OpenRC DISABLE via
+            // [`crate::runtime_writer::write_oci_whiteout`].
             let service_name = service.bare_name();
             let link = root
                 .join("etc")
@@ -347,6 +310,7 @@ fn disable_service(
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use umf_parser::parse;
 
     fn first_stage_from(src: &str) -> umf_core::ast::Stage {
@@ -386,7 +350,10 @@ mod tests {
         assert_eq!(report.timezone.as_deref(), Some("Europe/Paris"));
         let path = staging.path().join("etc").join("localtime");
         let target = fs::read_link(&path).unwrap();
-        assert_eq!(target, PathBuf::from("/usr/share/zoneinfo/Europe/Paris"));
+        // Symlink is relative (`../usr/share/zoneinfo/<zone>`) so it
+        // resolves inside the image's rootfs regardless of mount setup —
+        // standardised in runtime_writer at #80.
+        assert_eq!(target, PathBuf::from("../usr/share/zoneinfo/Europe/Paris"));
     }
 
     #[test]

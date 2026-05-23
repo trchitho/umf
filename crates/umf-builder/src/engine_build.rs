@@ -1298,49 +1298,34 @@ fn apply_disable(state: &mut BuildState, d: &Disable) {
     });
 }
 
-/// HOSTNAME → synthesise an `etc/hostname` layer.
+/// HOSTNAME → synthesise an `etc/hostname` layer via
+/// [`crate::runtime_writer::write_hostname`].
 fn apply_hostname(state: &mut BuildState, h: &Hostname) -> Result<(), EngineBuildError> {
     let value = h.hostname.value.as_str().to_string();
     let history_line = format!("HOSTNAME {value}");
-    let mut content = value.clone();
-    content.push('\n');
-    let upper = stage_single_file_upper("etc/hostname", content.as_bytes())?;
+    let upper = stage_upper_via(|root| crate::runtime_writer::write_hostname(root, &value))?;
     state.push_new_layer(upper, history_line)?;
     Ok(())
 }
 
-/// LOCALE → synthesise an `etc/locale.conf` layer (systemd convention).
+/// LOCALE → synthesise an `etc/locale.conf` layer (systemd convention)
+/// via [`crate::runtime_writer::write_locale`].
 fn apply_locale(state: &mut BuildState, l: &Locale) -> Result<(), EngineBuildError> {
     let value = l.locale.value.as_str().to_string();
     let history_line = format!("LOCALE {value}");
-    let body = format!("LANG={value}\n");
-    let upper = stage_single_file_upper("etc/locale.conf", body.as_bytes())?;
+    let upper = stage_upper_via(|root| crate::runtime_writer::write_locale(root, &value))?;
     state.push_new_layer(upper, history_line)?;
     Ok(())
 }
 
-/// TIMEZONE → synthesise `etc/localtime` (symlink → zoneinfo) +
-/// `etc/timezone` (plain text) in a single layer.
-///
-/// The symlink target is relative (`../usr/share/zoneinfo/<zone>`) so
-/// it resolves correctly inside the image's rootfs regardless of the
-/// container runtime's mount namespace setup. The base image is
-/// expected to carry the zoneinfo files; a dangling symlink is the
-/// operator's problem to fix.
+/// TIMEZONE → synthesise `etc/localtime` (relative symlink → zoneinfo)
+/// plus `etc/timezone` (plain text) in a single layer via
+/// [`crate::runtime_writer::write_timezone`].
 fn apply_timezone(state: &mut BuildState, t: &Timezone) -> Result<(), EngineBuildError> {
     let zone = t.timezone.value.as_str().to_string();
     let history_line = format!("TIMEZONE {zone}");
-
-    let upper_holder = TempDir::new()?;
-    let upper_root = upper_holder.path().join("upper");
-    let etc = upper_root.join("etc");
-    std::fs::create_dir_all(&etc)?;
-    std::fs::write(etc.join("timezone"), format!("{zone}\n"))?;
-    let link_target = format!("../usr/share/zoneinfo/{zone}");
-    std::os::unix::fs::symlink(&link_target, etc.join("localtime"))?;
-
-    let persisted = PersistedUpper::from_owned_tempdir(upper_holder, upper_root);
-    state.push_new_layer(persisted, history_line)?;
+    let upper = stage_upper_via(|root| crate::runtime_writer::write_timezone(root, &zone))?;
+    state.push_new_layer(upper, history_line)?;
     Ok(())
 }
 
@@ -1399,57 +1384,50 @@ fn materialise_systemd_unit(
     action: &UnitAction,
 ) -> Result<(), EngineBuildError> {
     match action.op {
-        UnitOp::Enable => {
-            let dir = upper_root.join("etc/systemd/system/multi-user.target.wants");
-            std::fs::create_dir_all(&dir)?;
-            let link_target = format!("/usr/lib/systemd/system/{}", action.unit);
-            std::os::unix::fs::symlink(&link_target, dir.join(&action.unit))?;
-        }
-        UnitOp::Disable => {
-            let dir = upper_root.join("etc/systemd/system");
-            std::fs::create_dir_all(&dir)?;
-            std::os::unix::fs::symlink("/dev/null", dir.join(&action.unit))?;
-        }
+        UnitOp::Enable => crate::runtime_writer::write_enable_link(
+            upper_root,
+            crate::runtime_writer::InitSystem::Systemd,
+            &action.unit,
+        )?,
+        UnitOp::Disable => crate::runtime_writer::write_systemd_mask(upper_root, &action.unit)?,
     }
     Ok(())
 }
 
 /// OpenRC convention:
-/// - ENABLE: `/etc/runlevels/default/<unit>` → `/etc/init.d/<unit>`.
+/// - ENABLE: standard runlevel symlink via [`crate::runtime_writer`].
 /// - DISABLE: OCI whiteout marker (`.wh.<unit>`) under
-///   `/etc/runlevels/default/`. The runtime overlay reads this as a
-///   deletion of the lower-layer entry.
+///   `/etc/runlevels/default/`. The container target writes a whiteout
+///   so the runtime overlay reads it as a deletion of the lower-layer
+///   entry. (The VM target's `runtime_config.rs` removes physically
+///   instead, since staging IS the rootfs being built.)
 fn materialise_openrc_unit(upper_root: &Path, action: &UnitAction) -> Result<(), EngineBuildError> {
     match action.op {
-        UnitOp::Enable => {
-            let dir = upper_root.join("etc/runlevels/default");
-            std::fs::create_dir_all(&dir)?;
-            let link_target = format!("/etc/init.d/{}", action.unit);
-            std::os::unix::fs::symlink(&link_target, dir.join(&action.unit))?;
-        }
-        UnitOp::Disable => {
-            let dir = upper_root.join("etc/runlevels/default");
-            std::fs::create_dir_all(&dir)?;
-            std::fs::write(dir.join(format!(".wh.{}", action.unit)), b"")?;
-        }
+        UnitOp::Enable => crate::runtime_writer::write_enable_link(
+            upper_root,
+            crate::runtime_writer::InitSystem::OpenRc,
+            &action.unit,
+        )?,
+        UnitOp::Disable => crate::runtime_writer::write_oci_whiteout(
+            upper_root,
+            &format!("etc/runlevels/default/{}", action.unit),
+        )?,
     }
     Ok(())
 }
 
-/// Helper: build a tempdir containing a single file at `relative_path`
-/// with `content`, ready to be packaged as a layer.
-fn stage_single_file_upper(
-    relative_path: &str,
-    content: &[u8],
-) -> Result<PersistedUpper, EngineBuildError> {
+/// Helper: build a tempdir, invoke `apply` against its `upper/`
+/// subdirectory, and wrap the result as a `PersistedUpper` for
+/// packaging into a layer. Used by `apply_hostname` / `apply_locale` /
+/// `apply_timezone` to share the staging boilerplate.
+fn stage_upper_via<F>(apply: F) -> Result<PersistedUpper, EngineBuildError>
+where
+    F: FnOnce(&Path) -> std::io::Result<()>,
+{
     let upper_holder = TempDir::new()?;
     let upper_root = upper_holder.path().join("upper");
     std::fs::create_dir_all(&upper_root)?;
-    let dest = upper_root.join(relative_path);
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    std::fs::write(&dest, content)?;
+    apply(&upper_root)?;
     Ok(PersistedUpper::from_owned_tempdir(upper_holder, upper_root))
 }
 

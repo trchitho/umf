@@ -23,4 +23,5 @@ pub mod introspect;
 pub mod kernel;
 pub mod resolver;
 pub mod runtime_config;
+pub mod runtime_writer;
 pub mod vm_runner;
