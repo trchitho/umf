@@ -42,6 +42,16 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: subprocess guardrail
+        # Enforces the "no scattered Command::new for container runtimes
+        # / VMM binaries" contract from #101 (Round 7). The script
+        # passes only when every shell-out to runc/crun/youki/docker/
+        # podman is gone, and qemu / cloud-hypervisor spawn calls live
+        # only inside their per-backend spawn helper. See the script
+        # for the temporary allowlist (round-trip tests scheduled for
+        # removal with #100).
+        run: ./scripts/check-subprocess-calls.sh
+
       - name: cargo test
         run: cargo test --workspace --no-fail-fast
 

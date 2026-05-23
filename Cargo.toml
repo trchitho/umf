@@ -112,6 +112,12 @@ async-trait = "0.1"
 # tracks upstream QEMU's QAPI JSON schema (types are codegen'd), so
 # device-hotplug / status-query / shutdown surfaces stay in sync.
 qapi = { version = "0.15", features = ["qmp", "async-tokio-all"] }
+# Cloud Hypervisor control via the OpenAPI REST socket — used by
+# `umf-vmm`'s cloud_hypervisor backend. Auto-generated from the
+# upstream OpenAPI YAML; if its release cadence slips behind upstream
+# we can regenerate locally via the `xtask regen-ch-client` step
+# (see crates/xtask/) without changing the public dep.
+cloud-hypervisor-client = "0.6"
 # Dev-only — CLI integration tests + builder integration tests.
 assert_cmd = "2"
 insta = { version = "1", features = ["json"] }

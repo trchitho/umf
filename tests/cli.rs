@@ -84,7 +84,7 @@ fn run_vmm_without_disk_errors_helpfully() {
         .args(["run", "--vmm=qemu", "fake-ref"])
         .assert()
         .failure()
-        .stderr(contains("--vmm=qemu requires --disk"));
+        .stderr(contains("--vmm requires --disk"));
 }
 
 #[test]
@@ -109,7 +109,19 @@ fn run_unknown_vmm_backend_errors_with_hint() {
         .assert()
         .failure()
         .stderr(contains("unknown --vmm backend"))
-        .stderr(contains("qemu"));
+        .stderr(contains("qemu"))
+        .stderr(contains("ch"));
+}
+
+#[test]
+fn run_help_mentions_both_vmm_backends() {
+    umf()
+        .args(["run", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("qemu"))
+        .stdout(contains("ch"))
+        .stdout(contains("Cloud Hypervisor"));
 }
 
 /// `umf run` against a VM-typed artifact should refuse with a clear

@@ -15,11 +15,15 @@ use crate::error::VmError;
 use crate::handle::VmHandle;
 use crate::runtime::{BootSource, ControlMode, DisplayMode, PortForward, VmSpec};
 
+// `validate_spec_inputs` lives in `crate::backends::common` — shared
+// across the qemu + cloud-hypervisor backends so the fail-fast disk /
+// firmware / kernel existence check is consistent.
+
 /// Spawn `binary` (`qemu-system-x86_64`, `qemu-system-aarch64`, ...)
 /// with `spec` applied. Returns a [`VmHandle`] with the live child + the
 /// QMP socket path when [`ControlMode::Channel`] was requested.
 pub async fn spawn_qemu(binary: &str, spec: &VmSpec) -> Result<VmHandle, VmError> {
-    validate_spec_inputs(spec)?;
+    crate::backends::common::validate_spec_inputs(spec)?;
 
     // QMP socket lives in a per-VM tempdir so concurrent VMs can't
     // collide. The tempdir is leaked into the handle so it survives
@@ -64,41 +68,6 @@ pub async fn spawn_qemu(binary: &str, spec: &VmSpec) -> Result<VmHandle, VmError
         control_socket: qmp_socket,
         id,
     })
-}
-
-/// Validate that paths the spec references actually exist on disk.
-/// Fail-fast: better to surface `disk image missing` here than have
-/// qemu emit it as a generic error string later.
-fn validate_spec_inputs(spec: &VmSpec) -> Result<(), VmError> {
-    match &spec.boot {
-        BootSource::Disk { path, firmware } => {
-            ensure_readable(path, "disk image")?;
-            if let Some(fw) = firmware {
-                ensure_readable(fw, "firmware")?;
-            }
-        }
-        BootSource::DirectKernel { kernel, initrd, .. } => {
-            ensure_readable(kernel, "kernel image")?;
-            ensure_readable(initrd, "initramfs")?;
-        }
-    }
-    Ok(())
-}
-
-fn ensure_readable(path: &Path, label: &str) -> Result<(), VmError> {
-    if !path.exists() {
-        return Err(VmError::InputUnusable {
-            path: path.to_path_buf(),
-            reason: format!("{label} not found"),
-        });
-    }
-    if !path.is_file() {
-        return Err(VmError::InputUnusable {
-            path: path.to_path_buf(),
-            reason: format!("{label} is not a regular file"),
-        });
-    }
-    Ok(())
 }
 
 /// Assemble the qemu argv from `spec`.

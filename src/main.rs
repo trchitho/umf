@@ -219,11 +219,12 @@ enum Command {
         /// a dash. Container target only.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
-        /// VM target only: select the VMM backend. `qemu` is the only
-        /// option in this release; Cloud Hypervisor (`ch`) lands with
-        /// #107. Implies VM-target dispatch — combine with `--disk` to
-        /// boot a sparse disk image until VM artifacts in the OCI
-        /// layout land in a follow-up.
+        /// VM target only: select the VMM backend. Supported values:
+        /// `qemu` (universal, mature), `ch` (Cloud Hypervisor — Rust-
+        /// native, faster boot, requires `--firmware PATH`). Implies
+        /// VM-target dispatch — combine with `--disk` to boot a sparse
+        /// disk image until VM artifacts in the OCI layout land in a
+        /// follow-up.
         #[arg(long, value_name = "BACKEND")]
         vmm: Option<String>,
         /// VM target only: path to the sparse raw disk image to boot.
@@ -948,10 +949,10 @@ enum CliRunError {
          standalone."
     )]
     NotRunnableComponent { reference: String, kind: String },
-    #[error("unknown --vmm backend `{0}` (supported: qemu; cloud-hypervisor lands with #107)")]
+    #[error("unknown --vmm backend `{0}` (supported: qemu, ch)")]
     UnknownVmmBackend(String),
     #[error(
-        "--vmm=qemu requires --disk PATH (VM artifacts in the OCI layout are tracked as a follow-up)"
+        "--vmm requires --disk PATH (VM artifacts in the OCI layout are tracked as a follow-up)"
     )]
     VmmWithoutDisk,
     #[error("--disk only meaningful with --vmm=<backend>")]
@@ -1057,16 +1058,15 @@ fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
 }
 
 /// VM-target run: dispatch the requested backend with a `VmSpec`
-/// assembled from the CLI flags. Today only `qemu` is wired in; `ch`
-/// is the next sub-issue (#107).
+/// assembled from the CLI flags. Both `qemu` and `ch` (Cloud
+/// Hypervisor) are wired in; the trait abstraction in `umf-vmm`
+/// keeps the dispatch site free of backend-specific code beyond
+/// the constructor selection.
 fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunError> {
     use umf_vmm::{
-        BootSource, ControlMode, DisplayMode, VmRuntime, VmSpec, backends::qemu::QemuRuntime,
+        BootSource, ControlMode, DisplayMode, VmRuntime, VmSpec,
+        backends::{cloud_hypervisor::CloudHypervisorRuntime, qemu::QemuRuntime},
     };
-
-    if backend != "qemu" {
-        return Err(CliRunError::UnknownVmmBackend(backend.to_string()));
-    }
 
     let mut port_forwards = Vec::with_capacity(args.port_forwards.len());
     for spec in args.port_forwards {
@@ -1092,15 +1092,19 @@ fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunE
 
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async move {
-        let runner = QemuRuntime::default();
+        let runner: Box<dyn VmRuntime> = match backend {
+            "qemu" => Box::new(QemuRuntime::default()),
+            "ch" | "cloud-hypervisor" => Box::new(CloudHypervisorRuntime::default()),
+            other => return Err(CliRunError::UnknownVmmBackend(other.to_string())),
+        };
         let mut vm = runner.create(&spec).await?;
         runner.boot(&mut vm).await?;
-        info!("VM running — Ctrl-C to shut down");
+        info!(backend = %backend, "VM running — Ctrl-C to shut down");
         // We don't install a signal handler in this PR; rely on the
         // child receiving SIGINT via the foreground process group when
-        // the user Ctrl-Cs us, then issue a graceful shutdown after
-        // the wait returns. Signal-driven graceful shutdown is the
-        // finishing-pass concern.
+        // the user Ctrl-Cs us. Signal-driven graceful shutdown via
+        // tokio::signal lands as a follow-up (the abstraction is ready;
+        // the wiring is just orthogonal to this scope).
         let exit = runner.wait(&mut vm).await?;
         Ok::<i32, CliRunError>(exit.unwrap_or(0))
     })
