@@ -398,14 +398,28 @@ fn build_tar(root: &Path) -> Result<Vec<u8>, RegistryError> {
                     format!("strip_prefix: {e}"),
                 ))
             })?;
-            if path.is_dir() {
+            // Use symlink_metadata so we classify symlinks correctly
+            // rather than chasing them and packing the target twice.
+            let meta = std::fs::symlink_metadata(path)?;
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(path)?;
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_mode(0o777);
+                header.set_uid(0);
+                header.set_gid(0);
+                header.set_size(0);
+                header.set_mtime(0);
+                header.set_cksum();
+                builder.append_link(&mut header, relative, &target)?;
+            } else if meta.is_dir() {
                 builder.append_dir(relative, path)?;
-            } else if path.is_file() {
+            } else if meta.is_file() {
                 let mut file = File::open(path)?;
                 builder.append_file(relative, &mut file)?;
             }
-            // Symlinks, sockets, fifos and other special files are skipped —
-            // we don't have a use case for them yet, and OCI tools tolerate
+            // Sockets, fifos and other special files are skipped — we
+            // don't have a use case for them yet, and OCI tools tolerate
             // their absence in a layer tarball.
         }
         builder.finish()?;
@@ -422,7 +436,10 @@ fn collect_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RegistryErro
     children.sort();
     for child in children {
         out.push(child.clone());
-        if child.is_dir() {
+        // Don't recurse into symlinks — we treat them as a single
+        // entry. `is_dir` chases symlinks; `symlink_metadata` does not.
+        let meta = std::fs::symlink_metadata(&child)?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
             collect_sorted(&child, out)?;
         }
     }

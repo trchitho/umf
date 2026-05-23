@@ -60,8 +60,9 @@ use tempfile::TempDir;
 use thiserror::Error;
 use tracing::{debug, info};
 use umf_core::ast::{
-    Add, AddSource, Ast, Directive, EntrypointInit, Env, FromSource, Label, Run, RunCommand, Shell,
-    ShellKind, User, Workdir,
+    Add, AddSource, Ast, Directive, Disable, Enable, EntrypointInit, Env, Expose, ExposeProtocol,
+    FromSource, Hostname, Label, Locale, Run, RunCommand, Shell, ShellKind, Timezone, User,
+    Workdir,
 };
 use umf_core::l0::L0Kind;
 use umf_engine::backends::LibcontainerRuntime;
@@ -163,6 +164,20 @@ pub enum EngineBuildError {
     AddFromSelf {
         /// The stage's own name.
         stage: String,
+    },
+
+    /// `ENABLE`/`DISABLE` requires an init-system `ENTRYPOINT` (`systemd`
+    /// or `openrc`). The stage either didn't set one or set a binary /
+    /// `none` ENTRYPOINT — there's no init to enable units against.
+    #[error(
+        "{directive} {unit}: no init system declared in this stage \
+        (ENABLE/DISABLE requires `ENTRYPOINT systemd` or `ENTRYPOINT openrc`)"
+    )]
+    EnableWithoutInit {
+        /// The directive that triggered the error (`ENABLE` or `DISABLE`).
+        directive: &'static str,
+        /// The unit name the directive asked about.
+        unit: String,
     },
 
     /// ADD source not found on disk relative to the build context.
@@ -405,6 +420,11 @@ async fn build_one_stage(
         )?;
     }
 
+    // Materialise any queued ENABLE/DISABLE actions as a final
+    // synthesised layer — done now so the init-system check has the
+    // full ENTRYPOINT picture for the stage.
+    materialise_pending_units(&mut state)?;
+
     let final_config = state.finalise_image_config();
     let final_layers = state.assemble_layer_chain()?;
 
@@ -427,6 +447,30 @@ struct BaseImage {
     config: ImageConfig,
 }
 
+/// Init system selected by the stage's ENTRYPOINT, when applicable.
+/// Drives `ENABLE`/`DISABLE` unit-symlink generation.
+#[derive(Debug, Clone, Copy)]
+enum InitSystem {
+    /// systemd (`ENTRYPOINT systemd`).
+    Systemd,
+    /// OpenRC (`ENTRYPOINT openrc`).
+    OpenRc,
+}
+
+/// Pending `ENABLE`/`DISABLE` action — applied at end of stage once
+/// the init system is known.
+#[derive(Debug, Clone)]
+struct UnitAction {
+    op: UnitOp,
+    unit: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UnitOp {
+    Enable,
+    Disable,
+}
+
 /// State we carry forward across directives.
 struct BuildState {
     /// Inherited from the FROM image, mutated by directives along the way.
@@ -441,6 +485,13 @@ struct BuildState {
     upper_guards: Vec<PersistedUpper>,
     /// Default shell argv for shell-form `RUN`. Updated by `SHELL`.
     current_shell: Vec<String>,
+    /// Init system the stage's `ENTRYPOINT` selects, if any. Used to
+    /// resolve queued `ENABLE`/`DISABLE` actions at end-of-stage.
+    init_system: Option<InitSystem>,
+    /// Pending unit symlink ops, materialised as a final synthesised
+    /// layer once the init system is known. Empty for stages without
+    /// `ENABLE`/`DISABLE`.
+    pending_units: Vec<UnitAction>,
 }
 
 impl BuildState {
@@ -457,6 +508,8 @@ impl BuildState {
             new_layers: Vec::new(),
             upper_guards: Vec::new(),
             current_shell: vec!["/bin/sh".to_string(), "-c".to_string()],
+            init_system: None,
+            pending_units: Vec::new(),
         }
     }
 
@@ -782,25 +835,22 @@ fn apply_directive(
         Directive::Rootfs(_) => Err(EngineBuildError::BootChainDirective {
             directive: "ROOTFS",
         }),
-        // UMF-native semantics not yet implemented on the engine path.
-        Directive::Expose(_) => Err(EngineBuildError::NotYetImplemented {
-            directive: "EXPOSE",
-        }),
-        Directive::Enable(_) => Err(EngineBuildError::NotYetImplemented {
-            directive: "ENABLE",
-        }),
-        Directive::Disable(_) => Err(EngineBuildError::NotYetImplemented {
-            directive: "DISABLE",
-        }),
-        Directive::Hostname(_) => Err(EngineBuildError::NotYetImplemented {
-            directive: "HOSTNAME",
-        }),
-        Directive::Locale(_) => Err(EngineBuildError::NotYetImplemented {
-            directive: "LOCALE",
-        }),
-        Directive::Timezone(_) => Err(EngineBuildError::NotYetImplemented {
-            directive: "TIMEZONE",
-        }),
+        // UMF-native semantics — implemented in #78.
+        Directive::Expose(e) => {
+            apply_expose(state, e);
+            Ok(())
+        }
+        Directive::Enable(e) => {
+            apply_enable(state, e);
+            Ok(())
+        }
+        Directive::Disable(d) => {
+            apply_disable(state, d);
+            Ok(())
+        }
+        Directive::Hostname(h) => apply_hostname(state, h),
+        Directive::Locale(l) => apply_locale(state, l),
+        Directive::Timezone(t) => apply_timezone(state, t),
     }
 }
 
@@ -1164,6 +1214,7 @@ fn apply_entrypoint(state: &mut BuildState, init: &EntrypointInit) -> Result<(),
             }
             argv.push(cmd.clone());
             state.image_config.container.entrypoint = Some(argv);
+            state.init_system = None;
             state.push_metadata_history(format!("ENTRYPOINT {cmd}"));
             Ok(())
         }
@@ -1171,19 +1222,235 @@ fn apply_entrypoint(state: &mut BuildState, init: &EntrypointInit) -> Result<(),
             let argv: Vec<String> = parts.iter().map(|p| p.value.clone()).collect();
             state.push_metadata_history(format!("ENTRYPOINT {}", argv.join(" ")));
             state.image_config.container.entrypoint = Some(argv);
+            state.init_system = None;
             Ok(())
         }
         EntrypointInit::None => {
             state.push_metadata_history("ENTRYPOINT none".to_string());
             state.image_config.container.entrypoint = None;
+            state.init_system = None;
             Ok(())
         }
-        EntrypointInit::Systemd | EntrypointInit::OpenRc => {
-            Err(EngineBuildError::BootChainDirective {
-                directive: "ENTRYPOINT systemd/openrc",
-            })
+        EntrypointInit::Systemd => {
+            // systemd as PID 1: canonical invocation is `/usr/sbin/init`
+            // on modern distros (and `/sbin/init` for legacy paths via
+            // symlinks). Engine path sets the entrypoint accordingly so
+            // the resulting image runs systemd when launched.
+            state.image_config.container.entrypoint = Some(vec!["/usr/sbin/init".to_string()]);
+            state.init_system = Some(InitSystem::Systemd);
+            state.push_metadata_history("ENTRYPOINT systemd".to_string());
+            Ok(())
+        }
+        EntrypointInit::OpenRc => {
+            state.image_config.container.entrypoint = Some(vec!["/sbin/openrc-init".to_string()]);
+            state.init_system = Some(InitSystem::OpenRc);
+            state.push_metadata_history("ENTRYPOINT openrc".to_string());
+            Ok(())
         }
     }
+}
+
+// ── UMF-native semantics ────────────────────────────────────────────────────
+
+/// EXPOSE → image-config metadata. UMF's spec calls for default-deny
+/// nftables emission, but on the container target we follow the user's
+/// directive in spirit while staying within OCI image-config: the
+/// `exposed_ports` field is what container runtimes (podman, containerd)
+/// surface to operators.
+///
+/// nftables emission lives in the VM/bootc/unikernel pipelines (where
+/// there's a host network stack to firewall), not in the container
+/// target's image-config.
+fn apply_expose(state: &mut BuildState, e: &Expose) {
+    let proto = match e.protocol {
+        ExposeProtocol::Tcp => "tcp",
+        ExposeProtocol::Udp => "udp",
+    };
+    let entry = format!("{}/{proto}", e.port);
+    if !state.image_config.container.exposed_ports.contains(&entry) {
+        state
+            .image_config
+            .container
+            .exposed_ports
+            .push(entry.clone());
+    }
+    state.push_metadata_history(format!("EXPOSE {entry}"));
+}
+
+/// ENABLE → queue a unit-symlink action; materialise at end-of-stage
+/// once the init system is known.
+fn apply_enable(state: &mut BuildState, e: &Enable) {
+    let unit = e.service.value.as_str().to_string();
+    state.push_metadata_history(format!("ENABLE {unit}"));
+    state.pending_units.push(UnitAction {
+        op: UnitOp::Enable,
+        unit,
+    });
+}
+
+/// DISABLE → queue a mask/whiteout action.
+fn apply_disable(state: &mut BuildState, d: &Disable) {
+    let unit = d.service.value.as_str().to_string();
+    state.push_metadata_history(format!("DISABLE {unit}"));
+    state.pending_units.push(UnitAction {
+        op: UnitOp::Disable,
+        unit,
+    });
+}
+
+/// HOSTNAME → synthesise an `etc/hostname` layer.
+fn apply_hostname(state: &mut BuildState, h: &Hostname) -> Result<(), EngineBuildError> {
+    let value = h.hostname.value.as_str().to_string();
+    let history_line = format!("HOSTNAME {value}");
+    let mut content = value.clone();
+    content.push('\n');
+    let upper = stage_single_file_upper("etc/hostname", content.as_bytes())?;
+    state.push_new_layer(upper, history_line)?;
+    Ok(())
+}
+
+/// LOCALE → synthesise an `etc/locale.conf` layer (systemd convention).
+fn apply_locale(state: &mut BuildState, l: &Locale) -> Result<(), EngineBuildError> {
+    let value = l.locale.value.as_str().to_string();
+    let history_line = format!("LOCALE {value}");
+    let body = format!("LANG={value}\n");
+    let upper = stage_single_file_upper("etc/locale.conf", body.as_bytes())?;
+    state.push_new_layer(upper, history_line)?;
+    Ok(())
+}
+
+/// TIMEZONE → synthesise `etc/localtime` (symlink → zoneinfo) +
+/// `etc/timezone` (plain text) in a single layer.
+///
+/// The symlink target is relative (`../usr/share/zoneinfo/<zone>`) so
+/// it resolves correctly inside the image's rootfs regardless of the
+/// container runtime's mount namespace setup. The base image is
+/// expected to carry the zoneinfo files; a dangling symlink is the
+/// operator's problem to fix.
+fn apply_timezone(state: &mut BuildState, t: &Timezone) -> Result<(), EngineBuildError> {
+    let zone = t.timezone.value.as_str().to_string();
+    let history_line = format!("TIMEZONE {zone}");
+
+    let upper_holder = TempDir::new()?;
+    let upper_root = upper_holder.path().join("upper");
+    let etc = upper_root.join("etc");
+    std::fs::create_dir_all(&etc)?;
+    std::fs::write(etc.join("timezone"), format!("{zone}\n"))?;
+    let link_target = format!("../usr/share/zoneinfo/{zone}");
+    std::os::unix::fs::symlink(&link_target, etc.join("localtime"))?;
+
+    let persisted = PersistedUpper::from_owned_tempdir(upper_holder, upper_root);
+    state.push_new_layer(persisted, history_line)?;
+    Ok(())
+}
+
+/// Materialise queued `ENABLE`/`DISABLE` actions into a final synthesised
+/// layer. Called after all directives have been processed for the stage —
+/// once we know the stage's init system.
+fn materialise_pending_units(state: &mut BuildState) -> Result<(), EngineBuildError> {
+    if state.pending_units.is_empty() {
+        return Ok(());
+    }
+
+    let Some(init) = state.init_system else {
+        // SAFETY: we returned early above when `pending_units` is empty,
+        // so `first()` is `Some` here. Clippy doesn't track that
+        // invariant; surface a synthesised error rather than `expect`.
+        let action = state.pending_units.first().ok_or_else(|| {
+            EngineError::runtime("BUG: pending_units empty after non-empty check", None)
+        })?;
+        return Err(EngineBuildError::EnableWithoutInit {
+            directive: match action.op {
+                UnitOp::Enable => "ENABLE",
+                UnitOp::Disable => "DISABLE",
+            },
+            unit: action.unit.clone(),
+        });
+    };
+
+    let upper_holder = TempDir::new()?;
+    let upper_root = upper_holder.path().join("upper");
+    std::fs::create_dir_all(&upper_root)?;
+
+    let actions = std::mem::take(&mut state.pending_units);
+    let mut history_lines: Vec<String> = Vec::new();
+    for action in &actions {
+        match init {
+            InitSystem::Systemd => materialise_systemd_unit(&upper_root, action)?,
+            InitSystem::OpenRc => materialise_openrc_unit(&upper_root, action)?,
+        }
+        let verb = match action.op {
+            UnitOp::Enable => "ENABLE",
+            UnitOp::Disable => "DISABLE",
+        };
+        history_lines.push(format!("{verb} {}", action.unit));
+    }
+    let history_line = history_lines.join("; ");
+    let persisted = PersistedUpper::from_owned_tempdir(upper_holder, upper_root);
+    state.push_new_layer(persisted, history_line)?;
+    Ok(())
+}
+
+/// systemd convention:
+/// - ENABLE: `/etc/systemd/system/multi-user.target.wants/<unit>` → `/usr/lib/systemd/system/<unit>`.
+/// - DISABLE: `/etc/systemd/system/<unit>` → `/dev/null` (masked).
+fn materialise_systemd_unit(
+    upper_root: &Path,
+    action: &UnitAction,
+) -> Result<(), EngineBuildError> {
+    match action.op {
+        UnitOp::Enable => {
+            let dir = upper_root.join("etc/systemd/system/multi-user.target.wants");
+            std::fs::create_dir_all(&dir)?;
+            let link_target = format!("/usr/lib/systemd/system/{}", action.unit);
+            std::os::unix::fs::symlink(&link_target, dir.join(&action.unit))?;
+        }
+        UnitOp::Disable => {
+            let dir = upper_root.join("etc/systemd/system");
+            std::fs::create_dir_all(&dir)?;
+            std::os::unix::fs::symlink("/dev/null", dir.join(&action.unit))?;
+        }
+    }
+    Ok(())
+}
+
+/// OpenRC convention:
+/// - ENABLE: `/etc/runlevels/default/<unit>` → `/etc/init.d/<unit>`.
+/// - DISABLE: OCI whiteout marker (`.wh.<unit>`) under
+///   `/etc/runlevels/default/`. The runtime overlay reads this as a
+///   deletion of the lower-layer entry.
+fn materialise_openrc_unit(upper_root: &Path, action: &UnitAction) -> Result<(), EngineBuildError> {
+    match action.op {
+        UnitOp::Enable => {
+            let dir = upper_root.join("etc/runlevels/default");
+            std::fs::create_dir_all(&dir)?;
+            let link_target = format!("/etc/init.d/{}", action.unit);
+            std::os::unix::fs::symlink(&link_target, dir.join(&action.unit))?;
+        }
+        UnitOp::Disable => {
+            let dir = upper_root.join("etc/runlevels/default");
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(dir.join(format!(".wh.{}", action.unit)), b"")?;
+        }
+    }
+    Ok(())
+}
+
+/// Helper: build a tempdir containing a single file at `relative_path`
+/// with `content`, ready to be packaged as a layer.
+fn stage_single_file_upper(
+    relative_path: &str,
+    content: &[u8],
+) -> Result<PersistedUpper, EngineBuildError> {
+    let upper_holder = TempDir::new()?;
+    let upper_root = upper_holder.path().join("upper");
+    std::fs::create_dir_all(&upper_root)?;
+    let dest = upper_root.join(relative_path);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&dest, content)?;
+    Ok(PersistedUpper::from_owned_tempdir(upper_holder, upper_root))
 }
 
 // ── Image / layer plumbing ──────────────────────────────────────────────────
@@ -1669,5 +1936,217 @@ ADD --from=builder /work/output /usr/local/bin/app
         let a = run_cache_key("parent", &["echo".into(), "hi".into()], &[], None, None);
         let b = run_cache_key("parent", &["echo".into(), "bye".into()], &[], None, None);
         assert_ne!(a, b);
+    }
+
+    // ── UMF-native semantics — directives that emit synthesised
+    //     upper-dirs without invoking libcontainer ─────────────────────
+
+    fn empty_state() -> BuildState {
+        let base = BaseImage {
+            layers: Vec::new(),
+            config: ImageConfig::default(),
+        };
+        BuildState::new(base)
+    }
+
+    fn upper_root_of_last(state: &BuildState) -> &Path {
+        state
+            .upper_guards
+            .last()
+            .expect("at least one upper guard")
+            .path()
+    }
+
+    #[test]
+    fn expose_appends_to_image_config_exposed_ports() {
+        let mut state = empty_state();
+        apply_expose(
+            &mut state,
+            &Expose {
+                port: 80,
+                protocol: ExposeProtocol::Tcp,
+                span: umf_core::ast::Span::new(0, 0),
+            },
+        );
+        apply_expose(
+            &mut state,
+            &Expose {
+                port: 443,
+                protocol: ExposeProtocol::Tcp,
+                span: umf_core::ast::Span::new(0, 0),
+            },
+        );
+        // Duplicate suppressed.
+        apply_expose(
+            &mut state,
+            &Expose {
+                port: 80,
+                protocol: ExposeProtocol::Tcp,
+                span: umf_core::ast::Span::new(0, 0),
+            },
+        );
+        assert_eq!(
+            state.image_config.container.exposed_ports,
+            vec!["80/tcp".to_string(), "443/tcp".to_string()],
+        );
+    }
+
+    #[test]
+    fn hostname_synthesises_etc_hostname_layer() {
+        let mut state = empty_state();
+        let hostname_value =
+            umf_core::types::HostnameValue::new("umf-host".to_string()).expect("valid hostname");
+        let h = Hostname {
+            hostname: umf_core::ast::Spanned::new(hostname_value, umf_core::ast::Span::new(0, 0)),
+            span: umf_core::ast::Span::new(0, 0),
+        };
+        apply_hostname(&mut state, &h).expect("apply_hostname");
+        let written = std::fs::read_to_string(upper_root_of_last(&state).join("etc/hostname"))
+            .expect("read etc/hostname");
+        assert_eq!(written, "umf-host\n");
+    }
+
+    #[test]
+    fn locale_writes_etc_locale_conf_with_lang_line() {
+        let mut state = empty_state();
+        let locale_value =
+            umf_core::types::LocaleValue::new("en_US.UTF-8".to_string()).expect("valid locale");
+        let l = Locale {
+            locale: umf_core::ast::Spanned::new(locale_value, umf_core::ast::Span::new(0, 0)),
+            span: umf_core::ast::Span::new(0, 0),
+        };
+        apply_locale(&mut state, &l).expect("apply_locale");
+        let body = std::fs::read_to_string(upper_root_of_last(&state).join("etc/locale.conf"))
+            .expect("read etc/locale.conf");
+        assert_eq!(body, "LANG=en_US.UTF-8\n");
+    }
+
+    #[test]
+    fn timezone_writes_etc_timezone_and_localtime_symlink() {
+        let mut state = empty_state();
+        let zone =
+            umf_core::types::IanaTimezone::new("Europe/Paris".to_string()).expect("valid zone");
+        let t = Timezone {
+            timezone: umf_core::ast::Spanned::new(zone, umf_core::ast::Span::new(0, 0)),
+            span: umf_core::ast::Span::new(0, 0),
+        };
+        apply_timezone(&mut state, &t).expect("apply_timezone");
+        let upper = upper_root_of_last(&state);
+        // etc/timezone is plain text.
+        let zone_text = std::fs::read_to_string(upper.join("etc/timezone")).expect("read tz");
+        assert_eq!(zone_text, "Europe/Paris\n");
+        // etc/localtime is a symlink to zoneinfo.
+        let meta = std::fs::symlink_metadata(upper.join("etc/localtime")).expect("lstat tz");
+        assert!(meta.file_type().is_symlink());
+        let target = std::fs::read_link(upper.join("etc/localtime")).expect("readlink tz");
+        assert_eq!(
+            target.to_string_lossy(),
+            "../usr/share/zoneinfo/Europe/Paris"
+        );
+    }
+
+    #[test]
+    fn enable_without_init_errors_at_materialisation() {
+        let mut state = empty_state();
+        let unit = umf_core::types::ServiceUnitName::new("nginx.service".to_string())
+            .expect("valid service");
+        let e = Enable {
+            service: umf_core::ast::Spanned::new(unit, umf_core::ast::Span::new(0, 0)),
+            span: umf_core::ast::Span::new(0, 0),
+        };
+        apply_enable(&mut state, &e);
+        // No ENTRYPOINT yet → no init_system → materialisation errors.
+        let err = materialise_pending_units(&mut state).unwrap_err();
+        match err {
+            EngineBuildError::EnableWithoutInit { directive, unit } => {
+                assert_eq!(directive, "ENABLE");
+                assert_eq!(unit, "nginx.service");
+            }
+            other => panic!("expected EnableWithoutInit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn enable_with_systemd_emits_wants_symlink() {
+        let mut state = empty_state();
+        state.init_system = Some(InitSystem::Systemd);
+        let unit = umf_core::types::ServiceUnitName::new("nginx.service".to_string())
+            .expect("valid service");
+        apply_enable(
+            &mut state,
+            &Enable {
+                service: umf_core::ast::Spanned::new(unit, umf_core::ast::Span::new(0, 0)),
+                span: umf_core::ast::Span::new(0, 0),
+            },
+        );
+        materialise_pending_units(&mut state).expect("materialise");
+        let upper = upper_root_of_last(&state);
+        let wants = upper.join("etc/systemd/system/multi-user.target.wants/nginx.service");
+        let meta = std::fs::symlink_metadata(&wants).expect("lstat wants");
+        assert!(meta.file_type().is_symlink());
+        let target = std::fs::read_link(&wants).expect("readlink wants");
+        assert_eq!(
+            target.to_string_lossy(),
+            "/usr/lib/systemd/system/nginx.service"
+        );
+    }
+
+    #[test]
+    fn disable_with_systemd_emits_dev_null_mask() {
+        let mut state = empty_state();
+        state.init_system = Some(InitSystem::Systemd);
+        let unit = umf_core::types::ServiceUnitName::new("bad.service".to_string())
+            .expect("valid service");
+        apply_disable(
+            &mut state,
+            &Disable {
+                service: umf_core::ast::Spanned::new(unit, umf_core::ast::Span::new(0, 0)),
+                span: umf_core::ast::Span::new(0, 0),
+            },
+        );
+        materialise_pending_units(&mut state).expect("materialise");
+        let upper = upper_root_of_last(&state);
+        let masked = upper.join("etc/systemd/system/bad.service");
+        let target = std::fs::read_link(&masked).expect("readlink mask");
+        assert_eq!(target.to_string_lossy(), "/dev/null");
+    }
+
+    #[test]
+    fn enable_with_openrc_emits_runlevel_symlink() {
+        let mut state = empty_state();
+        state.init_system = Some(InitSystem::OpenRc);
+        let unit =
+            umf_core::types::ServiceUnitName::new("crond".to_string()).expect("valid service");
+        apply_enable(
+            &mut state,
+            &Enable {
+                service: umf_core::ast::Spanned::new(unit, umf_core::ast::Span::new(0, 0)),
+                span: umf_core::ast::Span::new(0, 0),
+            },
+        );
+        materialise_pending_units(&mut state).expect("materialise");
+        let upper = upper_root_of_last(&state);
+        let target =
+            std::fs::read_link(upper.join("etc/runlevels/default/crond")).expect("readlink crond");
+        assert_eq!(target.to_string_lossy(), "/etc/init.d/crond");
+    }
+
+    #[test]
+    fn disable_with_openrc_writes_whiteout() {
+        let mut state = empty_state();
+        state.init_system = Some(InitSystem::OpenRc);
+        let unit =
+            umf_core::types::ServiceUnitName::new("unwanted".to_string()).expect("valid service");
+        apply_disable(
+            &mut state,
+            &Disable {
+                service: umf_core::ast::Spanned::new(unit, umf_core::ast::Span::new(0, 0)),
+                span: umf_core::ast::Span::new(0, 0),
+            },
+        );
+        materialise_pending_units(&mut state).expect("materialise");
+        let upper = upper_root_of_last(&state);
+        let whiteout = upper.join("etc/runlevels/default/.wh.unwanted");
+        assert!(whiteout.exists(), "whiteout marker missing");
     }
 }
