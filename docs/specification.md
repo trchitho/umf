@@ -18,9 +18,9 @@ FIRMWARE (L0) → BOOTLOADER (L0) → ROOTFS (L1) → kernel install from FROM (
 - **L1** — Root filesystem: distro-specific base rootfs unpacked onto the root partition.
 - **L2** — Kernel: the `FROM` artifact (a kernel OCI image) is pulled and its `boot/vmlinuz-*` and `lib/modules/*` payload is installed onto L1.
 - **L3** — Initramfs: generated implicitly from L2's modules and L1's filesystem context when `ENTRYPOINT` is an init system (`systemd` or `openrc`). Skipped when `ENTRYPOINT` is a binary path (unikernel shape) — the kernel jumps straight to the binary, no initramfs needed. There is no separate INITRD directive; the builder picks the generator (dracut, mkinitramfs, mkinitfs, …) based on `ENTRYPOINT` and ROOTFS.
-- **L4+** — User-space layers: RUN, ADD, ENV, etc. Standard layer stacking with caching semantics identical to Docker.
+- **L4+** — User-space layers: RUN, ADD, ENV, etc. Each directive that produces a filesystem diff becomes one content-addressed layer; subsequent builds reuse layers whose input hash (the directive text plus the input context) matches a previously-emitted blob.
 
-Container targets skip L0–L3 entirely: `FROM <image>` (or `FROM scratch`) supplies the starting filesystem, then user-space layers stack on top — Docker semantics.
+Container targets skip L0–L3 entirely: `FROM <image>` (or `FROM scratch`) supplies the starting filesystem, then user-space layers stack on top.
 
 ## Artifact Resolution
 
@@ -48,6 +48,54 @@ The rule is single-sourced from the FROM type plus the companion directive conte
 Kernel and rootfs publishing are themselves ordinary container builds. A kernel build `FROM`s either `scratch` (and fetches, compiles, and installs the kernel through RUN steps) or a pre-built kernel-build-env (and runs a build script over the supplied `.config`). Either way, it writes `boot/vmlinuz-<release>` and `lib/modules/<release>/` to its filesystem and labels itself `org.imagilux.umf.type=kernel`. The output is a regular OCI image — what makes it a "kernel artifact" is the label plus the file layout, not a special build mode. Downstream VM builds reference it via `FROM` exactly like any other OCI image. The same shape applies to rootfs and bootloader publishing.
 
 This is what makes UMF recursive. A kernel build `FROM`s a container-shaped kernel-build-env. That env was itself built `FROM debian:bookworm`, also container-shaped. Walking the chain requires no special cases — the same introspection rule applies at every level.
+
+## Multi-Stage Builds
+
+A single UMF source file can declare multiple build stages, each with its own `FROM` and its own directive sequence. Stages are named with `FROM <ref> AS <name>` and the final stage determines the build target (its `FROM` + `FIRMWARE` shape selects VM / bootc / unikernel / container). Earlier stages produce intermediate artifacts whose files can be copied into the final stage with `ADD --from=<name> <src> <dst>`.
+
+Each stage is an independent OCI image internally; only the final stage's filesystem ends up in the published artifact. Intermediate stages serve as throwaway compile / build environments — toolchains, source trees, and build caches stay out of the shipped image.
+
+#### Example
+
+```dockerfile
+FROM rust:1.85 AS build
+ADD ./src /src
+WORKDIR /src
+RUN cargo build --release
+
+FROM scratch
+ROOTFS alpine:3.21
+ADD --from=build /src/target/release/myapp /usr/local/bin/myapp
+ENTRYPOINT ["/usr/local/bin/myapp"]
+```
+
+## Cross-Architecture Builds
+
+The target architecture is selected by a CLI flag (`--platform=<os>/<arch>`), not a DSL directive — the same source can produce builds for multiple architectures without duplicating definitions.
+
+```bash
+umf build --platform=linux/arm64 -t myapp:1.0 .
+umf build --platform=linux/amd64 -t myapp:1.0 .
+```
+
+`--platform` drives every component-resolution decision: the kernel artifact pulled via `FROM` must match the target architecture, the bootloader binaries must match, base images for container builds are pulled at the matching arch. RUN steps in container mode use `binfmt_misc` + qemu-user-static for cross-arch execution on the host. The default when `--platform` is omitted is the host's native architecture.
+
+## Build Secrets
+
+Sensitive material (signing keys, registry credentials, private-repo tokens) must never enter a layer — anything written to a `RUN` step's filesystem becomes a content-addressed blob and remains recoverable from the published image. UMF supports BuildKit-style mounted secrets so the secret is available to one specific `RUN` step and never persisted:
+
+```dockerfile
+RUN --mount=type=secret,id=signing-key,target=/run/secrets/key sbsign --key /run/secrets/key ...
+```
+
+The CLI supplies the secret value at build time, either from a file or from an environment variable:
+
+```bash
+umf build --secret id=signing-key,src=./key.pem -t myimage:1.0 .
+umf build --secret id=signing-key,env=SIGNING_KEY -t myimage:1.0 .
+```
+
+The secret is mounted as a tmpfs file inside the `RUN` step's container or VM, scoped to that step. It does not enter any layer, does not contribute to the cache key (so a rotated key doesn't invalidate downstream caches), and is unavailable to subsequent steps. `RUN --mount=type=secret` is the only sanctioned channel for sensitive build inputs — never pass secrets through `ARG` (which is recorded in the image history) or `ADD` (which writes to a layer).
 
 ---
 
@@ -253,15 +301,16 @@ WORKDIR <path>
 
 Executes a command inside the build environment. Each RUN produces a new layer (filesystem diff).
 
-In VM mode, the build environment is a micro-VM booted from the current layer state. In container-target mode, behaves identically to Docker's RUN.
+The execution environment depends on the build target: VM / bootc / unikernel builds run the command in a micro-VM booted from the current layer state, container builds run it in a sealed container assembled from the same layers. The DSL surface is identical either way — only the underlying runner differs.
 
-Supports both shell form and exec form (shown below).
+Supports both shell form and exec form, plus `--mount=type=secret` for sensitive build inputs (see [Build Secrets](#build-secrets)).
 
 #### Example
 
 ```dockerfile
 RUN <command>
 RUN ["<command>", "<arg>"]
+RUN --mount=type=secret,id=<id>,target=<path> <command>
 ```
 
 ### ADD
@@ -271,12 +320,19 @@ RUN ["<command>", "<arg>"]
 | Status   | Optional |
 | Multiple | Yes |
 
-Copies files and directories from the build context into the image. Merges Docker's COPY and ADD into a single directive. Supports local paths, URLs, and archive auto-extraction.
+Single source-to-destination copy primitive. Source may be:
+
+- a local path (file or directory in the build context),
+- an HTTP/HTTPS URL — the resource is fetched and, if it's a recognised archive (`.tar`, `.tar.gz`, `.tar.xz`, `.zip`), extracted to the destination,
+- a stage-relative path when paired with `--from=<stage>` (see [Multi-Stage Builds](#multi-stage-builds)).
+
+Trailing `/` on the destination forces directory semantics — `ADD foo /target/` always treats `/target` as a directory. Relative destinations are resolved against the current `WORKDIR`.
 
 #### Example
 
 ```dockerfile
 ADD <source> <destination>
+ADD --from=<stage> <source> <destination>
 ```
 
 ### ENTRYPOINT
@@ -291,8 +347,8 @@ Defines PID 1 for the artifact. The value is interpreted polymorphically:
 
 - `systemd` — full systemd init. Typical for VM and bootc targets; the builder generates a systemd-shaped initramfs at L3 automatically.
 - `openrc` — OpenRC init (Alpine and similar). The builder generates an openrc-shaped initramfs at L3 automatically.
-- `<path>` (shell form) or `["<path>", "<arg>", …]` (exec form) — direct binary execution as PID 1. In VM builds (FIRMWARE present), this is the unikernel shape: the kernel boots and jumps straight to the binary; no initramfs is generated. In container builds, behaves identically to Docker's ENTRYPOINT.
-- `none` — no init declared. Container target only; the runtime supplies PID 1.
+- `<path>` (shell form) or `["<path>", "<arg>", …]` (exec form) — direct binary execution as PID 1. In bootable builds (FIRMWARE present), this is the unikernel shape: the kernel boots and jumps straight to the binary; no initramfs is generated. In container builds, the value is written to the image config's `ENTRYPOINT` field and runs under the consuming runtime's process model.
+- `none` — no init declared. Container target only; the consuming runtime supplies PID 1.
 
 The leading `/` (or the JSON-array exec form) disambiguates binary paths from the `systemd` / `openrc` / `none` keywords — bare strings without a leading `/` are reserved for the keyword values.
 
@@ -330,7 +386,7 @@ ENTRYPOINT none
 | Multiple | Yes |
 | Default  | Block all |
 
-Creates actual nftables firewall rules in the image. Unlike Docker's EXPOSE (which is purely metadata), UMF's EXPOSE has enforcement semantics.
+Emits actual nftables firewall rules in the image. EXPOSE has enforcement semantics, not metadata-only intent — a port that isn't EXPOSEd is not reachable.
 
 Default policy is **block all** — only explicitly exposed ports are reachable.
 
@@ -402,4 +458,4 @@ TIMEZONE <timezone>
 
 ---
 
-*This document captures the current state of the UMF design as of initial brainstorming. Directives, defaults, and semantics are subject to revision.*
+*Spec version 0.3.1 (draft). The reference implementation lives in the same repository as this document; spec changes and the implementation that matches them ship together. Directives, defaults, and semantics are still subject to revision until v1.0.*

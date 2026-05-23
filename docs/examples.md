@@ -34,8 +34,7 @@ Operators who don't want to trust a pre-published build env can `FROM scratch` i
 Build and publish:
 
 ```bash
-umf build -t registry.example.com/kernels/linux:7.0 .
-umf push registry.example.com/kernels/linux:7.0
+umf build -t registry.example.com/kernels/linux:7.0 --push .
 ```
 
 Downstream VM builds reference the result via `FROM registry.example.com/kernels/linux:7.0`.
@@ -61,8 +60,7 @@ LABEL org.imagilux.umf.kernel-build-env.toolchain=gcc
 Publish:
 
 ```bash
-umf build -t registry.example.com/kernel-build-env:1.0 .
-umf push registry.example.com/kernel-build-env:1.0
+umf build -t registry.example.com/kernel-build-env:1.0 --push .
 ```
 
 Variants are just different artifacts: swap `gcc` for `clang lld llvm`, retag as `:1.0-llvm`, set `kernel-build-env.toolchain=llvm`, and a downstream kernel build `FROM`s `myorg/kernel-build-env:1.0-llvm` to compile a clang-built kernel. Custom patches, Rust-in-kernel, vendor toolchains — same shape, no new directives required.
@@ -92,8 +90,7 @@ LABEL org.imagilux.umf.rootfs.version=1.0
 Publish under your org's rootfs namespace:
 
 ```bash
-umf build -t registry.example.com/rootfs/myorg-base:1.0 .
-umf push registry.example.com/rootfs/myorg-base:1.0
+umf build -t registry.example.com/rootfs/myorg-base:1.0 --push .
 ```
 
 Downstream builds reference it as a normal ROOTFS:
