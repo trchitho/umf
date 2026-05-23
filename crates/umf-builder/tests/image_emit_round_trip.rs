@@ -2,7 +2,7 @@
 //! producer path (`emit_image`), push it through a local `registry:2`, pull it
 //! back into a fresh layout, and verify the manifest digest survives.
 //!
-//! Skipped automatically when Docker is unavailable, same as the
+//! Skipped automatically when no OCI runtime (podman) is available, same as the
 //! `registry_round_trip` test.
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
@@ -23,8 +23,8 @@ use umf_core::label;
 use umf_oci::image::{ContainerConfig, ImageConfig, LayerSource, emit_image};
 use umf_oci::registry::{ImageLayout, RegistryClient};
 
-fn docker_available() -> bool {
-    Command::new("docker")
+fn oci_runtime_available() -> bool {
+    Command::new("podman")
         .arg("info")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -40,19 +40,19 @@ struct LocalRegistry {
 
 impl LocalRegistry {
     fn start() -> Self {
-        let _ = Command::new("docker")
+        let _ = Command::new("podman")
             .args(["pull", "registry:2"])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
 
-        let output = Command::new("docker")
+        let output = Command::new("podman")
             .args(["run", "-d", "--rm", "-P", "registry:2"])
             .output()
-            .expect("docker run failed to spawn");
+            .expect("podman run failed to spawn");
         assert!(
             output.status.success(),
-            "docker run failed: {}",
+            "podman run failed: {}",
             String::from_utf8_lossy(&output.stderr),
         );
         let container_id = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -87,7 +87,7 @@ impl LocalRegistry {
 
 impl Drop for LocalRegistry {
     fn drop(&mut self) {
-        let _ = Command::new("docker")
+        let _ = Command::new("podman")
             .args(["kill", &self.container_id])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -96,13 +96,13 @@ impl Drop for LocalRegistry {
 }
 
 fn resolve_published_port(container_id: &str, container_port: u16) -> u16 {
-    let out = Command::new("docker")
+    let out = Command::new("podman")
         .args(["port", container_id, &format!("{container_port}/tcp")])
         .output()
-        .expect("docker port failed to spawn");
+        .expect("podman port failed to spawn");
     assert!(
         out.status.success(),
-        "docker port failed: {}",
+        "podman port failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -113,7 +113,7 @@ fn resolve_published_port(container_id: &str, container_port: u16) -> u16 {
             return n;
         }
     }
-    panic!("could not parse docker port output: {stdout:?}");
+    panic!("could not parse podman port output: {stdout:?}");
 }
 
 fn http_client_for(endpoint: &str) -> RegistryClient {
@@ -141,8 +141,8 @@ fn populate_tree(root: &std::path::Path) {
 
 #[tokio::test]
 async fn emit_then_push_then_pull_preserves_manifest_digest() {
-    if !docker_available() {
-        eprintln!("skipping: docker unavailable");
+    if !oci_runtime_available() {
+        eprintln!("skipping: no podman runtime found");
         return;
     }
 

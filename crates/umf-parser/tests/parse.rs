@@ -486,7 +486,7 @@ fn secret_id_invalid_char_is_rejected() {
 
 #[test]
 fn workdir_relative_path_is_accepted() {
-    // Dockerfile compat: a relative WORKDIR is joined against the previous
+    // Permissive: a relative WORKDIR is joined against the previous
     // WORKDIR (or `/` if none). The parser preserves the spelling verbatim;
     // the join is the builder's job.
     let src = "FROM scratch\nWORKDIR relative/path\n";
@@ -504,7 +504,7 @@ fn workdir_relative_path_is_accepted() {
 
 #[test]
 fn workdir_double_slash_is_accepted() {
-    // Dockerfile compat: `//` runs are tolerated and preserved verbatim.
+    // Permissive: `//` runs are tolerated and preserved verbatim.
     let src = "FROM scratch\nWORKDIR /etc//foo\n";
     let ast = parse(src).expect("`//` WORKDIR should parse");
     let wd = ast.stages[0]
@@ -520,7 +520,7 @@ fn workdir_double_slash_is_accepted() {
 
 #[test]
 fn workdir_trailing_slash_is_accepted() {
-    // Dockerfile compat: a trailing `/` is allowed and preserved verbatim.
+    // Permissive: a trailing `/` is allowed and preserved verbatim.
     let src = "FROM scratch\nWORKDIR /etc/\n";
     let ast = parse(src).expect("trailing-slash WORKDIR should parse");
     let wd = ast.stages[0]
@@ -536,7 +536,7 @@ fn workdir_trailing_slash_is_accepted() {
 
 #[test]
 fn add_destination_relative_is_accepted() {
-    // Dockerfile compat: a relative destination is resolved against the
+    // Permissive: a relative destination is resolved against the
     // current WORKDIR. The parser preserves the spelling verbatim.
     let src = "FROM scratch\nADD ./foo bar/baz\n";
     let ast = parse(src).expect("relative ADD destination should parse");
@@ -553,8 +553,8 @@ fn add_destination_relative_is_accepted() {
 
 #[test]
 fn add_destination_trailing_slash_is_preserved() {
-    // Dockerfile semantics: a trailing `/` on ADD/COPY forces directory
-    // semantics. We preserve the slash verbatim so that signal survives.
+    // A trailing `/` on ADD/COPY forces directory semantics. We preserve
+    // the slash verbatim so that signal survives.
     let src = "FROM scratch\nADD https://example.com/x.tar.gz /opt/\n";
     let ast = parse(src).expect("trailing-slash ADD destination should parse");
     let add = ast.stages[0]

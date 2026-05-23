@@ -1,9 +1,9 @@
 //! Engine-backed container build.
 //!
-//! Walks an AST `Stage` (or sequence of stages) directly, lowering each
-//! directive into `umf-engine` + `umf-oci` calls. Produces an OCI image
-//! in `layout` under the requested ref — no `docker build`, no
-//! Dockerfile.
+//! Walks an AST `Stage` (or sequence of stages) directly, lowering
+//! each directive into `umf-engine` + `umf-oci` calls. Produces an
+//! OCI image in `layout` under the requested ref — fully in-process,
+//! no external container-build dependency.
 //!
 //! ## Per-stage pipeline
 //!
@@ -24,13 +24,16 @@
 //!      fresh upper-dir.
 //!    - **WORKDIR / USER / ENV / ARG / SHELL / LABEL / ENTRYPOINT** —
 //!      mutate `ImageConfig` in place, no layer.
-//!    - **EXPOSE / ENABLE / DISABLE / HOSTNAME / LOCALE / TIMEZONE** —
-//!      rejected. UMF semantics for these land in #78.
+//!    - **EXPOSE** — image-config `ExposedPorts`.
+//!    - **HOSTNAME / LOCALE / TIMEZONE** — synthesised single-file
+//!      layer via [`crate::runtime_writer`].
+//!    - **ENABLE / DISABLE** — queued, then materialised as a final
+//!      synthesised layer once `ENTRYPOINT`'s init system is known.
 //! 5. Emit a final OCI image carrying the base image's layer chain,
 //!    the newly-created layers (one per RUN/ADD), and the mutated
 //!    image-config.
 //!
-//! ## Multi-stage orchestration (this layer)
+//! ## Multi-stage orchestration
 //!
 //! Stages execute in AST order. Each non-final stage is emitted under
 //! a deterministic internal ref (`umf-build/stage-N:internal`) so the
@@ -41,13 +44,6 @@
 //! [`AddFromUnknownStage`](EngineBuildError::AddFromUnknownStage) /
 //! [`AddFromSelf`](EngineBuildError::AddFromSelf)). The final stage
 //! emits under the user-supplied `final_ref`.
-//!
-//! ## Scope of #76 + #77
-//!
-//! Single-stage + multi-stage container recipes with FROM, RUN, ADD
-//! (local + cross-stage), WORKDIR, USER, ENV, ARG, SHELL, LABEL,
-//! ENTRYPOINT. URL/`git` ADD sources, EXPOSE/ENABLE/.../TIMEZONE, and
-//! `FROM scratch` arrive in subsequent issues.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -95,8 +91,8 @@ pub struct EngineBuildOptions {
 }
 
 /// A build-time secret: identified by an id and sourced from a file
-/// or an environment variable. Mirrors BuildKit's
-/// `--secret id=<id>,src=<path>` / `--secret id=<id>,env=<NAME>` shape.
+/// or an environment variable. Matched at execution time against the
+/// `id` on a `RUN --mount=type=secret,id=<id>` mount.
 #[derive(Debug, Clone)]
 pub struct SecretInput {
     /// Id matched against the `RUN --mount=type=secret,id=<id>` field.
@@ -120,46 +116,33 @@ pub enum SecretSource {
 /// Errors produced by the engine-backed builder.
 #[derive(Debug, Error)]
 pub enum EngineBuildError {
-    /// Multi-stage builds are not supported on the engine path yet
-    /// (issue #77).
-    #[error(
-        "multi-stage builds via the UMF engine are not supported yet — \
-        ships in issue #77; route this recipe through the docker dispatch in the meantime"
-    )]
+    /// [`build_single_stage`] was given a multi-stage AST. The
+    /// wrapper is for callers that want to assert single-stage; use
+    /// [`build`] for multi-stage recipes.
+    #[error("`build_single_stage` got a multi-stage AST — call `build` for multi-stage recipes")]
     MultiStageNotSupported,
 
     /// `FROM scratch` is not handled by the engine yet — there's
     /// nothing to unpack.
-    #[error(
-        "FROM scratch is not supported by the UMF engine path yet — \
-        use a non-scratch base image or route through the docker dispatch"
-    )]
+    #[error("FROM scratch is not supported yet — use a non-scratch base image")]
     FromScratchNotSupported,
 
-    /// A boot-chain directive made it past the parser; the engine path
+    /// A boot-chain directive made it past the parser; the engine
     /// targets the container artifact only.
     #[error(
         "{directive} is a boot-chain directive (VM / bootc / unikernel) and is not valid \
-        for the container target the umf-engine handles"
+        for the container target"
     )]
     BootChainDirective {
         /// Name of the directive that was rejected.
         directive: &'static str,
     },
 
-    /// A directive whose UMF semantics aren't implemented by the
-    /// engine yet — landing in #78.
-    #[error("{directive} is not yet implemented in the UMF-native engine — lands in issue #78")]
-    NotYetImplemented {
-        /// Name of the directive that was rejected.
-        directive: &'static str,
-    },
-
-    /// `ADD <url>` source — not in #76's scope.
-    #[error(
-        "ADD with a URL source is not yet supported by the UMF engine (follow-up to #76); \
-        use a local path or route through the docker dispatch"
-    )]
+    /// `ADD <url>` source — not yet supported by the engine.
+    ///
+    /// (Git-URL ADD lands in a follow-up; for now use a local path or
+    /// pre-fetch the content with a separate tool.)
+    #[error("ADD with a URL source is not yet supported — use a local path")]
     AddUrlNotSupported,
 
     /// `ADD --from=<name>` references a stage name that hasn't been
@@ -171,8 +154,8 @@ pub enum EngineBuildError {
     },
 
     /// `ADD --from=<name>` references a stage that's declared *later*
-    /// in the AST. UMF (like Docker) requires backward references only;
-    /// a forward ref would either be a typo or a cycle.
+    /// in the AST. UMF requires backward references only; a forward
+    /// ref would either be a typo or a cycle.
     #[error(
         "ADD --from={stage} references a stage declared later in the recipe — \
         cross-stage references must point at a prior stage"
@@ -839,9 +822,9 @@ fn add_source_digest(src: &Path) -> Result<String, EngineBuildError> {
 /// Build a cache key for a RUN step.
 ///
 /// Folds in parent diff-id chain + argv + env + cwd + user +
-/// referenced-secret IDs. Secret *content* is never hashed — that's
-/// BuildKit's convention too (unchanged recipe + rotated secret = cache
-/// hit). Changing which secret a RUN references DOES bust the cache.
+/// referenced-secret IDs. Secret *content* is never hashed — an
+/// unchanged recipe + a rotated secret value still gets a cache hit.
+/// Changing which secret a RUN references DOES bust the cache.
 fn run_cache_key(
     parent: &str,
     argv: &[String],
@@ -1019,8 +1002,8 @@ fn apply_run(
     // Build secret bind-mounts requested by this RUN's `--mount=type=secret`
     // options. The cache key folds in the secret IDs (so a recipe edit
     // referencing a different secret busts the cache) but NOT the
-    // secret bytes (matching BuildKit: an unchanged recipe gets a
-    // cache hit even if the underlying secret value rotates).
+    // secret bytes — an unchanged recipe with a rotated secret value
+    // still gets a cache hit.
     let mut bind_mounts: Vec<umf_engine::runtime::BindMount> = Vec::new();
     let mut referenced_secret_ids: Vec<String> = Vec::new();
     for mount in &run.mounts {
@@ -1171,10 +1154,10 @@ fn apply_add(
     let upper_root = upper_holder.path().join("upper");
     std::fs::create_dir_all(&upper_root)?;
 
-    // Compute the destination *inside* the upper-dir. Recipe destinations
-    // are interpreted Docker-style: trailing `/` ⇒ directory; otherwise,
-    // if src is a directory, the dst is a directory; if src is a file
-    // and dst has no trailing slash, dst is the file.
+    // Compute the destination *inside* the upper-dir. Recipe
+    // destinations follow the trailing-slash rule: trailing `/` ⇒
+    // directory; otherwise, if src is a directory, dst is a directory;
+    // if src is a file and dst has no trailing slash, dst is the file.
     let dst_inside = compute_add_destination(&dst, &src_abs);
     let dst_in_upper = path_within_upper(&upper_root, &dst_inside);
     if let Some(parent) = dst_in_upper.parent() {
@@ -1333,7 +1316,8 @@ fn apply_env(state: &mut BuildState, e: &Env) {
     let key = e.key.value.as_str().to_string();
     let value = e.value.value.as_str().to_string();
     let entry = format!("{key}={value}");
-    // Replace existing `KEY=...` entries (Docker semantics).
+    // Replace any existing `KEY=...` entry rather than appending a
+    // duplicate — later ENV wins on the same key.
     let prefix = format!("{key}=");
     state
         .image_config
@@ -1608,10 +1592,10 @@ where
 ///
 /// Skips the network round-trip if the layout already contains the ref —
 /// callers building the same recipe twice (or building a recipe whose
-/// FROM is also in their local layout from a separate build) don't burn
-/// a Docker Hub rate-limit slot on every invocation. The FROM image is
+/// FROM is also in their local layout from a separate build) don't pay
+/// the registry round-trip on every invocation. The FROM image is
 /// content-addressed by digest; refreshing a moving tag is the caller's
-/// responsibility (`docker pull`/equivalent explicitly).
+/// responsibility (pull explicitly with the registry client).
 async fn pull_into_layout(
     layout: &ImageLayout,
     ref_name: &str,
@@ -1625,10 +1609,9 @@ async fn pull_into_layout(
         return Ok(canonical);
     }
     let client = RegistryClient::new();
-    // Pick up creds from env / ~/.docker/config.json; fall back to
-    // Anonymous when nothing is configured. Mirrors the docker-dispatch
-    // path's behaviour so a working `docker login` produces the same
-    // effective auth on both engine and docker-dispatch builds.
+    // Pick up creds from env / `~/.docker/config.json` (the de-facto
+    // OCI registry auth file). Falls back to anonymous when nothing
+    // is configured.
     let auth = resolve_auth_for(Some(reference.registry()), &CredentialOverride::default());
     let _ = client.pull(&reference, &auth, layout).await?;
     Ok(canonical)
@@ -1784,7 +1767,7 @@ fn extract_diff_ids(raw: &serde_json::Value) -> Vec<String> {
 // ── ADD helpers ─────────────────────────────────────────────────────────────
 
 fn compute_add_destination(dst: &str, src: &Path) -> String {
-    // OCI/Docker semantics:
+    // Trailing-slash + source-shape rules:
     //  - If `dst` ends with `/`, dst is always a directory; src lands inside.
     //  - If src is a directory, dst is a directory; recurse.
     //  - Otherwise dst is the destination filename.

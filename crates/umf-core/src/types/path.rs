@@ -5,12 +5,13 @@
 //! - [`AbsolutePath`] — strict, normalized absolute path. Used internally when
 //!   the surrounding code wants a guaranteed-absolute path with no trailing or
 //!   doubled slashes.
-//! - [`RecipePath`] — looser, Docker-flavored path as written by the recipe
-//!   author. Used for the user-facing directives whose semantics match
-//!   Dockerfile (`WORKDIR`, `ADD`/`COPY` destinations, `RUN --mount target`):
-//!   may be relative or absolute, may end with `/` (semantically meaningful for
-//!   ADD/COPY destinations — forces directory semantics), and is preserved
-//!   verbatim so the original spelling survives into the emitted Dockerfile.
+//! - [`RecipePath`] — looser recipe-flavored path as written by the recipe
+//!   author. Used for the user-facing directives where authors expect to
+//!   write paths freely (`WORKDIR`, `ADD`/`COPY` destinations, `RUN --mount
+//!   target`): may be relative or absolute, may end with `/` (semantically
+//!   meaningful for ADD/COPY destinations — forces directory semantics),
+//!   and is preserved verbatim so the original spelling survives into the
+//!   downstream emitter.
 //!
 //! Both are stored as `String` rather than [`std::path::PathBuf`] because the
 //! AST is `Serialize` and `PathBuf` does not round-trip cleanly through JSON.
@@ -170,25 +171,24 @@ impl ValidationError for AbsolutePathError {
     }
 }
 
-/// A Docker-flavored filesystem path as written in a UMF recipe.
+/// A permissive filesystem path as written in a UMF recipe.
 ///
 /// Targets `WORKDIR`, `ADD`/`COPY` destinations, and `RUN --mount target` —
-/// the directives where Dockerfile authors are used to writing paths freely.
-/// Stored verbatim so the emitted Dockerfile (or the builder's downstream
-/// processing) sees exactly what the author wrote — in particular, a
-/// trailing `/` on an ADD/COPY destination forces directory semantics in
-/// Docker and that signal must not be silently stripped.
+/// the directives where recipe authors expect to write paths freely.
+/// Stored verbatim so the builder's downstream processing sees exactly
+/// what the author wrote — in particular, a trailing `/` on an ADD/COPY
+/// destination forces directory semantics on the target and that signal
+/// must not be silently stripped.
 ///
 /// Grammar:
 /// - Non-empty.
 /// - No NUL byte.
 /// - No `\` (backslash) — UMF builds Linux images.
 ///
-/// Everything else Dockerfile accepts is accepted here: relative paths
-/// (no leading `/`), trailing `/`, `//` runs, `.` / `..` components.
-/// Semantic resolution (joining a relative path against the current
-/// `WORKDIR`, collapsing dots, etc.) is the builder's job, not the
-/// parser's.
+/// Everything else is accepted: relative paths (no leading `/`), trailing
+/// `/`, `//` runs, `.` / `..` components. Semantic resolution (joining a
+/// relative path against the current `WORKDIR`, collapsing dots, etc.) is
+/// the builder's job, not the parser's.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RecipePath(String);
@@ -232,8 +232,8 @@ impl RecipePath {
 
     /// Whether the path ends with `/` (and is not the root `/`).
     ///
-    /// In Dockerfile semantics this forces directory interpretation on
-    /// ADD/COPY destinations.
+    /// A trailing slash forces directory interpretation on ADD/COPY
+    /// destinations.
     #[must_use]
     pub fn has_trailing_slash(&self) -> bool {
         self.0.len() > 1 && self.0.ends_with('/')

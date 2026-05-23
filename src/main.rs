@@ -10,9 +10,10 @@
 //! * `umf build` — end-to-end build. For the container target, parses the
 //!   source and hands the AST to
 //!   [`umf_builder::engine_build::build`](umf_builder::engine_build::build),
-//!   the in-process UMF-native engine (no `docker build`). The resulting
-//!   image lands in the on-disk OCI layout under the supplied `--tag`,
-//!   ready for `podman load` / `containerd` / direct registry push.
+//!   the in-process UMF-native engine — no external container-build CLI is
+//!   required. The resulting image lands in the on-disk OCI layout under
+//!   the supplied `--tag`, ready to `podman load` / hand to `containerd` /
+//!   push directly to a registry.
 //!   `--push` ships the layout's image to the registry implied by the tag.
 //! * `umf inspect` — placeholder until #8's introspect helper gets a CLI
 //!   surface (next iteration).
@@ -383,7 +384,7 @@ fn print_doctor_report(detected: &DetectedRuntimes) {
     );
     println!(
         "  container runtime: linked-in (umf-engine + libcontainer) \
-         — no host docker/podman required",
+         — no external container CLI required",
     );
 }
 
@@ -470,7 +471,7 @@ fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
 
     // Verify the host carries every runtime this build will exercise
     // *before* we resolve / stage / write anything. Fast feedback when
-    // qemu / docker / podman is missing. Detection uses the target
+    // (for VM builds) qemu is missing. Detection uses the target
     // architecture (from --platform when supplied) so cross-arch builds
     // look up `qemu-system-aarch64` not `qemu-system-x86_64`.
     let preflight_architecture = match &args.platform {

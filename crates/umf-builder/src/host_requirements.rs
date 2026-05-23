@@ -1,23 +1,25 @@
 //! Host-side runtime requirements — what tools / kernel features the build
 //! host needs for a given AST, plus the corresponding detector.
 //!
-//! UMF's strategy is to embed everything we can (artifact parsing,
-//! OCI-layout management, GPT + FAT + SquashFS + CPIO emission, …) and
-//! shell out to a small, well-defined set of runtimes for the bits that
-//! genuinely need them:
+//! UMF embeds everything it can (artifact parsing, OCI-layout
+//! management, libcontainer-driven RUN execution, GPT + FAT +
+//! SquashFS + CPIO emission, …). The container target runs entirely
+//! in-process via `umf-engine`; nothing on the host PATH is required
+//! for it. The host requirements that remain are VM-target specific:
 //!
-//! * **Container target** — needs a container runtime (`docker` or
-//!   `podman`; both sit on top of `runc` + `containerd`).
+//! * **Container target** — no external runtime. The engine is
+//!   linked in via `libcontainer`.
 //! * **VM target — disk artifacts** — needs nothing beyond the Rust
 //!   toolchain. The whole pipeline is in-tree.
-//! * **VM target — `RUN` directives** (Round 3 #18) — needs `qemu-system-<arch>`,
-//!   ideally with KVM accessible at `/dev/kvm`. Without KVM, QEMU falls
-//!   back to TCG (software emulation) — works, but slow enough to be
-//!   surprising during a build, so we surface that as a warning.
+//! * **VM target — `RUN` directives** — needs `qemu-system-<arch>`,
+//!   ideally with KVM accessible at `/dev/kvm`. Without KVM, QEMU
+//!   falls back to TCG (software emulation) — works, but slow enough
+//!   to be surprising during a build, so we surface that as a warning.
 //!
-//! The intent is to surface missing runtimes at `umf build` start, *before*
-//! we parse + resolve + stage anything — so the operator gets a "install
-//! qemu first" message in seconds, not after a five-minute rootfs pull.
+//! The intent is to surface missing runtimes at `umf build` start,
+//! *before* we parse + resolve + stage anything — so the operator
+//! gets a "install qemu first" message in seconds, not after a
+//! five-minute rootfs pull.
 
 use std::path::PathBuf;
 

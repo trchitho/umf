@@ -448,8 +448,4 @@ fn build_vm_produces_a_disk_image() {
 // End-to-end container builds via `umf build` are covered by
 // `crates/umf-builder/tests/engine_build_smoke.rs` (gated on
 // `UMF_ENGINE_SMOKE=1` because the umf-engine path needs network +
-// CAP_SYS_ADMIN for the overlay mount). The old docker-dispatch
-// `build_end_to_end_lands_image_in_layout` test and the
-// `build_rejects_unknown_secret_key` test (which exercised the
-// docker-only `--secret` flag) were removed when #79 cut the docker
-// dispatch and the secret-via-docker-CLI plumbing.
+// CAP_SYS_ADMIN for the overlay mount).

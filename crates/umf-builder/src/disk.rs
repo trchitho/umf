@@ -256,8 +256,8 @@ pub struct DiskBuildOptions {
     /// Short-circuits the ROOTFS resolver chain — primarily a test seam.
     pub rootfs_path_override: Option<PathBuf>,
     /// Registry reference to try when resolving the rootfs, e.g.
-    /// `"docker.io/library/alpine:3.21.0"`. `None` skips the registry
-    /// step of the chain (cache still runs).
+    /// `"registry.example.com/library/alpine:3.21.0"`. `None` skips
+    /// the registry step of the chain (cache still runs).
     pub rootfs_registry_ref: Option<String>,
     /// Explicit path to a kernel tarball (gzipped or plain). The tarball
     /// is expected to expose `boot/vmlinuz-<release>` and

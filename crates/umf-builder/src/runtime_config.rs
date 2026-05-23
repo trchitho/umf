@@ -2,11 +2,11 @@
 //! `/etc/hostname`, `/etc/locale.conf`, `/etc/localtime`, nftables rules,
 //! and init-system service symlinks.
 //!
-//! Round 3, issue #19. These directives diverge from Docker's
-//! metadata-only semantics — EXPOSE for instance generates real nftables
-//! firewall rules (default-deny posture), not just label metadata. The
-//! emission target is always the staging tree (which #17 then packs into
-//! the on-disk ROOTFS partition).
+//! These directives carry real in-image effects: EXPOSE generates an
+//! actual default-deny nftables ruleset, not just metadata; ENABLE
+//! drops a systemd / OpenRC unit symlink; etc. The emission target is
+//! always the staging tree (which the disk-emission step then packs
+//! into the on-disk ROOTFS partition).
 //!
 //! Init-system selection comes from the `ENTRYPOINT` directive:
 //!

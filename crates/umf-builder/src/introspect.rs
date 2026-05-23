@@ -109,10 +109,14 @@ fn introspect_image(
 
 /// Best-effort manifest-shape inference when `org.imagilux.umf.type` is absent.
 ///
-/// "Container-shaped" — an OCI/Docker image config plus at least one layer —
-/// maps to [`L0Kind::Container`]. Anything else returns `L0Kind::Unknown("")`
-/// rather than guessing at a more specific shape: the spec only commits to
-/// container-shape inference, so we don't manufacture stronger claims.
+/// "Container-shaped" — an OCI image config (either the spec's
+/// `application/vnd.oci.image.config.v1+json` or the legacy
+/// `application/vnd.docker.container.image.v1+json` that older
+/// registries still emit) plus at least one layer — maps to
+/// [`L0Kind::Container`]. Anything else returns `L0Kind::Unknown("")`
+/// rather than guessing at a more specific shape: the spec only
+/// commits to container-shape inference, so we don't manufacture
+/// stronger claims.
 fn infer_kind(manifest: &OciImageManifest) -> L0Kind {
     let config_mt = manifest.config.media_type.as_str();
     let container_like = matches!(
@@ -397,12 +401,12 @@ mod tests {
     }
 
     #[test]
-    fn no_label_with_docker_config_media_type_infers_container() {
+    fn no_label_with_legacy_config_media_type_infers_container() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("init");
         let r = stage_image(
             &layout,
-            "example.invalid/docker:latest",
+            "example.invalid/legacy-config:latest",
             &[],
             1,
             IMAGE_DOCKER_CONFIG_MEDIA_TYPE,

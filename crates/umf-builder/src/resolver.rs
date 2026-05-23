@@ -9,10 +9,10 @@
 //!
 //! * [`resolve_bootloader`] — picks a UEFI bootloader binary.
 //! * [`resolve_rootfs`] — picks a rootfs OCI image. The ref shape is the
-//!   same one `FROM` consumes in a container Dockerfile
-//!   (`alpine:3.21.0`, `debian:bookworm`, `myorg/curated-rootfs:1.0`);
-//!   resolution flows through the standard OCI distribution pipeline,
-//!   not any per-distro special case.
+//!   ordinary OCI reference form (`alpine:3.21.0`, `debian:bookworm`,
+//!   `myorg/curated-rootfs:1.0`); resolution flows through the
+//!   standard OCI distribution pipeline, not any per-distro special
+//!   case.
 //! * [`resolve_from_kernel`] — picks the kernel artifact a VM build's
 //!   `FROM` references. Same OCI pull pipeline as rootfs, plus an
 //!   `org.imagilux.umf.type=kernel` label check on the resolved artifact.
@@ -298,13 +298,14 @@ fn host_paths(kind: BootloaderKind, architecture: Architecture) -> Vec<PathBuf> 
 
 // ── ROOTFS resolver ─────────────────────────────────────────────────────────
 //
-// `ROOTFS <ref>` resolves to an OCI image — the same kind of artifact a
-// `FROM <ref>` line in a container Dockerfile pulls. The distros' own
-// official images on Docker Hub *are* the rootfs sources; there is no
-// per-distro CDN special-case. The resolver uses the standard OCI
-// distribution pipeline (oci-client + the on-disk image-layout cache) for
-// every distro equally — `alpine:3.21.0`, `debian:bookworm`,
-// `myorg/curated-rootfs:1.0` all flow through the same code path.
+// `ROOTFS <ref>` resolves to an OCI image — the same kind of artifact
+// any `FROM <ref>` line in a container recipe pulls. The distros'
+// own official images on the standard registries *are* the rootfs
+// sources; there is no per-distro CDN special-case. The resolver uses
+// the standard OCI distribution pipeline (oci-client + the on-disk
+// image-layout cache) for every distro equally — `alpine:3.21.0`,
+// `debian:bookworm`, `myorg/curated-rootfs:1.0` all flow through the
+// same code path.
 
 /// Errors produced by the ROOTFS resolver.
 #[derive(Debug, Error)]
@@ -316,8 +317,8 @@ pub enum RootfsResolveError {
         tried: String,
     },
 
-    /// The reference didn't parse as a valid OCI reference (the same
-    /// shape Docker / containerd expect: `[registry/]name[:tag|@digest]`).
+    /// The reference didn't parse as a valid OCI reference (the
+    /// standard OCI distribution shape: `[registry/]name[:tag|@digest]`).
     #[error("malformed OCI reference {ref_name:?}: {detail}")]
     MalformedRef {
         /// The offending input.
@@ -352,10 +353,10 @@ pub enum RootfsResolveError {
 /// Resolved rootfs: the OCI image layers (in extraction order) that
 /// together make up the rootfs filesystem, plus provenance.
 ///
-/// Multi-layer images are unpacked in manifest order — same model as
-/// Docker. The single-layer case (most public distro images on Docker
-/// Hub) is the common path; multi-layer custom images work too, though
-/// Docker `.wh.foo` whiteouts aren't currently honoured by the staging
+/// Multi-layer images are unpacked in manifest order. The single-layer
+/// case (most public distro base images on the standard registries)
+/// is the common path; multi-layer custom images work too, though OCI
+/// `.wh.foo` whiteouts aren't currently honoured by the staging
 /// unpack — fine for the rootfs publishing pattern that uses one
 /// squashed layer, worth knowing for stacked custom images.
 #[derive(Debug)]
@@ -1051,8 +1052,8 @@ mod tests {
         }
     }
 
-    // (`rootfs_*_real_fetch` integration tests for the public Docker
-    // Hub OCI pull live in `crates/umf-builder/tests/` rather than
-    // here; this `mod tests` is for offline-deterministic unit tests
-    // that don't require network or credentials.)
+    // (`rootfs_*_real_fetch` integration tests for live OCI pulls
+    // against a public registry live in `crates/umf-builder/tests/`
+    // rather than here; this `mod tests` is for offline-deterministic
+    // unit tests that don't require network or credentials.)
 }

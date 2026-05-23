@@ -27,7 +27,7 @@ fn smoke_enabled() -> bool {
     std::env::var(SMOKE_ENV).is_ok_and(|v| matches!(v.as_str(), "1" | "true" | "yes"))
 }
 
-/// Pull errors that are environmental (Docker Hub rate limit, transient
+/// Pull errors that are environmental (registry rate limit, transient
 /// network failure) shouldn't fail the test — they should mark it
 /// skipped with a clear message. We detect by inspecting the error
 /// string; brittle but tests are advisory anyway.

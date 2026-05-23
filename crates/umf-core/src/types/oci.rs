@@ -16,11 +16,11 @@
 //! digest         := algorithm ":" hex
 //! ```
 //!
-//! Host vs. first-path-component disambiguation follows the Docker convention:
-//! the first slash-separated segment is treated as a host iff it contains a
-//! `.`, contains a `:`, or is literally `localhost`. Otherwise the whole
-//! pre-tag string is the path and the caller's default registry resolves
-//! the host at fetch time.
+//! Host vs. first-path-component disambiguation follows the established
+//! convention: the first slash-separated segment is treated as a host iff
+//! it contains a `.`, contains a `:`, or is literally `localhost`.
+//! Otherwise the whole pre-tag string is the path and the caller's default
+//! registry resolves the host at fetch time.
 //!
 //! Parsed components are stored on the value so the builder no longer has
 //! to round-trip the string through a second parser at fetch time.

@@ -34,8 +34,10 @@ use crate::registry::layout::{ImageLayout, REF_NAME_ANNOTATION, sha256_digest};
 
 /// Media types accepted when pulling a manifest by reference.
 ///
-/// Covers OCI v1 image + index manifests and the legacy Docker v2 forms, so we
-/// can transparently consume images published in either flavour.
+/// Covers OCI v1 image + index manifests and the legacy distribution-v2 forms
+/// (`application/vnd.docker.distribution.manifest.v2+json`,
+/// `application/vnd.docker.distribution.manifest.list.v2+json`), so we can
+/// transparently consume images published in either flavour.
 pub const ACCEPTED_MANIFEST_MEDIA_TYPES: &[&str] = &[
     OCI_IMAGE_MEDIA_TYPE,
     OCI_IMAGE_INDEX_MEDIA_TYPE,

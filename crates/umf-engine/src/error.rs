@@ -28,9 +28,10 @@ pub enum EngineError {
         diff_ids: usize,
     },
 
-    /// A layer's media type isn't one we know how to unpack (we expect
-    /// `application/vnd.oci.image.layer.v1.tar+gzip` or the docker-archive
-    /// equivalent).
+    /// A layer's media type isn't one we know how to unpack (we
+    /// expect `application/vnd.oci.image.layer.v1.tar+gzip` or its
+    /// legacy `application/vnd.docker.image.rootfs.diff.tar.gzip`
+    /// equivalent — both are gzipped tar layers).
     #[error("unsupported layer media-type: {0}")]
     UnsupportedLayerMediaType(String),
 

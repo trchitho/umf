@@ -181,8 +181,7 @@ impl ValidationError for LabelKeyError {
 /// An OCI label value.
 ///
 /// Labels are otherwise opaque per the OCI image spec; we only forbid embedded
-/// NUL bytes, which would break the downstream Dockerfile / OCI manifest
-/// emission.
+/// NUL bytes, which would break downstream OCI manifest emission.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct LabelValue(String);
@@ -396,7 +395,7 @@ impl ValidationError for EnvVarValueError {
 /// A multi-stage stage name (`FROM ... AS <name>` and `ADD --from=<name>`).
 ///
 /// Grammar: `[A-Za-z_][A-Za-z0-9_-]*` — bare identifier shape, dash allowed
-/// after the first character. Matches the Docker convention for stage names.
+/// after the first character.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StageName(String);
@@ -814,7 +813,7 @@ impl ValidationError for ServiceUnitNameError {
 /// Accepts a POSIX login name (`[a-z_][a-z0-9_-]*\\$?`, max 32 chars), a
 /// numeric uid (`u32`), or a `user:group` pair using the same grammar for
 /// each side. The newtype validates the syntax and stores the raw string;
-/// consumers (the Dockerfile emitter) reuse the string verbatim.
+/// downstream consumers reuse the string verbatim.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Username(String);

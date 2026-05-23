@@ -6,20 +6,26 @@
 //! 1. **Explicit overrides** — passed in by the caller (e.g. `--username`
 //!    + `--password-stdin` on the CLI).
 //! 2. **Environment variables** — `UMF_REGISTRY_USERNAME` /
-//!    `UMF_REGISTRY_PASSWORD`. Apply to every host this invocation touches;
-//!    use the Docker config for per-host credentials.
-//! 3. **Docker config** — `$DOCKER_CONFIG/config.json` if set, otherwise
-//!    `~/.docker/config.json`. Reads `auths[<host>].auth` (base64
-//!    `username:password`) or the equivalent `username` + `password` pair.
-//!    Falls back to the Docker Hub aliases for `docker.io` / `registry-1.docker.io`.
-//! 4. **Anonymous** — same default the codebase had before this resolver
-//!    existed; the resolver never returns an error, only a less-privileged
-//!    auth value.
+//!    `UMF_REGISTRY_PASSWORD`. Apply to every host this invocation
+//!    touches; use the registry-auth config file (next layer) for
+//!    per-host credentials.
+//! 3. **Registry-auth config file** — `$DOCKER_CONFIG/config.json` if
+//!    set, otherwise `~/.docker/config.json`. This file is the
+//!    de-facto OCI ecosystem credential store: containerd, podman,
+//!    buildah, skopeo all read the same shape. Reads
+//!    `auths[<host>].auth` (base64 `username:password`) or the
+//!    equivalent `username` + `password` pair. Falls back to the
+//!    Docker Hub aliases for `docker.io` / `registry-1.docker.io`
+//!    since that's the convention everyone follows.
+//! 4. **Anonymous** — same default the codebase had before this
+//!    resolver existed; the resolver never returns an error, only a
+//!    less-privileged auth value.
 //!
-//! Credential helpers (`credsStore`, `credHelpers`) are not yet supported.
-//! When the Docker config references one we log a warning and fall through
-//! to the next layer, so a partially-helper-configured machine still works
-//! against hosts that have an inline `auths` entry.
+//! Credential helpers (`credsStore`, `credHelpers`) are not yet
+//! supported. When the config references one we log a warning and
+//! fall through to the next layer, so a partially-helper-configured
+//! machine still works against hosts that have an inline `auths`
+//! entry.
 
 use std::env;
 use std::fs;
@@ -55,13 +61,14 @@ impl CredentialOverride {
 /// Resolve the [`RegistryAuth`] for `host`.
 ///
 /// `host` is the registry host extracted from the reference (e.g.
-/// `registry.bitswalk.net`, `quay.io`). When the reference carries no
-/// explicit host, pass [`None`] and the resolver will treat it as Docker
-/// Hub (`docker.io`).
+/// `registry.bitswalk.net`, `quay.io`). When the reference carries
+/// no explicit host, pass [`None`] and the resolver will treat it as
+/// Docker Hub (`docker.io`) — the de-facto default registry for
+/// short-form refs like `alpine:3.21`.
 ///
 /// Never returns an error: every lookup layer falls through to
-/// [`RegistryAuth::Anonymous`] if nothing matches. Errors reading the
-/// Docker config are logged at `warn` level and swallowed.
+/// [`RegistryAuth::Anonymous`] if nothing matches. Errors reading
+/// the on-disk auth config are logged at `warn` level and swallowed.
 #[must_use]
 pub fn resolve_auth_for(host: Option<&str>, override_: &CredentialOverride) -> RegistryAuth {
     if let Some(auth) = override_.as_basic() {
@@ -72,7 +79,7 @@ pub fn resolve_auth_for(host: Option<&str>, override_: &CredentialOverride) -> R
         debug!(host = ?host, "registry auth: using UMF_REGISTRY_* env vars");
         return auth;
     }
-    if let Some(auth) = docker_config_auth_at(docker_config_path(), host) {
+    if let Some(auth) = config_file_auth_at(config_file_path(), host) {
         debug!(host = ?host, "registry auth: using ~/.docker/config.json");
         return auth;
     }
@@ -91,13 +98,19 @@ fn env_auth() -> Option<RegistryAuth> {
     Some(RegistryAuth::Basic(user, pass))
 }
 
-// ── Docker config layer ─────────────────────────────────────────────────────
+// ── On-disk auth-config layer ───────────────────────────────────────────────
+//
+// The file is the de-facto OCI ecosystem credential store —
+// `~/.docker/config.json` historically, also read verbatim by
+// containerd, podman, buildah, skopeo. The type names below reflect
+// what the JSON file actually represents to us (a registry auth
+// config), not the file's lineage.
 
 /// Subset of `~/.docker/config.json` that we care about.
 #[derive(Debug, Deserialize, Default)]
-struct DockerConfig {
+struct AuthConfigFile {
     #[serde(default)]
-    auths: std::collections::BTreeMap<String, DockerAuthEntry>,
+    auths: std::collections::BTreeMap<String, AuthEntry>,
     #[serde(default, rename = "credsStore")]
     creds_store: Option<String>,
     #[serde(default, rename = "credHelpers")]
@@ -105,7 +118,7 @@ struct DockerConfig {
 }
 
 #[derive(Debug, Deserialize, Default)]
-struct DockerAuthEntry {
+struct AuthEntry {
     #[serde(default)]
     auth: Option<String>,
     #[serde(default)]
@@ -114,7 +127,7 @@ struct DockerAuthEntry {
     password: Option<String>,
 }
 
-fn docker_config_path() -> Option<PathBuf> {
+fn config_file_path() -> Option<PathBuf> {
     if let Ok(dir) = env::var("DOCKER_CONFIG") {
         if !dir.is_empty() {
             return Some(PathBuf::from(dir).join("config.json"));
@@ -124,7 +137,7 @@ fn docker_config_path() -> Option<PathBuf> {
     Some(home.join(".docker").join("config.json"))
 }
 
-fn docker_config_auth_at(path: Option<PathBuf>, host: Option<&str>) -> Option<RegistryAuth> {
+fn config_file_auth_at(path: Option<PathBuf>, host: Option<&str>) -> Option<RegistryAuth> {
     let path = path?;
     if !path.is_file() {
         return None;
@@ -132,29 +145,29 @@ fn docker_config_auth_at(path: Option<PathBuf>, host: Option<&str>) -> Option<Re
     let body = match fs::read_to_string(&path) {
         Ok(b) => b,
         Err(err) => {
-            warn!(?err, path = %path.display(), "failed to read Docker config");
+            warn!(?err, path = %path.display(), "failed to read registry auth config");
             return None;
         }
     };
-    let config: DockerConfig = match serde_json::from_str(&body) {
+    let config: AuthConfigFile = match serde_json::from_str(&body) {
         Ok(c) => c,
         Err(err) => {
-            warn!(?err, path = %path.display(), "failed to parse Docker config");
+            warn!(?err, path = %path.display(), "failed to parse registry auth config");
             return None;
         }
     };
 
     let key = pick_auth_key(&config, host)?;
 
-    // Inline credential helper takes precedence over the global one — but we
-    // don't support either yet. Warn so the operator knows we're falling
-    // through to the next layer.
+    // Inline credential helper takes precedence over the global one
+    // — but we don't support either yet. Warn so the operator knows
+    // we're falling through to the next layer.
     if config.cred_helpers.contains_key(&key) {
-        warn!(host = %key, "Docker credential helper not supported yet; falling back");
+        warn!(host = %key, "credential helper not yet supported; falling back");
         return None;
     }
     if !config.auths.contains_key(&key) && config.creds_store.is_some() {
-        warn!(host = %key, "Docker credsStore not supported yet; falling back");
+        warn!(host = %key, "credsStore not yet supported; falling back");
         return None;
     }
 
@@ -170,13 +183,13 @@ fn docker_config_auth_at(path: Option<PathBuf>, host: Option<&str>) -> Option<Re
     None
 }
 
-/// Pick the entry key from a Docker config that best matches `host`.
+/// Pick the entry key from the auth config that best matches `host`.
 ///
 /// Tries (in order): the host verbatim, `https://<host>`, `https://<host>/v1/`,
 /// `http://<host>`. For Docker Hub (`docker.io`, `registry-1.docker.io`,
 /// `index.docker.io`) also tries the historical `https://index.docker.io/v1/`
 /// key that `docker login` writes by default.
-fn pick_auth_key(config: &DockerConfig, host: Option<&str>) -> Option<String> {
+fn pick_auth_key(config: &AuthConfigFile, host: Option<&str>) -> Option<String> {
     let host = host.unwrap_or("docker.io");
     let candidates: Vec<String> = if is_docker_hub(host) {
         vec![
@@ -341,7 +354,7 @@ mod tests {
     }
 
     #[test]
-    fn docker_config_auth_reads_known_host() {
+    fn config_file_auth_reads_known_host() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
         let body = serde_json::json!({
@@ -352,7 +365,7 @@ mod tests {
             }
         });
         fs::write(&path, body.to_string()).unwrap();
-        match docker_config_auth_at(Some(path), Some("registry.example.com")) {
+        match config_file_auth_at(Some(path), Some("registry.example.com")) {
             Some(RegistryAuth::Basic(u, p)) => {
                 assert_eq!(u, "user");
                 assert_eq!(p, "pass");
@@ -362,15 +375,15 @@ mod tests {
     }
 
     #[test]
-    fn docker_config_auth_missing_host_returns_none() {
+    fn config_file_auth_missing_host_returns_none() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
         fs::write(&path, r#"{"auths": {}}"#).unwrap();
-        assert!(docker_config_auth_at(Some(path), Some("other.example.com")).is_none());
+        assert!(config_file_auth_at(Some(path), Some("other.example.com")).is_none());
     }
 
     #[test]
-    fn docker_config_auth_reads_username_password_fields() {
+    fn config_file_auth_reads_username_password_fields() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
         let body = serde_json::json!({
@@ -382,7 +395,7 @@ mod tests {
             }
         });
         fs::write(&path, body.to_string()).unwrap();
-        match docker_config_auth_at(Some(path), Some("registry.example.com")) {
+        match config_file_auth_at(Some(path), Some("registry.example.com")) {
             Some(RegistryAuth::Basic(u, p)) => {
                 assert_eq!(u, "alice");
                 assert_eq!(p, "secret");
@@ -392,7 +405,7 @@ mod tests {
     }
 
     #[test]
-    fn docker_config_auth_resolves_via_https_alias() {
+    fn config_file_auth_resolves_via_https_alias() {
         // Docker historically writes `https://registry/v1/` instead of the
         // bare host.
         let tmp = tempfile::tempdir().unwrap();
@@ -405,11 +418,11 @@ mod tests {
             }
         });
         fs::write(&path, body.to_string()).unwrap();
-        assert!(docker_config_auth_at(Some(path), Some("registry.example.com")).is_some());
+        assert!(config_file_auth_at(Some(path), Some("registry.example.com")).is_some());
     }
 
     #[test]
-    fn docker_config_auth_handles_unsupported_creds_store() {
+    fn config_file_auth_handles_unsupported_creds_store() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("config.json");
         let body = serde_json::json!({
@@ -418,12 +431,12 @@ mod tests {
         });
         fs::write(&path, body.to_string()).unwrap();
         // No inline auth + unsupported creds helper → fall through to None
-        assert!(docker_config_auth_at(Some(path), Some("registry.example.com")).is_none());
+        assert!(config_file_auth_at(Some(path), Some("registry.example.com")).is_none());
     }
 
     #[test]
     fn pick_auth_key_prefers_https_form() {
-        let config: DockerConfig =
+        let config: AuthConfigFile =
             serde_json::from_str(r#"{"auths":{"https://registry.example.com":{"auth":"x"}}}"#)
                 .unwrap();
         // The host bare form is tried first; when it doesn't match, the

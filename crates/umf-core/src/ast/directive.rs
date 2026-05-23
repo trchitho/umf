@@ -234,9 +234,9 @@ pub struct User {
 pub struct Workdir {
     /// Working directory path.
     ///
-    /// May be absolute or relative (resolved against the previous WORKDIR by
-    /// the builder, matching Dockerfile semantics). A trailing `/` is
-    /// preserved verbatim.
+    /// May be absolute or relative (resolved against the previous WORKDIR
+    /// by the builder — same rule as the equivalent recipe step). A
+    /// trailing `/` is preserved verbatim.
     pub path: Spanned<RecipePath>,
     /// Source span of the full directive.
     pub span: Span,
@@ -289,19 +289,19 @@ pub enum RunMountKind {
         /// Optional target path inside the container (defaults to
         /// `/run/secrets/<id>` when omitted).
         ///
-        /// May be absolute or relative (BuildKit resolves a relative target
-        /// against the build's current WORKDIR), so the same Docker-flavored
-        /// path rules as ADD/WORKDIR apply.
+        /// May be absolute or relative (relative is resolved against the
+        /// build's current WORKDIR), so the same recipe-path rules as
+        /// ADD/WORKDIR apply.
         target: Option<Spanned<RecipePath>>,
     },
 }
 
 /// `ADD <source> <destination>` — copy into the image.
 ///
-/// Merges Docker's COPY and ADD. Source may be a local path, an HTTP/HTTPS
-/// URL (auto-fetched and extracted), or a stage-relative path when paired
-/// with `--from=<stage>`. The parser inspects the source string and chooses
-/// the appropriate [`AddSource`] variant at parse time.
+/// Single source-to-destination copy primitive. Source may be a local path,
+/// an HTTP/HTTPS URL (auto-fetched and extracted), or a stage-relative
+/// path when paired with `--from=<stage>`. The parser inspects the source
+/// string and chooses the appropriate [`AddSource`] variant at parse time.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Add {
@@ -309,11 +309,11 @@ pub struct Add {
     pub source: AddSource,
     /// Destination path inside the image.
     ///
-    /// May be absolute or relative (relative is resolved against the current
-    /// WORKDIR by the builder, matching Dockerfile semantics). A trailing
-    /// `/` is preserved verbatim and forces directory semantics on the
-    /// destination — `ADD foo /target/` always treats `/target` as a
-    /// directory, while `ADD foo /target` may create a file `/target`.
+    /// May be absolute or relative (relative is resolved against the
+    /// current WORKDIR by the builder). A trailing `/` is preserved
+    /// verbatim and forces directory semantics on the destination —
+    /// `ADD foo /target/` always treats `/target` as a directory, while
+    /// `ADD foo /target` may create a file `/target`.
     pub destination: Spanned<RecipePath>,
     /// Optional `--from=<stage-name>` for multi-stage cross-stage copy.
     pub from: Option<Spanned<crate::types::StageName>>,
@@ -415,7 +415,8 @@ impl EntrypointInit {
 /// `EXPOSE <port>/<protocol>` — emit an nftables ACCEPT rule.
 ///
 /// Default policy is **block all** — only explicitly exposed ports are
-/// reachable. This is *not* Docker's metadata-only EXPOSE.
+/// reachable. EXPOSE emits real nftables rules; it is *not* a metadata-only
+/// hint.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expose {

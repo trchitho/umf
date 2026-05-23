@@ -377,12 +377,12 @@ fn remove_path(p: &Path) -> Result<(), EngineError> {
 ///
 /// The spec is intentionally conservative — capabilities are limited to
 /// the AUDIT/CHOWN/DAC/FOWNER/FSETID/KILL/MKNOD/NET_BIND/NET_RAW/SETFCAP
-/// /SETGID/SETPCAP/SETUID/SYS_CHROOT bounding set (the standard "default"
-/// Docker capability set). No CAP_SYS_ADMIN, no SYS_MODULE, no SYS_TIME.
-/// `noNewPrivileges` is on. The rootless path includes a user namespace
-/// with a single-id mapping (host uid → container uid 0); the rootful
-/// path drops the user namespace and assumes the runtime supplies root
-/// privileges.
+/// /SETGID/SETPCAP/SETUID/SYS_CHROOT bounding set (the conventional
+/// container-runtime default). No CAP_SYS_ADMIN, no SYS_MODULE, no
+/// SYS_TIME. `noNewPrivileges` is on. The rootless path includes a
+/// user namespace with a single-id mapping (host uid → container uid
+/// 0); the rootful path drops the user namespace and assumes the
+/// runtime supplies root privileges.
 fn build_runtime_spec(
     rootfs: &Path,
     image_config: &ImageConfigDoc,

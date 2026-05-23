@@ -7,8 +7,8 @@
 //! Gated behind `UMF_ENGINE_SMOKE=1` and skipped by default — running
 //! it requires:
 //!
-//! 1. Network access to pull `alpine:3.21` from Docker Hub (the umf-oci
-//!    registry client does the pull).
+//! 1. Network access to pull `alpine:3.21` from the registry the
+//!    reference points to (the umf-oci registry client does the pull).
 //! 2. Kernel overlayfs + `CAP_SYS_ADMIN` for the overlay mount. In this
 //!    revision that means root or a setuid umf-engine binary; rootless
 //!    overlay needs fuse-overlayfs (issue #84).

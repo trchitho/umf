@@ -119,12 +119,12 @@ pub struct ImageConfig {
     pub container: ContainerConfig,
     /// Per-layer history. When the count of non-`empty_layer` entries equals
     /// `rootfs.diff_ids.len()` (a soft OCI image-spec requirement), registry
-    /// UIs that read `history[i].created_by` can display the Dockerfile step
+    /// UIs that read `history[i].created_by` can display the build step
     /// responsible for each layer.
     ///
     /// Default: empty. Container builds populate this from the upstream image
-    /// the runner produced (see `config_from_docker_config_value` in the
-    /// stage builder); other producers may leave it empty.
+    /// the runner produced (see the config-merge path in the stage builder);
+    /// other producers may leave it empty.
     pub history: Vec<HistoryEntry>,
     /// UMF artifact shape — injected as `org.imagilux.umf.type`. Required.
     pub umf_type: L0Kind,
@@ -150,7 +150,7 @@ impl Default for ImageConfig {
 
 /// One entry in an OCI image config's `history` array.
 ///
-/// Each entry corresponds to one Dockerfile step. Entries with
+/// Each entry corresponds to one build step. Entries with
 /// `empty_layer = true` describe steps that didn't produce a filesystem
 /// change (e.g. `LABEL`, `ENV`, `CMD`) and are not paired with a layer in
 /// `rootfs.diff_ids`. Entries with `empty_layer = false` (or absent) are
@@ -160,8 +160,8 @@ pub struct HistoryEntry {
     /// RFC 3339 timestamp of when this step ran.
     pub created: Option<String>,
     /// Free-form description of how the step was produced. Typical content
-    /// is the Dockerfile instruction text, sometimes with a `/bin/sh -c`
-    /// prefix when the build runner shelled the step out.
+    /// is the recipe instruction text, sometimes with a `/bin/sh -c` prefix
+    /// when the build runner shelled the step out.
     pub created_by: Option<String>,
     /// Author string carried over from the upstream build.
     pub author: Option<String>,
@@ -332,8 +332,8 @@ struct OciImageConfigDoc {
 /// On-wire shape of a single `history` entry.
 ///
 /// `empty_layer` is `Option<bool>` because the OCI spec defines its default
-/// as `false` — omitting it instead of writing `false` matches what Docker
-/// and Buildah produce.
+/// as `false` — omitting it instead of writing `false` is the conventional
+/// producer behaviour and keeps trivial config blobs minimal.
 #[derive(Debug, Serialize)]
 struct SerializedHistoryEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -632,8 +632,8 @@ mod tests {
     #[test]
     fn history_field_omitted_when_empty() {
         // Default ImageConfig carries an empty `history` Vec; the serialised
-        // config blob shouldn't even contain the key (matches Docker's behaviour
-        // for trivial scratch images).
+        // config blob shouldn't even contain the key (conventional producer
+        // behaviour for trivial scratch images).
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("init");
         let entry = emit_image(
