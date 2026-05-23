@@ -31,7 +31,8 @@ use thiserror::Error;
 use tokio::process::Command;
 use tracing::debug;
 use umf_core::ast::{
-    Ast, Directive, ExposeProtocol, FromSource, Run, RunCommand, RunMountKind, ShellKind, Stage,
+    Ast, Directive, ExposeProtocol, FromSource, Run, RunCommand, RunMountKind, ShellKind, Span,
+    Stage,
 };
 use umf_core::l0::L0Kind;
 use umf_core::label;
@@ -53,6 +54,26 @@ pub enum BuildError {
         directive: &'static str,
         /// Human-readable suggestion of what to do instead.
         hint: &'static str,
+    },
+
+    /// A directive whose UMF semantics the current docker-dispatch backend
+    /// cannot faithfully honor was encountered.
+    ///
+    /// Temporary measure while the UMF-native engine is being built — once
+    /// the new engine ships the gated semantics, this variant goes away.
+    /// The `span` carries the directive's source position so the CLI can
+    /// render an ariadne diagnostic if it wants.
+    #[error(
+        "{directive} cannot be lowered through the docker-dispatch backend ({reason}); \
+        this is a temporary restriction while the UMF-native build engine is being implemented"
+    )]
+    DockerDispatchUnsupported {
+        /// Name of the directive that was rejected.
+        directive: &'static str,
+        /// Source span of the offending directive.
+        span: Span,
+        /// Why the docker frontend cannot honor it.
+        reason: &'static str,
     },
 
     /// `ADD --from=<name>` referenced a stage that doesn't exist in the AST.
@@ -108,6 +129,8 @@ pub fn dockerfile_from_ast(ast: &Ast) -> Result<String, BuildError> {
 /// pin the timestamp; the public entry point reads it from
 /// `SOURCE_DATE_EPOCH` (for reproducible builds) or wall-clock UTC.
 fn dockerfile_from_ast_at(ast: &Ast, now: i64) -> Result<String, BuildError> {
+    check_docker_dispatch_compatibility(ast)?;
+
     let mut stage_names: BTreeMap<String, ()> = BTreeMap::new();
     for stage in &ast.stages {
         if let Some(name) = &stage.name {
@@ -122,6 +145,73 @@ fn dockerfile_from_ast_at(ast: &Ast, now: i64) -> Result<String, BuildError> {
         out.push('\n');
     }
     Ok(out)
+}
+
+/// Reject directives whose UMF semantics the docker-dispatch backend
+/// cannot honor.
+///
+/// `EXPOSE` should emit default-deny nftables rules; on the docker path it
+/// degrades to plain image-config metadata and the firewalling is lost.
+/// `ENABLE`/`DISABLE`/`HOSTNAME`/`LOCALE`/`TIMEZONE` should write the
+/// in-image effect (service symlinks, /etc/hostname, /etc/locale.conf,
+/// /etc/localtime) but the docker translation only persists them as
+/// labels — the metadata survives the build, the actual configuration
+/// does not.
+///
+/// Rather than silently producing an image that doesn't match the recipe,
+/// reject up front. This gate is retired in #78 once the umf-engine path
+/// implements the semantics natively.
+fn check_docker_dispatch_compatibility(ast: &Ast) -> Result<(), BuildError> {
+    for stage in &ast.stages {
+        for directive in &stage.directives {
+            if let Some((name, reason)) = docker_dispatch_unsupported(directive) {
+                return Err(BuildError::DockerDispatchUnsupported {
+                    directive: name,
+                    span: directive.span(),
+                    reason,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Classify a directive against the docker-dispatch backend's limits.
+///
+/// `Some((name, reason))` ⇒ the directive's UMF semantics cannot be
+/// faithfully lowered through `docker build`. `None` ⇒ the directive
+/// either lowers cleanly or is already rejected elsewhere (e.g. the
+/// boot-chain directives in [`emit_directive`]).
+const fn docker_dispatch_unsupported(
+    directive: &Directive,
+) -> Option<(&'static str, &'static str)> {
+    match directive {
+        Directive::Expose(_) => Some((
+            "EXPOSE",
+            "UMF requires default-deny nftables emission; docker only honors EXPOSE as image-config metadata",
+        )),
+        Directive::Enable(_) => Some((
+            "ENABLE",
+            "the docker frontend has no concept of init-system unit linking",
+        )),
+        Directive::Disable(_) => Some((
+            "DISABLE",
+            "the docker frontend has no concept of init-system unit linking",
+        )),
+        Directive::Hostname(_) => Some((
+            "HOSTNAME",
+            "docker does not write /etc/hostname during build; the value would only survive as a label",
+        )),
+        Directive::Locale(_) => Some((
+            "LOCALE",
+            "docker does not write /etc/locale.conf during build; the value would only survive as a label",
+        )),
+        Directive::Timezone(_) => Some((
+            "TIMEZONE",
+            "docker does not write /etc/localtime during build; the value would only survive as a label",
+        )),
+        _ => None,
+    }
 }
 
 /// Read the build timestamp in seconds since the UNIX epoch.
@@ -1143,18 +1233,67 @@ ADD --from=ghost /a /b
     }
 
     #[test]
-    fn runtime_config_directives_become_labels() {
+    fn runtime_config_directives_are_gated_on_docker_dispatch() {
+        // Before #73 these silently degraded to LABELs; the in-image effect was
+        // lost. The gate now refuses the lowering; the umf-engine path (#78)
+        // will implement the real semantics and remove the gate.
+        let cases = [
+            ("HOSTNAME", "FROM debian:bookworm\nHOSTNAME myhost\n"),
+            ("LOCALE", "FROM debian:bookworm\nLOCALE en_US.UTF-8\n"),
+            ("TIMEZONE", "FROM debian:bookworm\nTIMEZONE Europe/Paris\n"),
+            ("ENABLE", "FROM debian:bookworm\nENABLE nginx.service\n"),
+            ("DISABLE", "FROM debian:bookworm\nDISABLE foo.service\n"),
+            ("EXPOSE", "FROM debian:bookworm\nEXPOSE 80/tcp\n"),
+        ];
+        for (expected, src) in cases {
+            let ast = parse(src).unwrap_or_else(|_| panic!("parse: {src:?}"));
+            match dockerfile_from_ast(&ast) {
+                Err(BuildError::DockerDispatchUnsupported { directive, .. }) => {
+                    assert_eq!(directive, expected, "wrong directive name for src {src:?}");
+                }
+                Err(other) => panic!("expected DockerDispatchUnsupported, got {other:?}"),
+                Ok(s) => panic!("expected error for {src:?}, got dockerfile: {s}"),
+            }
+        }
+    }
+
+    #[test]
+    fn vanilla_container_recipe_still_lowers() {
+        // Sanity: a recipe using only directives the docker frontend faithfully
+        // honors continues to translate cleanly.
         let src = "\
-FROM debian:bookworm
-HOSTNAME myhost
-TIMEZONE Europe/Paris
-ENABLE nginx.service
+FROM alpine:3.21
+WORKDIR /work
+ENV LANG=C.UTF-8
+RUN echo hello > /tmp/hi
+ADD nginx.conf /etc/nginx/nginx.conf
+LABEL org.opencontainers.image.title=\"hi\"
+ENTRYPOINT [\"/bin/sh\"]
 ";
         let ast = parse(src).expect("parse");
         let dockerfile = dockerfile_from_ast(&ast).expect("translate");
-        assert!(dockerfile.contains("LABEL org.imagilux.umf.hostname=\"myhost\""));
-        assert!(dockerfile.contains("LABEL org.imagilux.umf.timezone=\"Europe/Paris\""));
-        assert!(dockerfile.contains("LABEL org.imagilux.umf.enable.nginx.service=\"true\""));
+        assert!(dockerfile.contains("FROM alpine:3.21"));
+        assert!(dockerfile.contains("RUN echo hello > /tmp/hi"));
+        assert!(dockerfile.contains("ADD nginx.conf /etc/nginx/nginx.conf"));
+    }
+
+    #[test]
+    fn docker_dispatch_gate_points_at_offending_directive_span() {
+        // The error carries the directive's source span so the CLI can
+        // render it with ariadne later. Confirm the span covers the
+        // EXPOSE line, not the FROM line above it.
+        let src = "FROM debian:bookworm\nEXPOSE 80/tcp\n";
+        let ast = parse(src).expect("parse");
+        match dockerfile_from_ast(&ast) {
+            Err(BuildError::DockerDispatchUnsupported { span, .. }) => {
+                let snippet = &src[span.start..span.end];
+                assert!(
+                    snippet.starts_with("EXPOSE"),
+                    "span should cover EXPOSE line, got {snippet:?}",
+                );
+            }
+            other => panic!("expected DockerDispatchUnsupported, got {other:?}"),
+        }
     }
 
     #[test]
