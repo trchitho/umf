@@ -1,0 +1,29 @@
+---
+prelude: >
+    UMF 1.1.0 adds the `umf ps` command for inspecting the processes umf
+    manages. Everything else is unchanged from 1.0.x — same on-disk layout,
+    image format, and implemented UMF specification (0.3.1).
+features:
+  - |
+    New ``umf ps`` command — list the builds and runs umf has launched, as a
+    table (default), ``plain`` tab-separated text (scriptable), or ``json``
+    (``--output``). Sort by any column with ``--sort KEY[:asc|:desc]``
+    (id, name, process, type, status, release, started) and narrow with
+    ``--filter KEY=VALUE,...`` (repeatable, ANDed; ``all`` / ``*`` is a
+    wildcard), e.g. ``umf ps --filter STATUS=exited,TYPE=build``.
+  - |
+    ``umf ps --prune`` trims process history — it deletes finished
+    (exited / failed) records, never a still-running one, and honours
+    ``--filter`` for targeted cleanup (e.g. ``--prune -f STATUS=failed``).
+  - |
+    umf now records the processes it launches. Because umf is daemonless,
+    each ``umf build`` and ``umf run`` (container and VM) writes a record —
+    ``running`` then ``exited`` / ``failed``, kept as history — to an on-disk
+    registry under ``$XDG_STATE_HOME/umf/processes/`` (falling back to
+    ``~/.local/state/umf/``). This is the data ``umf ps`` reads; a
+    hard-killed process is reconciled to ``failed`` by a pid liveness check
+    on the next listing.
+upgrade:
+  - |
+    No action required. The process registry is created on demand and does
+    not affect existing build / run / image workflows.

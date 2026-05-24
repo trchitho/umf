@@ -3070,7 +3070,7 @@ checksum = "40ce102ab67701b8526c123c1bab5cbe42d7040ccfd0f64af1a385808d2f43de"
 
 [[package]]
 name = "umf"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -3096,7 +3096,7 @@ dependencies = [
 
 [[package]]
 name = "umf-builder"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "backhand",
  "bytes",
@@ -3126,7 +3126,7 @@ dependencies = [
 
 [[package]]
 name = "umf-core"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -3134,7 +3134,7 @@ dependencies = [
 
 [[package]]
 name = "umf-engine"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "flate2",
  "libcontainer",
@@ -3154,7 +3154,7 @@ dependencies = [
 
 [[package]]
 name = "umf-oci"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "axum",
  "bytes",
@@ -3176,7 +3176,7 @@ dependencies = [
 
 [[package]]
 name = "umf-parser"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "ariadne",
  "tracing",
@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "umf-vmm"
-version = "1.0.2"
+version = "1.1.0"
 dependencies = [
  "async-trait",
  "cloud-hypervisor-client",
