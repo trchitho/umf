@@ -21,6 +21,7 @@ pub mod host_requirements;
 pub mod initrd;
 pub mod introspect;
 pub mod kernel;
+pub mod metrics;
 pub mod resolver;
 pub mod runtime_config;
 pub mod runtime_writer;

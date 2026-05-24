@@ -197,6 +197,16 @@ fn run_help_mentions_both_vmm_backends() {
         .stdout(contains("Cloud Hypervisor"));
 }
 
+#[test]
+fn build_help_lists_metrics_flags() {
+    umf()
+        .args(["build", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--metrics"))
+        .stdout(contains("--metrics-output"));
+}
+
 /// `umf inspect <ref>` for a staged container image surfaces every
 /// piece of the report (target type, entrypoint, env, labels, layer
 /// count). No network — uses the umf-oci primitives to stage a real

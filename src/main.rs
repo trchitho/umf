@@ -196,6 +196,16 @@ enum Command {
         /// Debugging aid.
         #[arg(long, value_name = "PATH")]
         staging_keep: Option<PathBuf>,
+        /// Per-build metrics report rendering. `text` (default) prints
+        /// a column-aligned "Build summary" at end of the build;
+        /// `json` writes structured JSON suitable for CI consumption;
+        /// `none` suppresses the summary entirely.
+        #[arg(long, value_enum, value_name = "FORMAT", default_value_t = MetricsFormat::Text)]
+        metrics: MetricsFormat,
+        /// Write the metrics report to a file (in addition to
+        /// printing). Use with any `--metrics` mode except `none`.
+        #[arg(long, value_name = "PATH")]
+        metrics_output: Option<PathBuf>,
     },
     /// Execute a previously-built image. The target type is detected from
     /// the image's `org.imagilux.umf.type` label: container artifacts run
@@ -352,6 +362,18 @@ enum InspectFormat {
     Json,
 }
 
+/// Output format for the `umf build` metrics report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum MetricsFormat {
+    /// Column-aligned "Build summary" table (default). Printed to
+    /// stderr at the end of the build.
+    Text,
+    /// Structured JSON. Pipe-friendly for CI.
+    Json,
+    /// Suppress the summary entirely.
+    None,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -386,6 +408,8 @@ fn main() -> ExitCode {
             from_kernel_path,
             from_kernel_ref,
             staging_keep,
+            metrics,
+            metrics_output,
         } => match run_build(BuildArgs {
             path: &path,
             tag: tag.as_deref(),
@@ -406,6 +430,8 @@ fn main() -> ExitCode {
             from_kernel_path: from_kernel_path.as_deref(),
             from_kernel_ref: from_kernel_ref.as_deref(),
             staging_keep: staging_keep.as_deref(),
+            metrics,
+            metrics_output: metrics_output.as_deref(),
         }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -1316,6 +1342,8 @@ struct BuildArgs<'a> {
     from_kernel_path: Option<&'a Path>,
     from_kernel_ref: Option<&'a str>,
     staging_keep: Option<&'a Path>,
+    metrics: MetricsFormat,
+    metrics_output: Option<&'a Path>,
 }
 
 fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
@@ -1421,6 +1449,13 @@ fn run_container_build(
         secrets,
         ..EngineBuildOptions::default()
     };
+
+    // Begin the metrics collector. External timing only in this
+    // first slice (`umf-builder::metrics::MetricsLayer` is the
+    // tracing-layer-based phase-timing path; wiring it into the
+    // already-installed subscriber is its own follow-up).
+    let metrics_builder = umf_builder::metrics::BuildMetrics::start();
+
     let entry = rt.block_on(engine_build(
         layout,
         &context_dir,
@@ -1435,21 +1470,92 @@ fn run_container_build(
     );
     println!("Built {tag} -> {digest}", digest = entry.digest);
 
-    if args.push {
+    let pushed_bytes = if args.push {
         let client = registry_client_for(&reference, args.insecure_registry);
         info!(reference = %tag, "pushing to registry");
         let override_ = build_credential_override(args.username, args.password_stdin)?;
         let auth = resolve_auth_for(Some(reference.registry()), &override_);
         rt.block_on(client.push(&reference, tag, layout, &auth))?;
         println!("Pushed {tag}");
+        // Push byte total comes from the manifest's layer + config
+        // sizes — that's what crossed the wire. Computed below
+        // alongside the layer-stats finalisation.
+        Some(0i64) // sentinel; filled in by layer-byte computation
     } else {
         println!(
             "Layout: {layout}\n(use --push to upload to the registry implied by --tag)",
             layout = layout_dir.display(),
         );
-    }
+        None
+    };
+
+    // Read the just-emitted manifest to derive layer count + total
+    // bytes for the metrics summary. Best-effort — a malformed
+    // manifest here would already have failed the build above; this
+    // is purely informational.
+    let (layer_count, total_bytes) = read_layer_stats(layout, &entry.digest).unwrap_or((0, 0));
+    let pushed_bytes = pushed_bytes.map(|_| total_bytes);
+
+    let metrics = metrics_builder.finish_with_image(layer_count, total_bytes, pushed_bytes);
+    emit_metrics_report(&metrics, args.metrics, args.metrics_output);
 
     Ok(())
+}
+
+/// Read the on-disk manifest for `ref_digest` and return
+/// `(layer_count, total_compressed_bytes)`. Used for the metrics
+/// summary; returns `None` when the manifest can't be parsed (a
+/// soft failure — the build itself already succeeded).
+fn read_layer_stats(layout: &ImageLayout, ref_digest: &str) -> Option<(usize, i64)> {
+    let bytes = layout.read_blob(ref_digest).ok()?;
+    // The "ref entry digest" could point at either an image manifest
+    // or an image index. For the metrics summary we just need the
+    // top-level layer count + sum-of-sizes; for an index we approximate
+    // by summing the per-child sizes (close enough for a "compressed
+    // bytes" line).
+    let parsed: oci_client::manifest::OciManifest = serde_json::from_slice(&bytes).ok()?;
+    match parsed {
+        oci_client::manifest::OciManifest::Image(m) => {
+            let total: i64 = m.layers.iter().map(|l| l.size).sum();
+            Some((m.layers.len(), total))
+        }
+        oci_client::manifest::OciManifest::ImageIndex(index) => {
+            // Summed child manifest sizes; not the layer-bytes per se
+            // but the closest "total payload" the index represents.
+            let total: i64 = index.manifests.iter().map(|m| m.size).sum();
+            Some((index.manifests.len(), total))
+        }
+    }
+}
+
+/// Format `metrics` per `format` and write it to stderr (and to
+/// `output_path` when present). `MetricsFormat::None` suppresses
+/// the report entirely.
+fn emit_metrics_report(
+    metrics: &umf_builder::metrics::BuildMetrics,
+    format: MetricsFormat,
+    output_path: Option<&Path>,
+) {
+    let rendered = match format {
+        MetricsFormat::None => return,
+        MetricsFormat::Text => metrics.render_text(),
+        MetricsFormat::Json => match serde_json::to_string_pretty(metrics) {
+            Ok(json) => format!("{json}\n"),
+            Err(err) => {
+                eprintln!("warning: failed to serialise metrics as JSON: {err}");
+                return;
+            }
+        },
+    };
+    eprint!("{rendered}");
+    if let Some(path) = output_path
+        && let Err(err) = std::fs::write(path, &rendered)
+    {
+        eprintln!(
+            "warning: failed to write metrics to {}: {err}",
+            path.display(),
+        );
+    }
 }
 
 fn run_vm_build(
