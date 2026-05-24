@@ -78,7 +78,7 @@ jobs:
           fi
 
       - name: Checkout tag
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           ref: ${{ steps.tag.outputs.tag_name }}
 
@@ -141,7 +141,7 @@ jobs:
       - name: Upload artifact
         # Each target's archive lands in its own workflow artifact so
         # the publish job can collect them all without name conflicts.
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v5
         with:
           name: umf-${{ matrix.target }}
           path: |
@@ -164,7 +164,7 @@ jobs:
           fi
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v5
         with:
           # No name filter = download every artifact from this run.
           path: artifacts
