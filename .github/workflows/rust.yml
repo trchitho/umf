@@ -55,6 +55,14 @@ jobs:
       - name: cargo test
         run: cargo test --workspace --no-fail-fast
 
+      - name: cargo build --release --bin umf
+        # Smoke-test that the release-mode binary actually compiles on
+        # every PR. Catches release-only issues (aggressive optimization
+        # warnings promoted to errors, conditional-compilation gaps, etc.)
+        # before they hit the tag-triggered release workflow.
+        # The cache from earlier steps keeps this around ~30-60s.
+        run: cargo build --release --locked --bin umf
+
       - name: cargo deny check
         # License allowlist + advisory check. Config lives in deny.toml.
         uses: EmbarkStudios/cargo-deny-action@v2
