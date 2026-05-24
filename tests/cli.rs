@@ -269,14 +269,14 @@ fn images_json_format_round_trips() {
 }
 
 #[test]
-fn rmi_removes_ref_from_layout() {
+fn images_remove_drops_ref_from_layout() {
     use umf_core::l0::L0Kind;
     use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
     use umf_oci::registry::ImageLayout;
 
     let layout_dir = tempfile::tempdir().expect("layout tempdir");
     let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
-    let ref_name = "example.invalid/rmi-test:latest";
+    let ref_name = "example.invalid/rm-test:latest";
     let cfg = ImageConfig {
         container: ContainerConfig::default(),
         umf_type: L0Kind::Container,
@@ -285,20 +285,61 @@ fn rmi_removes_ref_from_layout() {
     emit_image(&layout, &[], &cfg, ref_name).expect("emit");
 
     umf()
-        .args(["rmi", "--layout-dir"])
+        .args(["images", "--layout-dir"])
         .arg(layout_dir.path())
-        .arg(ref_name)
+        .args(["--remove", ref_name])
         .assert()
         .success()
         .stdout(contains("Untagged"))
         .stdout(contains(ref_name));
 
-    // After rmi, the ref is gone.
+    // After the remove, the ref is gone from the layout.
     assert!(layout.lookup_ref(ref_name).expect("lookup").is_none());
 }
 
 #[test]
-fn rmi_with_prune_gcs_unreachable_blobs() {
+fn images_remove_accepts_multiple_refs() {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+    let refs = [
+        "example.invalid/multi-rm-a:latest",
+        "example.invalid/multi-rm-b:latest",
+        "example.invalid/multi-rm-c:latest",
+    ];
+    for r in &refs {
+        let cfg = ImageConfig {
+            container: ContainerConfig::default(),
+            umf_type: L0Kind::Container,
+            ..ImageConfig::default()
+        };
+        emit_image(&layout, &[], &cfg, r).expect("emit");
+    }
+
+    umf()
+        .args(["images", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg("--remove")
+        .args(refs)
+        .assert()
+        .success()
+        .stdout(contains(refs[0]))
+        .stdout(contains(refs[1]))
+        .stdout(contains(refs[2]));
+
+    for r in &refs {
+        assert!(
+            layout.lookup_ref(r).expect("lookup").is_none(),
+            "{r} should be gone after remove",
+        );
+    }
+}
+
+#[test]
+fn images_remove_with_prune_gcs_unreachable_blobs() {
     use umf_core::l0::L0Kind;
     use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
     use umf_oci::registry::ImageLayout;
@@ -313,16 +354,14 @@ fn rmi_with_prune_gcs_unreachable_blobs() {
     };
     emit_image(&layout, &[], &cfg, ref_name).expect("emit");
 
-    // Count blobs before and after — prune should drop them all
-    // since nothing remains in the index.
     let blobs_dir = layout_dir.path().join("blobs").join("sha256");
     let before = std::fs::read_dir(&blobs_dir).expect("read blobs").count();
     assert!(before > 0, "should have blobs before prune");
 
     umf()
-        .args(["rmi", "--prune", "--layout-dir"])
+        .args(["images", "--prune", "--layout-dir"])
         .arg(layout_dir.path())
-        .arg(ref_name)
+        .args(["--remove", ref_name])
         .assert()
         .success()
         .stdout(contains("Pruned"));
@@ -332,8 +371,46 @@ fn rmi_with_prune_gcs_unreachable_blobs() {
         .count();
     assert!(
         after < before,
-        "prune should have removed blobs: before={before}, after={after}"
+        "prune should have removed blobs: before={before}, after={after}",
     );
+}
+
+#[test]
+fn images_prune_only_runs_without_remove() {
+    // `--prune` without `--remove` is the "GC orphans" use case —
+    // stage an image, drop its ref via the layout API directly (no
+    // CLI), then verify `images --prune` cleans up the orphaned
+    // blobs.
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+    let ref_name = "example.invalid/orphan:latest";
+    let cfg = ImageConfig {
+        container: ContainerConfig::default(),
+        umf_type: L0Kind::Container,
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit");
+    assert!(layout.remove_ref(ref_name).expect("remove"));
+
+    let blobs_dir = layout_dir.path().join("blobs").join("sha256");
+    let before = std::fs::read_dir(&blobs_dir).expect("read blobs").count();
+    assert!(before > 0);
+
+    umf()
+        .args(["images", "--prune", "--layout-dir"])
+        .arg(layout_dir.path())
+        .assert()
+        .success()
+        .stdout(contains("Pruned"));
+
+    let after = std::fs::read_dir(&blobs_dir)
+        .expect("read blobs after")
+        .count();
+    assert!(after < before);
 }
 
 #[test]
@@ -349,15 +426,34 @@ fn push_subcommand_errors_when_ref_not_in_layout() {
 }
 
 #[test]
-fn help_lists_new_layout_subcommands() {
+fn help_lists_layout_management_subcommands() {
+    // `rmi` no longer exists — removal is `umf images --remove`.
+    // Push/pull stay as standalone top-level subcommands (they're
+    // network actions, not local-layout management).
     let assert = umf().arg("--help").assert().success();
     let out = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8");
-    for subcommand in ["images", "rmi", "push", "pull"] {
+    for subcommand in ["images", "push", "pull"] {
         assert!(
             out.contains(subcommand),
             "expected `{subcommand}` in help; got: {out}",
         );
     }
+    assert!(
+        !out.contains(" rmi"),
+        "rmi subcommand should be gone (subsumed by `images --remove`); got: {out}",
+    );
+}
+
+#[test]
+fn images_help_lists_action_flags() {
+    umf()
+        .args(["images", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--list"))
+        .stdout(contains("--remove"))
+        .stdout(contains("--prune"))
+        .stdout(contains("--format"));
 }
 
 #[test]

@@ -298,31 +298,41 @@ enum Command {
         #[arg(long)]
         graphic: bool,
     },
-    /// List images currently in the on-disk OCI layout — refs the
-    /// builder has emitted or pulled. Columns: REF, TYPE
-    /// (`org.imagilux.umf.type`), DIGEST. `--format=json` for tooling.
+    /// Manage images in the on-disk OCI layout. With no action flag
+    /// (the default), lists the cached refs in a table with REF /
+    /// TYPE / SIZE / DIGEST columns. `--remove <REF>...` drops one
+    /// or more refs; `--prune` GCs blobs that aren't reachable from
+    /// any surviving manifest (combine with `--remove` to delete +
+    /// GC in one shot). `--format=json` emits structured output
+    /// suitable for tooling.
+    ///
+    /// (The action lives here rather than under a separate `rmi`
+    /// subcommand because removing images is an image-management
+    /// operation — every `images` action acts on the same layout.)
     Images {
         /// Override the OCI image-layout directory.
         #[arg(long)]
         layout_dir: Option<PathBuf>,
         /// Output format. `table` (default) is human-readable;
-        /// `json` dumps the full per-ref entry shape.
+        /// `json` dumps the full per-ref entry shape. Honoured by
+        /// list and (in a smaller way) by remove + prune reports.
         #[arg(long, value_enum, default_value_t = ImagesFormat::Table)]
         format: ImagesFormat,
-    },
-    /// Remove one or more refs from the layout. With `--prune`, also
-    /// GC blobs no longer reachable from the surviving index.
-    Rmi {
-        /// One or more refs to remove.
-        #[arg(required = true)]
-        references: Vec<String>,
-        /// After dropping the refs, walk the index and delete blobs
-        /// that aren't reachable from any surviving manifest.
+        /// Explicit "list the cached refs" action. Equivalent to
+        /// passing no action flag at all — exposed so scripted
+        /// invocations can be unambiguous about their intent.
+        #[arg(long, conflicts_with = "remove")]
+        list: bool,
+        /// One or more refs to remove from the layout. Repeatable
+        /// or space-separated (e.g. `--remove ref1 ref2 ref3`).
+        /// Blobs aren't touched unless `--prune` is also passed.
+        #[arg(long, value_name = "REF", num_args = 1..)]
+        remove: Vec<String>,
+        /// Walk the index and delete blobs no longer reachable from
+        /// any surviving manifest. Pair with `--remove` to remove +
+        /// GC in one shot; on its own, just GCs the layout.
         #[arg(long)]
         prune: bool,
-        /// Override the OCI image-layout directory.
-        #[arg(long)]
-        layout_dir: Option<PathBuf>,
     },
     /// Push an existing image from the layout to the registry implied
     /// by its ref. Same credential / TLS resolution as `umf build --push`.
@@ -661,18 +671,19 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Images { layout_dir, format } => match run_images(layout_dir.as_deref(), format) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
-        Command::Rmi {
-            references,
-            prune,
+        Command::Images {
             layout_dir,
-        } => match run_rmi(&references, prune, layout_dir.as_deref()) {
+            format,
+            list,
+            remove,
+            prune,
+        } => match run_images(ImagesArgs {
+            layout_dir_override: layout_dir.as_deref(),
+            format,
+            explicit_list: list,
+            remove: &remove,
+            prune,
+        }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
@@ -1034,7 +1045,7 @@ fn layout_credential_override(
     })
 }
 
-/// Compact per-ref summary for `umf images`.
+/// Compact per-ref summary for `umf images` (list action).
 #[derive(Debug, serde::Serialize)]
 struct ImagesRow {
     reference: String,
@@ -1043,9 +1054,40 @@ struct ImagesRow {
     umf_type: Option<String>,
 }
 
-fn run_images(layout_dir: Option<&Path>, format: ImagesFormat) -> Result<(), CliLayoutError> {
-    let layout_dir = resolve_layout_dir(layout_dir)?;
+/// Bundled args for `umf images`. The action (list / remove / prune)
+/// is derived from which flags are populated:
+///
+/// - `remove` non-empty ⇒ remove (also runs prune if `prune` is set)
+/// - `prune` true with empty `remove` ⇒ prune-only
+/// - neither set, or `explicit_list` ⇒ list
+struct ImagesArgs<'a> {
+    layout_dir_override: Option<&'a Path>,
+    format: ImagesFormat,
+    explicit_list: bool,
+    remove: &'a [String],
+    prune: bool,
+}
+
+fn run_images(args: ImagesArgs<'_>) -> Result<(), CliLayoutError> {
+    let layout_dir = resolve_layout_dir(args.layout_dir_override)?;
     let layout = ImageLayout::init(&layout_dir)?;
+
+    let removing = !args.remove.is_empty();
+    let pruning_only = args.prune && !removing;
+    let listing = args.explicit_list || (!removing && !args.prune);
+
+    if removing {
+        images_remove(&layout, args.remove, args.prune)?;
+    } else if pruning_only {
+        images_prune_only(&layout)?;
+    }
+    if listing {
+        images_list(&layout, args.format)?;
+    }
+    Ok(())
+}
+
+fn images_list(layout: &ImageLayout, format: ImagesFormat) -> Result<(), CliLayoutError> {
     let entries = layout.list_refs()?;
 
     // Build the rows — best-effort UMF-type lookup per ref via the
@@ -1054,7 +1096,7 @@ fn run_images(layout_dir: Option<&Path>, format: ImagesFormat) -> Result<(), Cli
     let rows: Vec<ImagesRow> = entries
         .into_iter()
         .map(|(name, entry)| {
-            let umf_type = umf_builder::introspect::introspect(&layout, &name)
+            let umf_type = umf_builder::introspect::introspect(layout, &name)
                 .ok()
                 .map(|p| format!("{:?}", p.kind).to_lowercase());
             ImagesRow {
@@ -1097,13 +1139,11 @@ fn run_images(layout_dir: Option<&Path>, format: ImagesFormat) -> Result<(), Cli
     Ok(())
 }
 
-fn run_rmi(
+fn images_remove(
+    layout: &ImageLayout,
     references: &[String],
     prune: bool,
-    layout_dir: Option<&Path>,
 ) -> Result<(), CliLayoutError> {
-    let layout_dir = resolve_layout_dir(layout_dir)?;
-    let layout = ImageLayout::init(&layout_dir)?;
     let mut removed_any = false;
     for r in references {
         if layout.remove_ref(r)? {
@@ -1114,17 +1154,26 @@ fn run_rmi(
         }
     }
     if prune {
-        let (n, bytes) = layout.prune_blobs()?;
-        if n == 0 {
-            println!("(no unreachable blobs)");
-        } else {
-            println!(
-                "Pruned {n} blob(s), {} freed",
-                layout_human_bytes_u64(bytes)
-            );
-        }
+        report_prune(layout)?;
     } else if removed_any {
         println!("(blobs not pruned; pass --prune to GC unreachable blobs)");
+    }
+    Ok(())
+}
+
+fn images_prune_only(layout: &ImageLayout) -> Result<(), CliLayoutError> {
+    report_prune(layout)
+}
+
+fn report_prune(layout: &ImageLayout) -> Result<(), CliLayoutError> {
+    let (n, bytes) = layout.prune_blobs()?;
+    if n == 0 {
+        println!("(no unreachable blobs)");
+    } else {
+        println!(
+            "Pruned {n} blob(s), {} freed",
+            layout_human_bytes_u64(bytes),
+        );
     }
     Ok(())
 }
