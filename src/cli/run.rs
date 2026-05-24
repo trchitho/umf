@@ -159,11 +159,23 @@ pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
         ..umf_engine::RunOptions::default()
     };
 
+    // Record the container run in the process registry (visible via `umf
+    // ps`). A `?` failure below drops the guard, recording the run as
+    // failed; a clean finish records the workload's exit code.
+    let guard = super::process::RunningGuard::start(
+        super::process::ProcessKind::Container,
+        args.reference,
+        "run",
+        Some(args.reference.to_string()),
+        None,
+    );
     let result = umf_engine::run_image(&layout, args.reference, &options)?;
     if let Some(path) = result.bundle_path {
         eprintln!("bundle preserved at: {}", path.display());
     }
-    Ok(result.exit_code.unwrap_or(1))
+    let code = result.exit_code.unwrap_or(1);
+    guard.exited(code);
+    Ok(code)
 }
 
 /// VM-target run: dispatch the requested backend with a `VmSpec`
@@ -201,8 +213,21 @@ fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunE
         serial: SerialMode::Inherit,
     };
 
+    // Record the VM run in the process registry (visible via `umf ps`).
+    let disk_name = disk
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("disk")
+        .to_string();
+    let guard = super::process::RunningGuard::start(
+        super::process::ProcessKind::Vm,
+        disk_name,
+        format!("run --vmm {backend}"),
+        Some(disk.display().to_string()),
+        None,
+    );
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         let runner: Box<dyn VmRuntime> = match backend {
             "qemu" => Box::new(QemuRuntime::default()),
             "ch" | "cloud-hypervisor" => Box::new(CloudHypervisorRuntime::default()),
@@ -218,7 +243,17 @@ fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunE
         // the wiring is just orthogonal to this scope).
         let exit = runner.wait(&mut vm).await?;
         Ok::<i32, CliRunError>(exit.unwrap_or(0))
-    })
+    });
+    match result {
+        Ok(code) => {
+            guard.exited(code);
+            Ok(code)
+        }
+        Err(e) => {
+            guard.failed();
+            Err(e)
+        }
+    }
 }
 
 /// Parse `host:guest` or `host:guest/proto` (proto in {tcp, udp},

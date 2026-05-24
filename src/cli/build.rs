@@ -144,10 +144,39 @@ pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
 
     let rt = tokio::runtime::Runtime::new()?;
 
-    if is_vm_build(&ast) {
+    // Record the build in the process registry (visible via `umf ps`).
+    // We register here — past parse + host preflight — so user errors
+    // before any real work (missing file, parse failure) don't leave a
+    // process record; a build that actually starts and then fails does.
+    let recipe = args
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("?")
+        .to_string();
+    let guard = super::process::RunningGuard::start(
+        super::process::ProcessKind::Build,
+        args.tag
+            .map(str::to_string)
+            .unwrap_or_else(|| recipe.clone()),
+        format!("build {recipe}"),
+        args.tag.map(str::to_string),
+        None,
+    );
+    let result = if is_vm_build(&ast) {
         run_vm_build(&args, &ast, &layout, &layout_dir, &rt)
     } else {
         run_container_build(&args, &ast, &layout, &layout_dir, &rt)
+    };
+    match result {
+        Ok(()) => {
+            guard.exited(0);
+            Ok(())
+        }
+        Err(e) => {
+            guard.failed();
+            Err(e)
+        }
     }
 }
 

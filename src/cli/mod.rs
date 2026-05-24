@@ -17,6 +17,8 @@ mod doctor;
 mod images;
 mod inspect;
 mod parse;
+mod process;
+mod ps;
 mod run;
 mod tracing;
 mod util;
@@ -428,6 +430,48 @@ enum Command {
         /// Optional `.umf` source whose requirements should be checked.
         path: Option<PathBuf>,
     },
+    /// List umf-managed processes — the builds and runs umf has launched,
+    /// from the on-disk registry under `$XDG_STATE_HOME/umf/processes/`.
+    /// umf is daemonless, so each `umf build` / `umf run` records itself;
+    /// finished processes remain as history (like `docker ps -a`).
+    Ps {
+        /// Output format: `pretty` (table, default), `plain` (tab-separated,
+        /// scriptable), or `json` (the raw records).
+        #[arg(
+            short = 'o',
+            long = "output",
+            visible_alias = "o",
+            value_enum,
+            default_value_t = ps::PsOutput::Pretty
+        )]
+        output: ps::PsOutput,
+        /// Sort by a column — `id|name|process|type|status|release|started`,
+        /// optionally suffixed `:asc` / `:desc` (e.g. `--sort status:desc`).
+        /// A bare `asc` / `desc` sorts by start time. Default: newest first.
+        #[arg(
+            short = 's',
+            long = "sort",
+            visible_alias = "s",
+            value_name = "KEY[:DIR]"
+        )]
+        sort: Option<String>,
+        /// Filter: comma-separated `KEY=VALUE` criteria, all ANDed
+        /// (repeatable). Keys: id, name, process, type, status, release.
+        /// A `VALUE` of `all` or `*` matches anything. Example:
+        /// `--filter STATUS=exited,TYPE=build`.
+        #[arg(
+            short = 'f',
+            long = "filter",
+            visible_alias = "f",
+            value_name = "KEY=VALUE,..."
+        )]
+        filter: Vec<String>,
+        /// Remove finished (exited / failed) records, honouring `--filter`
+        /// (e.g. `--prune -f STATUS=failed`). A still-running process is
+        /// never removed. For trimming history on heavy-usage machines.
+        #[arg(long = "prune")]
+        prune: bool,
+    },
 }
 
 /// AST output format for `umf parse`.
@@ -750,5 +794,11 @@ pub fn run() -> ExitCode {
             }
         },
         Command::Doctor { path } => doctor::run_doctor(path.as_deref()),
+        Command::Ps {
+            output,
+            sort,
+            filter,
+            prune,
+        } => ps::run_ps(output, sort.as_deref(), &filter, prune),
     }
 }
