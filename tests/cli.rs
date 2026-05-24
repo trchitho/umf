@@ -198,6 +198,35 @@ fn run_help_mentions_both_vmm_backends() {
 }
 
 #[test]
+fn debug_help_mentions_build_target() {
+    umf()
+        .args(["debug", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("build"));
+}
+
+#[test]
+fn debug_build_help_lists_expected_flags() {
+    umf()
+        .args(["debug", "build", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--tag"))
+        .stdout(contains("--layout-dir"))
+        .stdout(contains("--break-on"));
+}
+
+#[test]
+fn help_lists_debug_subcommand() {
+    umf()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(contains("debug"));
+}
+
+#[test]
 fn bench_help_lists_expected_flags() {
     umf()
         .args(["bench", "--help"])

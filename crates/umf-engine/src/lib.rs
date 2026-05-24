@@ -44,10 +44,12 @@
 pub mod backends;
 pub mod bundle;
 pub mod error;
+pub mod hooks;
 pub mod overlay;
 pub mod run;
 pub mod runtime;
 
 pub use error::EngineError;
+pub use hooks::{BuildHook, HookAction, NoopHook, SharedHook, StepInfo, StepKind, noop_shared};
 pub use run::{RunOptions, RunResult, run_image};
 pub use runtime::{ContainerRuntime, RunOutcome, RunSpec};

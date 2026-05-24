@@ -13,6 +13,18 @@ pub enum EngineError {
     #[error("image `{0}` not in the OCI layout")]
     ImageNotInLayout(String),
 
+    /// A [`crate::BuildHook`] returned [`crate::HookAction::Abort`]
+    /// from `before_step`; the build was stopped cleanly without
+    /// executing the pending directive. Used by `umf debug build`'s
+    /// `quit` command.
+    #[error("build aborted by hook at stage {stage_index}, step {step_index}")]
+    BuildAborted {
+        /// 1-based stage index where the abort happened.
+        stage_index: usize,
+        /// 1-based step index within the stage.
+        step_index: u32,
+    },
+
     /// An OCI manifest, image-config, or layer blob was missing from the
     /// layout when the bundle was being assembled.
     #[error("layout is missing blob: {0}")]

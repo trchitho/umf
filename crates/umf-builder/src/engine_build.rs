@@ -88,6 +88,11 @@ pub struct EngineBuildOptions {
     /// matching `id`. Resolved once per build; missing references
     /// produce a clear pre-flight error.
     pub secrets: Vec<SecretInput>,
+    /// Optional [`umf_engine::BuildHook`] that the engine calls before
+    /// and after each directive. `None` (the default) installs the
+    /// [`umf_engine::NoopHook`]. The `umf debug build` CLI installs an
+    /// interactive REPL hook; tests can install programmatic hooks.
+    pub hook: Option<umf_engine::SharedHook>,
 }
 
 /// A build-time secret: identified by an id and sourced from a file
@@ -447,6 +452,9 @@ pub async fn build(
             &runtime,
             &cache,
             &secrets,
+            options.hook.as_ref(),
+            i + 1,
+            ast.stages.len(),
         )
         .await?;
         if let Some(name) = stage.name.as_ref() {
@@ -484,7 +492,7 @@ pub async fn build_single_stage(
 #[tracing::instrument(
         level = "info",
         name = "umf.engine.build.stage",
-    skip(layout, context_dir, stage, produced, runtime, cache, secrets),
+    skip(layout, context_dir, stage, produced, runtime, cache, secrets, hook),
     fields(stage_ref = %stage_ref, directives = stage.directives.len())
 )]
 async fn build_one_stage(
@@ -496,6 +504,9 @@ async fn build_one_stage(
     runtime: &LibcontainerRuntime,
     cache: &StepCache,
     secrets: &ResolvedSecrets,
+    hook: Option<&umf_engine::SharedHook>,
+    stage_index: usize,
+    stage_total: usize,
 ) -> Result<ImageIndexEntry, EngineBuildError> {
     let from_ref_str = match &stage.from.source {
         FromSource::Scratch => return Err(EngineBuildError::FromScratchNotSupported),
@@ -517,9 +528,26 @@ async fn build_one_stage(
 
     let mut state = BuildState::new(base);
     let mut step_n: u32 = 0;
+    let step_total = u32::try_from(stage.directives.len()).unwrap_or(u32::MAX);
 
     for directive in &stage.directives {
         step_n += 1;
+        if let Some(h) = hook {
+            let info = umf_engine::StepInfo {
+                stage_index,
+                stage_total,
+                step_index: step_n,
+                step_total,
+                kind: classify_directive(directive),
+                description: describe_directive(directive),
+            };
+            if matches!(h.before_step(&info), umf_engine::HookAction::Abort) {
+                return Err(EngineBuildError::Engine(EngineError::BuildAborted {
+                    stage_index,
+                    step_index: step_n,
+                }));
+            }
+        }
         apply_directive(
             &mut state,
             directive,
@@ -532,6 +560,17 @@ async fn build_one_stage(
             produced,
             secrets,
         )?;
+        if let Some(h) = hook {
+            let info = umf_engine::StepInfo {
+                stage_index,
+                stage_total,
+                step_index: step_n,
+                step_total,
+                kind: classify_directive(directive),
+                description: describe_directive(directive),
+            };
+            h.after_step(&info);
+        }
     }
 
     // Materialise any queued ENABLE/DISABLE actions as a final
@@ -908,6 +947,69 @@ fn layer_from_cache(
 }
 
 // ── Per-directive dispatch ──────────────────────────────────────────────────
+
+/// Map a [`Directive`] to the coarse [`umf_engine::StepKind`] the
+/// engine's hook surface speaks. Used by [`build_one_stage`] to
+/// populate the `StepInfo` before each `apply_directive`.
+fn classify_directive(d: &Directive) -> umf_engine::StepKind {
+    use umf_engine::StepKind;
+    match d {
+        Directive::Run(_) => StepKind::Run,
+        Directive::Add(_) => StepKind::Add,
+        _ => StepKind::Metadata,
+    }
+}
+
+/// One-line summary of a directive, suitable for the `umf debug
+/// build` REPL prompt ("Step 3/7: RUN apt-get install nginx"). Kept
+/// short — we truncate long RUN commands so a 200-character one-liner
+/// doesn't blow out the prompt.
+fn describe_directive(d: &Directive) -> String {
+    use umf_core::ast::RunCommand;
+    let raw = match d {
+        Directive::Run(r) => {
+            let cmd_text = match &r.command {
+                RunCommand::Shell(s) => s.value.clone(),
+                RunCommand::Exec(parts) => parts
+                    .iter()
+                    .map(|p| p.value.clone())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
+            format!("RUN {cmd_text}")
+        }
+        Directive::Add(a) => {
+            let src = a.source.as_str();
+            format!("ADD {src} {dst}", dst = a.destination.value.as_str())
+        }
+        Directive::Label(_) => "LABEL".to_string(),
+        Directive::Env(_) => "ENV".to_string(),
+        Directive::Arg(_) => "ARG".to_string(),
+        Directive::User(_) => "USER".to_string(),
+        Directive::Workdir(_) => "WORKDIR".to_string(),
+        Directive::Entrypoint(_) => "ENTRYPOINT".to_string(),
+        Directive::Expose(_) => "EXPOSE".to_string(),
+        Directive::Enable(_) => "ENABLE".to_string(),
+        Directive::Disable(_) => "DISABLE".to_string(),
+        Directive::Hostname(_) => "HOSTNAME".to_string(),
+        Directive::Locale(_) => "LOCALE".to_string(),
+        Directive::Timezone(_) => "TIMEZONE".to_string(),
+        Directive::Firmware(_) => "FIRMWARE".to_string(),
+        Directive::Bootloader(_) => "BOOTLOADER".to_string(),
+        Directive::Rootfs(_) => "ROOTFS".to_string(),
+        Directive::Shell(_) => "SHELL".to_string(),
+    };
+    truncate_for_prompt(&raw, 80)
+}
+
+fn truncate_for_prompt(s: &str, max: usize) -> String {
+    let oneline = s.replace('\n', " ");
+    if oneline.len() <= max {
+        oneline
+    } else {
+        format!("{}…", &oneline[..max.saturating_sub(1)])
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn apply_directive(
