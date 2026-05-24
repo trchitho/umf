@@ -1,0 +1,219 @@
+//! Per-stage build state carried across directives.
+//!
+//! [`BuildState`] accumulates the in-progress image-config, the FROM
+//! layer chain, the new layers produced by RUN/ADD steps (plus their
+//! upper-dir drop guards), and the pending init-system unit actions.
+
+use std::path::Path;
+
+use tracing::debug;
+use umf_core::l0::L0Kind;
+use umf_engine::error::EngineError;
+use umf_engine::overlay::PersistedUpper;
+use umf_oci::image::{HistoryEntry, ImageConfig, LayerSource};
+use umf_oci::registry::layout::sha256_digest;
+
+use super::EngineBuildError;
+use super::util::now_rfc3339;
+
+/// What we know about the base image after resolving FROM.
+pub(crate) struct BaseImage {
+    /// Layer descriptors + per-descriptor diff_ids, in manifest order.
+    pub(crate) layers: Vec<LayerSource>,
+    /// Parsed image-config we'll inherit from.
+    pub(crate) config: ImageConfig,
+}
+
+/// Init system selected by the stage's ENTRYPOINT, when applicable.
+/// Drives `ENABLE`/`DISABLE` unit-symlink generation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum InitSystem {
+    /// systemd (`ENTRYPOINT systemd`).
+    Systemd,
+    /// OpenRC (`ENTRYPOINT openrc`).
+    OpenRc,
+}
+
+/// Pending `ENABLE`/`DISABLE` action — applied at end of stage once
+/// the init system is known.
+#[derive(Debug, Clone)]
+pub(crate) struct UnitAction {
+    pub(crate) op: UnitOp,
+    pub(crate) unit: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum UnitOp {
+    Enable,
+    Disable,
+}
+
+/// State we carry forward across directives.
+pub(crate) struct BuildState {
+    /// Inherited from the FROM image, mutated by directives along the way.
+    pub(crate) image_config: ImageConfig,
+    /// FROM layer chain (bottom of the final image).
+    pub(crate) base_layers: Vec<LayerSource>,
+    /// Layers we've produced (one per RUN / ADD step), in build order.
+    pub(crate) new_layers: Vec<LayerSource>,
+    /// Drop guards for the on-disk upper-dirs corresponding to
+    /// `new_layers`. Kept alive so subsequent overlays can stack them
+    /// as lowers, and so layer packaging can re-read them.
+    pub(crate) upper_guards: Vec<PersistedUpper>,
+    /// Default shell argv for shell-form `RUN`. Updated by `SHELL`.
+    pub(crate) current_shell: Vec<String>,
+    /// Init system the stage's `ENTRYPOINT` selects, if any. Used to
+    /// resolve queued `ENABLE`/`DISABLE` actions at end-of-stage.
+    pub(crate) init_system: Option<InitSystem>,
+    /// Pending unit symlink ops, materialised as a final synthesised
+    /// layer once the init system is known. Empty for stages without
+    /// `ENABLE`/`DISABLE`.
+    pub(crate) pending_units: Vec<UnitAction>,
+}
+
+impl BuildState {
+    pub(crate) fn new(base: BaseImage) -> Self {
+        let mut image_config = base.config;
+        // Ensure umf_type is Container — the engine path is container-only.
+        image_config.umf_type = L0Kind::Container;
+        // History gets a fresh "umf-engine" leading entry below as
+        // RUN/ADD/metadata operations execute, so callers can audit
+        // which builder produced which layer.
+        Self {
+            image_config,
+            base_layers: base.layers,
+            new_layers: Vec::new(),
+            upper_guards: Vec::new(),
+            current_shell: vec!["/bin/sh".to_string(), "-c".to_string()],
+            init_system: None,
+            pending_units: Vec::new(),
+        }
+    }
+
+    /// Compute the list of lower directories for the next overlay.
+    /// Top → bottom; previous uppers (newest first), then the bundle's
+    /// own rootfs at the bottom.
+    pub(crate) fn lower_stack<'a>(&'a self, bundle_rootfs: &'a Path) -> Vec<&'a Path> {
+        let mut lowers: Vec<&Path> = self.upper_guards.iter().rev().map(|u| u.path()).collect();
+        lowers.push(bundle_rootfs);
+        lowers
+    }
+
+    /// Final image-config after all directives have been applied. Pure
+    /// data extraction — no mutation.
+    pub(crate) fn finalise_image_config(&self) -> ImageConfig {
+        self.image_config.clone()
+    }
+
+    /// Assemble the full layer chain we'll write into the final image:
+    /// base layers first, then our new layers in build order.
+    pub(crate) fn assemble_layer_chain(&self) -> Result<Vec<LayerSource>, EngineBuildError> {
+        let mut out = Vec::with_capacity(self.base_layers.len() + self.new_layers.len());
+        for layer in &self.base_layers {
+            out.push(layer.clone());
+        }
+        for layer in &self.new_layers {
+            out.push(layer.clone());
+        }
+        Ok(out)
+    }
+
+    /// Append a freshly-produced layer (from an upper-dir we own a
+    /// drop guard for) plus a `history` entry for image-config audit.
+    /// Returns a borrow of the pushed layer so the caller can populate
+    /// the cache entry.
+    pub(crate) fn push_new_layer(
+        &mut self,
+        upper: PersistedUpper,
+        history_line: String,
+    ) -> Result<&LayerSource, EngineBuildError> {
+        let source = LayerSource::from_directory(upper.path())?;
+        debug!(
+            diff_id = %source.diff_id,
+            blob = %sha256_digest(&source.data),
+            "engine build: packaged new layer",
+        );
+        self.new_layers.push(source);
+        self.upper_guards.push(upper);
+        self.image_config.history.push(HistoryEntry {
+            created: Some(now_rfc3339()),
+            created_by: Some(history_line),
+            author: Some("umf-engine".to_string()),
+            comment: None,
+            empty_layer: false,
+        });
+        // SAFETY: we just pushed `source` above; `last()` is `Some(&source)`.
+        // Clippy doesn't track this; the `ok_or_else` is unreachable in
+        // practice.
+        self.new_layers.last().ok_or_else(|| {
+            EngineError::runtime("BUG: just-pushed layer disappeared from BuildState", None).into()
+        })
+    }
+
+    /// Reuse a cached layer: take ownership of the LayerSource we
+    /// already produced on a previous build, plus its history entry.
+    /// Adds it to `new_layers` and records the history without
+    /// populating `upper_guards` — no upper-dir exists for a cache
+    /// hit, and subsequent overlays don't need it as a lower because
+    /// the lower-layer data is already present in the cumulative
+    /// layout layer chain.
+    ///
+    /// (Strictly speaking, dropping `upper_guards` means subsequent
+    /// RUN steps within the same build won't see this layer's
+    /// contents in their overlay's lower stack — they will however
+    /// see the *base* image's contents. For the rebuild-with-cache
+    /// scenario this is fine: a no-change rebuild has all subsequent
+    /// steps cache-hit too, so they never look at the overlay. The
+    /// PARTIAL cache miss case is a known limitation tracked as a
+    /// follow-up; the cache invalidates conservatively in any case
+    /// where parent state shifts.)
+    pub(crate) fn adopt_cached_layer(&mut self, layer: LayerSource, history_line: String) {
+        self.new_layers.push(layer);
+        self.image_config.history.push(HistoryEntry {
+            created: Some(now_rfc3339()),
+            created_by: Some(history_line),
+            author: Some("umf-engine".to_string()),
+            comment: None,
+            empty_layer: false,
+        });
+    }
+
+    /// Append an empty-layer history entry (metadata-only step like
+    /// `LABEL` or `ENV`). No new layer is produced.
+    pub(crate) fn push_metadata_history(&mut self, history_line: String) {
+        self.image_config.history.push(HistoryEntry {
+            created: Some(now_rfc3339()),
+            created_by: Some(history_line),
+            author: Some("umf-engine".to_string()),
+            comment: None,
+            empty_layer: true,
+        });
+    }
+}
+
+/// Test-only constructors shared by the `directives` and `units` test
+/// modules — both build an empty [`BuildState`] and inspect the last
+/// synthesised upper-dir.
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+pub(crate) mod test_support {
+    use super::{BaseImage, BuildState};
+    use std::path::Path;
+    use umf_oci::image::ImageConfig;
+
+    pub(crate) fn empty_state() -> BuildState {
+        let base = BaseImage {
+            layers: Vec::new(),
+            config: ImageConfig::default(),
+        };
+        BuildState::new(base)
+    }
+
+    pub(crate) fn upper_root_of_last(state: &BuildState) -> &Path {
+        state
+            .upper_guards
+            .last()
+            .expect("at least one upper guard")
+            .path()
+    }
+}
