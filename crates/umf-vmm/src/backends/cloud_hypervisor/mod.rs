@@ -15,8 +15,7 @@ use async_trait::async_trait;
 use cloud_hypervisor_client::SocketBasedApiClient;
 use cloud_hypervisor_client::apis::DefaultApi;
 use cloud_hypervisor_client::models::{
-    CpusConfig, DiskConfig, MemoryConfig, NetConfig, PayloadConfig, VmConfig, VmInfo as ChVmInfo,
-    VmState,
+    CpusConfig, DiskConfig, MemoryConfig, PayloadConfig, VmConfig, VmInfo as ChVmInfo, VmState,
 };
 use cloud_hypervisor_client::socket_based_api_client;
 use tokio::time::{Instant, sleep};
@@ -24,7 +23,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::VmError;
 use crate::handle::VmHandle;
-use crate::runtime::{BootSource, PortForward, VmInfo, VmRuntime, VmSpec, VmStatus};
+use crate::runtime::{BootSource, VmInfo, VmRuntime, VmSpec, VmStatus};
 
 /// Cloud Hypervisor impl of [`VmRuntime`].
 ///
@@ -164,37 +163,18 @@ fn build_vm_config(spec: &VmSpec) -> Result<VmConfig, VmError> {
     }
 
     if !spec.port_forwards.is_empty() {
-        // Cloud Hypervisor's user-mode networking accepts a `host_forward`
-        // shape similar to QEMU's. The OpenAPI NetConfig has a
-        // `host_forward` field on recent spec versions; older versions
-        // accept TCP/UDP via `tap` configuration only. We document this
-        // limitation and accept the port-forward fields as best-effort:
-        // a stub `NetConfig` so the caller at least gets networking.
-        // Full host_forward wiring is tracked as a follow-up.
-        let _ = collect_port_forwards(&spec.port_forwards);
-        let mut net = NetConfig::new();
-        net.tap = None;
-        net.ip = None;
-        cfg.net = Some(vec![net]);
+        // Host port-forwarding isn't wired for cloud-hypervisor yet (only
+        // the qemu backend implements it, via `-netdev user,hostfwd=`).
+        // Refuse rather than silently hand back a non-functional NIC, so
+        // the caller learns the flag had no effect.
+        return Err(VmError::backend(
+            "port forwarding is not supported on the cloud-hypervisor backend yet; \
+             re-run with `--vmm qemu`, or drop the port-forward flags",
+            None,
+        ));
     }
 
     Ok(cfg)
-}
-
-/// Helper: collect port forwards into a (host, guest, proto) tuple list.
-/// Reserved for the full `host_forward` integration once we audit which
-/// cloud-hypervisor releases support it natively.
-fn collect_port_forwards(forwards: &[PortForward]) -> Vec<(u16, u16, &'static str)> {
-    forwards
-        .iter()
-        .map(|pf| {
-            (
-                pf.host_port,
-                pf.guest_port,
-                if pf.tcp { "tcp" } else { "udp" },
-            )
-        })
-        .collect()
 }
 
 #[async_trait]
@@ -412,5 +392,26 @@ mod tests {
         assert_eq!(cpus.boot_vcpus, 4_i32);
         let mem = cfg.memory.expect("memory set");
         assert_eq!(mem.size, 2048_i64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn build_vm_config_rejects_port_forwards() {
+        let spec = VmSpec {
+            boot: BootSource::Disk {
+                path: PathBuf::from("/disk"),
+                firmware: Some(PathBuf::from("/fw")),
+            },
+            port_forwards: vec![crate::runtime::PortForward {
+                host_port: 8080,
+                guest_port: 80,
+                tcp: true,
+            }],
+            ..VmSpec::from_disk(PathBuf::from("/unused"))
+        };
+        let err =
+            build_vm_config(&spec).expect_err("port forwards should reject on cloud-hypervisor");
+        let msg = err.to_string();
+        assert!(msg.contains("port forwarding"), "got: {msg}");
+        assert!(msg.contains("qemu"), "got: {msg}");
     }
 }

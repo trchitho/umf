@@ -25,11 +25,6 @@ pub enum EngineError {
         step_index: u32,
     },
 
-    /// An OCI manifest, image-config, or layer blob was missing from the
-    /// layout when the bundle was being assembled.
-    #[error("layout is missing blob: {0}")]
-    MissingBlob(String),
-
     /// The pulled image's manifest had a layer count that didn't match the
     /// number of `diff_ids` in its image-config.
     #[error("manifest / config disagree: {layers} layers vs {diff_ids} diff_ids")]

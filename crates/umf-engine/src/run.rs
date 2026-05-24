@@ -43,6 +43,7 @@ use tracing::debug;
 use umf_oci::registry::ImageLayout;
 
 use crate::bundle::{Bundle, BundleOptions};
+use crate::env::merge_env;
 use crate::error::EngineError;
 use crate::runtime::BindMount;
 
@@ -275,26 +276,6 @@ fn apply_options_to_bundle(bundle: &mut Bundle, options: &RunOptions) -> Result<
     Ok(())
 }
 
-/// Merge image env (left) with caller overrides (right). Overrides
-/// with a matching `KEY=` replace the image value; novel keys are
-/// appended. Stable order: image env keeps its relative position, new
-/// keys appear at the end in the order they were supplied.
-fn merge_env(base: Vec<String>, overrides: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut out = base;
-    for o in overrides {
-        let Some(key) = o.split('=').next() else {
-            continue;
-        };
-        let prefix = format!("{key}=");
-        if let Some(existing) = out.iter_mut().find(|e| e.starts_with(&prefix)) {
-            *existing = o;
-        } else {
-            out.push(o);
-        }
-    }
-    out
-}
-
 /// Compose the final argv from image defaults and caller overrides per
 /// the table in the module docs.
 fn compose_argv(
@@ -423,45 +404,6 @@ mod tests {
             Some(&["-c".into(), "ls -la".into()]),
         );
         assert_eq!(argv, vec!["/bin/bash", "-c", "ls -la"]);
-    }
-
-    #[test]
-    fn env_override_replaces_matching_key() {
-        let merged = merge_env(
-            vec!["PATH=/usr/bin".into(), "FOO=bar".into()],
-            vec!["FOO=baz".into()],
-        );
-        assert_eq!(merged, vec!["PATH=/usr/bin", "FOO=baz"]);
-    }
-
-    #[test]
-    fn env_override_appends_new_key() {
-        let merged = merge_env(
-            vec!["PATH=/usr/bin".into()],
-            vec!["FOO=bar".into(), "BAR=baz".into()],
-        );
-        assert_eq!(merged, vec!["PATH=/usr/bin", "FOO=bar", "BAR=baz"]);
-    }
-
-    #[test]
-    fn env_override_preserves_image_relative_order() {
-        let merged = merge_env(
-            vec!["A=1".into(), "B=2".into(), "C=3".into()],
-            vec!["B=replaced".into(), "D=4".into()],
-        );
-        assert_eq!(merged, vec!["A=1", "B=replaced", "C=3", "D=4"]);
-    }
-
-    #[test]
-    fn malformed_override_without_equals_is_skipped() {
-        // No `=` ⇒ not a valid env entry; merge silently drops it
-        // (the CLI is expected to validate the shape before calling).
-        let merged = merge_env(vec!["A=1".into()], vec!["NOEQUALS".into(), "B=2".into()]);
-        // "NOEQUALS" doesn't have a key/value; we treat the whole
-        // string as the key and append (this matches what `docker run`
-        // does too — invalid env strings just become empty-valued).
-        assert!(merged.contains(&"A=1".to_string()));
-        assert!(merged.contains(&"B=2".to_string()));
     }
 
     #[test]

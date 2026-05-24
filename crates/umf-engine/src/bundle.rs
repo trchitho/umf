@@ -350,6 +350,13 @@ fn unpack_layer_into(blob: &[u8], dst: &Path) -> Result<(), EngineError> {
         for entry in archive.entries()? {
             let entry = entry?;
             let raw_path = entry.path()?;
+            if !is_contained(&raw_path) {
+                tracing::warn!(
+                    path = %raw_path.display(),
+                    "skipping layer entry whose path escapes the rootfs"
+                );
+                continue;
+            }
             let Some(name) = raw_path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
@@ -393,20 +400,42 @@ fn unpack_layer_into(blob: &[u8], dst: &Path) -> Result<(), EngineError> {
     for entry in archive.entries()? {
         let mut entry = entry?;
         let raw_path = entry.path()?.into_owned();
+        if !is_contained(&raw_path) {
+            // Already warned in the whiteout pass; never write outside dst.
+            continue;
+        }
         let Some(name) = raw_path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         if name == ".wh..wh..opq" || name.starts_with(".wh.") {
             continue;
         }
-        let dest = dst.join(&raw_path);
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
+        // `unpack_in` resolves the entry path against `dst`, refusing (and
+        // returning `Ok(false)`) any entry that would escape it — the
+        // traversal-safe counterpart to `unpack`, which the `tar` crate
+        // documents as performing no such check. It also creates the
+        // needed intermediate directories under `dst`. The `is_contained`
+        // gate above is belt-and-suspenders for the same property.
+        if !entry.unpack_in(dst)? {
+            tracing::warn!(
+                path = %raw_path.display(),
+                "tar refused to unpack layer entry (path escaped rootfs)"
+            );
         }
-        entry.unpack(&dest)?;
     }
 
     Ok(())
+}
+
+/// Reject paths that would escape the unpack root. OCI layer tarballs are
+/// untrusted input (pulled from a registry), so every path we derive from
+/// one — whether to write a file or to apply a whiteout removal under
+/// `dst` — must be a pure relative descent: no `..` parent-escapes, no
+/// absolute root, no platform prefix.
+fn is_contained(path: &Path) -> bool {
+    use std::path::Component;
+    path.components()
+        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
 fn remove_path(p: &Path) -> Result<(), EngineError> {
@@ -732,6 +761,45 @@ mod tests {
         out
     }
 
+    /// Like [`synth_layer_with`] but writes `name` *raw* into the tar
+    /// header, bypassing `Header::set_path` (which refuses `..`). Forges
+    /// the hostile entry a malicious layer would carry.
+    fn synth_layer_raw_name(name: &str, contents: &[u8]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut header = tar::Header::new_ustar();
+            header.set_entry_type(tar::EntryType::Regular);
+            header.set_mode(0o644);
+            header.set_size(contents.len() as u64);
+            // Stamp the path bytes straight into the 100-byte name field,
+            // sidestepping `set_path`'s `..` guard, then fix the checksum.
+            let raw = header.as_mut_bytes();
+            let nb = name.as_bytes();
+            raw[..nb.len()].copy_from_slice(nb);
+            header.set_cksum();
+            builder.append(&header, contents).expect("append raw entry");
+            builder.finish().expect("finish tar");
+        }
+        let mut out = Vec::new();
+        let mut enc = GzEncoder::new(&mut out, Compression::default());
+        enc.write_all(&tar_bytes).expect("gz write");
+        enc.finish().expect("gz finish");
+        out
+    }
+
+    #[test]
+    fn is_contained_rejects_escapes() {
+        assert!(is_contained(Path::new("usr/local/bin/hi")));
+        assert!(is_contained(Path::new("./etc/foo")));
+        assert!(!is_contained(Path::new("../escape.txt")));
+        assert!(!is_contained(Path::new("foo/../../escape")));
+        assert!(!is_contained(Path::new("/etc/passwd")));
+    }
+
     #[test]
     fn unpacks_a_simple_layer() {
         let dst = TempDir::new().expect("tempdir");
@@ -780,6 +848,30 @@ mod tests {
         unpack_layer_into(&upper, dst.path()).expect("unpack upper");
         let contents = fs::read(dst.path().join("var/lib/new.txt")).expect("read upper");
         assert_eq!(contents, b"upper");
+    }
+
+    #[test]
+    fn refuses_path_traversal_entry() {
+        // `dst` is a *subdir* of `outer` so a `../` escape would land in
+        // `outer` where we can detect it without touching the real fs.
+        let outer = TempDir::new().expect("tempdir");
+        let dst = outer.path().join("rootfs");
+        fs::create_dir_all(&dst).expect("mkdir rootfs");
+
+        // A hostile layer entry trying to climb out of the rootfs.
+        let blob = synth_layer_raw_name("../escape.txt", b"pwned");
+
+        // Unpack succeeds — the unsafe entry is skipped, not fatal.
+        unpack_layer_into(&blob, &dst).expect("unpack should skip the unsafe entry");
+
+        assert!(
+            !outer.path().join("escape.txt").exists(),
+            "traversal entry escaped the rootfs into the parent dir"
+        );
+        assert!(
+            !dst.join("escape.txt").exists(),
+            "traversal entry should not be written inside the rootfs either"
+        );
     }
 
     #[test]

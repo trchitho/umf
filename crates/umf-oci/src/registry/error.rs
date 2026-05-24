@@ -41,8 +41,4 @@ pub enum RegistryError {
     /// A digest was not in the `algo:hex` form required by the spec.
     #[error("malformed digest: {0}")]
     MalformedDigest(String),
-
-    /// The HTTP `Content-Type` returned for a pushed manifest was not a valid header value.
-    #[error("invalid header value: {0}")]
-    InvalidHeader(#[from] http::header::InvalidHeaderValue),
 }

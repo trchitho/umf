@@ -40,8 +40,12 @@ pub async fn spawn_cloud_hypervisor(binary: &str, spec: &VmSpec) -> Result<VmHan
     let mut cmd = Command::new(binary);
     cmd.args(&args);
     cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+    // Inherit (don't pipe) the child's stdout/stderr. Nothing in this crate
+    // drains those pipes, so a piped-but-undrained fd would fill the OS pipe
+    // buffer and stall the daemon once it has logged enough. Inheriting
+    // forwards cloud-hypervisor's diagnostics straight to the caller.
+    cmd.stdout(Stdio::inherit());
+    cmd.stderr(Stdio::inherit());
 
     let child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {

@@ -45,8 +45,14 @@ pub async fn spawn_qemu(binary: &str, spec: &VmSpec) -> Result<VmHandle, VmError
     let mut cmd = Command::new(binary);
     cmd.args(&args);
     cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
+    // Inherit (don't pipe) the child's stdout/stderr. Nothing in this crate
+    // drains those pipes, and headless QEMU streams the entire guest serial
+    // console to stdout via `-serial mon:stdio`; a piped-but-undrained fd
+    // fills the ~64 KiB OS pipe buffer and deadlocks the VM mid-boot.
+    // Inheriting forwards the console — and any QEMU start-up errors — to the
+    // caller's terminal, which is what `umf run` wants.
+    cmd.stdout(Stdio::inherit());
+    cmd.stderr(Stdio::inherit());
 
     let child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
