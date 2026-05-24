@@ -65,6 +65,16 @@ struct Cli {
     /// this flag is the fallback when the env var is absent.
     #[arg(long, global = true, value_name = "LEVEL")]
     trace_level: Option<String>,
+    /// Override the OCI image-layout directory. Defaults to
+    /// `$XDG_CACHE_HOME/umf/oci-layout` or `~/.cache/umf/oci-layout`.
+    ///
+    /// Applies to every subcommand that reads or writes the local
+    /// layout (build / run / images / push / pull / save / load /
+    /// inspect / debug). `bench` honours it as the parent dir for
+    /// its per-bench tempdir; `parse` and `doctor` don't touch the
+    /// layout and ignore the flag.
+    #[arg(long, global = true, value_name = "PATH")]
+    layout_dir: Option<PathBuf>,
 
     #[command(subcommand)]
     command: Command,
@@ -135,10 +145,6 @@ enum Command {
         /// by `--tag`.
         #[arg(long)]
         push: bool,
-        /// Override the OCI image-layout directory. Defaults to
-        /// `$XDG_CACHE_HOME/umf/oci-layout` or `~/.cache/umf/oci-layout`.
-        #[arg(long)]
-        layout_dir: Option<PathBuf>,
         /// Container target: allow plain-HTTP push (e.g. for a local
         /// `registry:2` running on `localhost:<port>`). Off by default.
         #[arg(long)]
@@ -238,10 +244,6 @@ enum Command {
         /// Use for debugging the bundle contents libcontainer saw.
         #[arg(long)]
         keep_bundle: bool,
-        /// Override the OCI image-layout directory. Defaults to
-        /// `$XDG_CACHE_HOME/umf/oci-layout` or `~/.cache/umf/oci-layout`.
-        #[arg(long)]
-        layout_dir: Option<PathBuf>,
         /// Container target: allow plain-HTTP pull (e.g. for a local
         /// `registry:2` on `localhost:<port>`). Off by default.
         #[arg(long)]
@@ -310,9 +312,6 @@ enum Command {
     /// subcommand because removing images is an image-management
     /// operation — every `images` action acts on the same layout.)
     Images {
-        /// Override the OCI image-layout directory.
-        #[arg(long)]
-        layout_dir: Option<PathBuf>,
         /// Output format. `table` (default) is human-readable;
         /// `json` dumps the full per-ref entry shape. Honoured by
         /// list and (in a smaller way) by remove + prune reports.
@@ -349,9 +348,6 @@ enum Command {
         /// Read registry password from stdin (use with `--username`).
         #[arg(long)]
         password_stdin: bool,
-        /// Override the OCI image-layout directory.
-        #[arg(long)]
-        layout_dir: Option<PathBuf>,
     },
     /// Pull an image from the registry implied by its ref into the
     /// layout without building anything. Useful to pre-warm a `FROM`
@@ -368,9 +364,6 @@ enum Command {
         /// Read registry password from stdin (use with `--username`).
         #[arg(long)]
         password_stdin: bool,
-        /// Override the OCI image-layout directory.
-        #[arg(long)]
-        layout_dir: Option<PathBuf>,
     },
     /// Save one or more refs from the layout to an OCI Image Layout
     /// tarball. Round-trip compatible with `skopeo copy
@@ -382,9 +375,6 @@ enum Command {
         /// Output tarball path. Use `-` for stdout.
         #[arg(short, long, value_name = "PATH")]
         output: PathBuf,
-        /// Override the OCI image-layout directory.
-        #[arg(long)]
-        layout_dir: Option<PathBuf>,
     },
     /// Load an OCI Image Layout tarball into the local layout. Use
     /// with `umf save`'s output or any `oci-archive:` produced by
@@ -398,9 +388,6 @@ enum Command {
         /// and the layout is left untouched.
         #[arg(long)]
         overwrite: bool,
-        /// Override the OCI image-layout directory.
-        #[arg(long)]
-        layout_dir: Option<PathBuf>,
     },
     /// Interactive debugger. Today supports container builds via
     /// `umf debug build <recipe>`. The build pauses before each
@@ -435,10 +422,6 @@ enum Command {
         /// regression tracking.
         #[arg(long, value_enum, default_value_t = BenchFormat::Text)]
         format: BenchFormat,
-        /// Where to put the per-bench layout dir. Default: a tempdir
-        /// so production caches stay clean.
-        #[arg(long, value_name = "PATH")]
-        layout_dir: Option<PathBuf>,
         /// Container target: tag the benched image lands under. Used
         /// only to give the underlying `umf build` invocations a
         /// concrete `--tag`; the registry is never contacted.
@@ -463,10 +446,6 @@ enum Command {
         /// blob info).
         #[arg(long)]
         show_blobs: bool,
-        /// Override the OCI image-layout directory. Defaults to
-        /// `$XDG_CACHE_HOME/umf/oci-layout` or `~/.cache/umf/oci-layout`.
-        #[arg(long)]
-        layout_dir: Option<PathBuf>,
         /// Allow plain-HTTP pull (e.g. for a local `registry:2` on
         /// `localhost:<port>`).
         #[arg(long)]
@@ -551,10 +530,6 @@ enum DebugTarget {
         /// Container target: tag the debugged image will land under.
         #[arg(long, default_value = "umf-debug/local:latest")]
         tag: String,
-        /// Override the OCI image-layout directory. Defaults to a
-        /// per-debug tempdir so production caches stay clean.
-        #[arg(long, value_name = "PATH")]
-        layout_dir: Option<PathBuf>,
         /// Preset breakpoints, comma-separated 1-based step indices
         /// (e.g. `--break-on=3,5`). When set, `c` (continue) runs
         /// until the next breakpoint instead of to the end.
@@ -575,6 +550,12 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
+    // Move the global `--layout-dir` out of `cli` so each arm can hand it
+    // to its handler without re-borrowing `cli`. Partial move is fine —
+    // we still consume `cli.command` below.
+    let layout_dir_global = cli.layout_dir;
+    let layout_dir_override = layout_dir_global.as_deref();
+
     match cli.command {
         Command::Parse { path, format } => run_parse(&path, format),
         Command::Build {
@@ -583,7 +564,6 @@ fn main() -> ExitCode {
             platform,
             secret,
             push,
-            layout_dir,
             insecure_registry,
             username,
             password_stdin,
@@ -605,7 +585,7 @@ fn main() -> ExitCode {
             platform,
             secret_specs: &secret,
             push,
-            layout_dir_override: layout_dir.as_deref(),
+            layout_dir_override,
             insecure_registry,
             username: username.as_deref(),
             password_stdin,
@@ -634,7 +614,6 @@ fn main() -> ExitCode {
             env_overrides,
             entrypoint,
             keep_bundle,
-            layout_dir,
             insecure_registry,
             username,
             password_stdin,
@@ -652,7 +631,7 @@ fn main() -> ExitCode {
             env_overrides: &env_overrides,
             entrypoint: entrypoint.as_deref(),
             keep_bundle,
-            layout_dir_override: layout_dir.as_deref(),
+            layout_dir_override,
             insecure_registry,
             username: username.as_deref(),
             password_stdin,
@@ -672,13 +651,12 @@ fn main() -> ExitCode {
             }
         },
         Command::Images {
-            layout_dir,
             format,
             list,
             remove,
             prune,
         } => match run_images(ImagesArgs {
-            layout_dir_override: layout_dir.as_deref(),
+            layout_dir_override,
             format,
             explicit_list: list,
             remove: &remove,
@@ -695,13 +673,12 @@ fn main() -> ExitCode {
             insecure_registry,
             username,
             password_stdin,
-            layout_dir,
         } => match run_push_subcommand(
             &reference,
             insecure_registry,
             username.as_deref(),
             password_stdin,
-            layout_dir.as_deref(),
+            layout_dir_override,
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -714,13 +691,12 @@ fn main() -> ExitCode {
             insecure_registry,
             username,
             password_stdin,
-            layout_dir,
         } => match run_pull_subcommand(
             &reference,
             insecure_registry,
             username.as_deref(),
             password_stdin,
-            layout_dir.as_deref(),
+            layout_dir_override,
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
@@ -728,38 +704,33 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Save {
-            references,
-            output,
-            layout_dir,
-        } => match run_save(&references, &output, layout_dir.as_deref()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
+        Command::Save { references, output } => {
+            match run_save(&references, &output, layout_dir_override) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
             }
-        },
-        Command::Load {
-            input,
-            overwrite,
-            layout_dir,
-        } => match run_load(&input, overwrite, layout_dir.as_deref()) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
+        }
+        Command::Load { input, overwrite } => {
+            match run_load(&input, overwrite, layout_dir_override) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Command::Debug { what } => match what {
             DebugTarget::Build {
                 path,
                 tag,
-                layout_dir,
                 break_on,
             } => match run_debug_build(DebugBuildArgs {
                 path: &path,
                 tag: &tag,
-                layout_dir_override: layout_dir.as_deref(),
+                layout_dir_override,
                 break_on: break_on.as_deref(),
             }) {
                 Ok(()) => ExitCode::SUCCESS,
@@ -775,7 +746,6 @@ fn main() -> ExitCode {
             warmup,
             cold_only,
             format,
-            layout_dir,
             tag,
         } => match run_bench(BenchArgs {
             path: &path,
@@ -783,7 +753,7 @@ fn main() -> ExitCode {
             warmup,
             cold_only,
             format,
-            layout_dir_override: layout_dir.as_deref(),
+            layout_dir_override,
             tag: &tag,
         }) {
             Ok(()) => ExitCode::SUCCESS,
@@ -796,7 +766,6 @@ fn main() -> ExitCode {
             reference,
             format,
             show_blobs,
-            layout_dir,
             insecure_registry,
             username,
             password_stdin,
@@ -804,7 +773,7 @@ fn main() -> ExitCode {
             reference: &reference,
             format,
             show_blobs,
-            layout_dir_override: layout_dir.as_deref(),
+            layout_dir_override,
             insecure_registry,
             username: username.as_deref(),
             password_stdin,
