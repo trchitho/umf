@@ -27,6 +27,7 @@
 //!   podman, so the test suite runs unconditionally with no host
 //!   container runtime needed.
 
+pub mod archive;
 pub mod image;
 pub mod registry;
 pub mod staging;

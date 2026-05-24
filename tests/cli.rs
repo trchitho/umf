@@ -361,6 +361,72 @@ fn help_lists_new_layout_subcommands() {
 }
 
 #[test]
+fn save_then_load_round_trips_through_cli() {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let src_dir = tempfile::tempdir().expect("src layout");
+    let src = ImageLayout::init(src_dir.path()).expect("init src");
+    let ref_name = "example.invalid/archive-rt:1";
+    let cfg = ImageConfig {
+        container: ContainerConfig::default(),
+        umf_type: L0Kind::Container,
+        ..ImageConfig::default()
+    };
+    emit_image(&src, &[], &cfg, ref_name).expect("emit");
+
+    let tar_file = tempfile::NamedTempFile::new().expect("tarball");
+    umf()
+        .args(["save", "--layout-dir"])
+        .arg(src_dir.path())
+        .arg("--output")
+        .arg(tar_file.path())
+        .arg(ref_name)
+        .assert()
+        .success()
+        .stderr(contains("Saved 1 ref(s)"));
+
+    let dst_dir = tempfile::tempdir().expect("dst layout");
+    umf()
+        .args(["load", "--layout-dir"])
+        .arg(dst_dir.path())
+        .arg("--input")
+        .arg(tar_file.path())
+        .assert()
+        .success()
+        .stderr(contains("Loaded 1 ref(s)"))
+        .stderr(contains(ref_name));
+
+    // Confirm the loaded layout sees the ref with the same digest.
+    let dst = ImageLayout::init(dst_dir.path()).expect("reopen dst");
+    let after = dst.lookup_ref(ref_name).expect("lookup").expect("present");
+    let before = src.lookup_ref(ref_name).expect("lookup").expect("present");
+    assert_eq!(before.digest, after.digest);
+}
+
+#[test]
+fn save_help_lists_expected_flags() {
+    umf()
+        .args(["save", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--output"))
+        .stdout(contains("--layout-dir"));
+}
+
+#[test]
+fn load_help_lists_expected_flags() {
+    umf()
+        .args(["load", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--input"))
+        .stdout(contains("--overwrite"))
+        .stdout(contains("--layout-dir"));
+}
+
+#[test]
 fn debug_help_mentions_build_target() {
     umf()
         .args(["debug", "--help"])

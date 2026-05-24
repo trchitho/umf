@@ -362,6 +362,36 @@ enum Command {
         #[arg(long)]
         layout_dir: Option<PathBuf>,
     },
+    /// Save one or more refs from the layout to an OCI Image Layout
+    /// tarball. Round-trip compatible with `skopeo copy
+    /// oci-archive:<file>` and the `docker save` archive format.
+    Save {
+        /// One or more refs to save.
+        #[arg(required = true)]
+        references: Vec<String>,
+        /// Output tarball path. Use `-` for stdout.
+        #[arg(short, long, value_name = "PATH")]
+        output: PathBuf,
+        /// Override the OCI image-layout directory.
+        #[arg(long)]
+        layout_dir: Option<PathBuf>,
+    },
+    /// Load an OCI Image Layout tarball into the local layout. Use
+    /// with `umf save`'s output or any `oci-archive:` produced by
+    /// skopeo / docker save.
+    Load {
+        /// Input tarball path. Use `-` for stdin.
+        #[arg(short, long, value_name = "PATH")]
+        input: PathBuf,
+        /// When a ref in the archive already exists in the layout,
+        /// replace it. Without `--overwrite` the load errors fast
+        /// and the layout is left untouched.
+        #[arg(long)]
+        overwrite: bool,
+        /// Override the OCI image-layout directory.
+        #[arg(long)]
+        layout_dir: Option<PathBuf>,
+    },
     /// Interactive debugger. Today supports container builds via
     /// `umf debug build <recipe>`. The build pauses before each
     /// RUN/ADD/metadata directive and offers a small REPL with
@@ -681,6 +711,28 @@ fn main() -> ExitCode {
             password_stdin,
             layout_dir.as_deref(),
         ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Save {
+            references,
+            output,
+            layout_dir,
+        } => match run_save(&references, &output, layout_dir.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Load {
+            input,
+            overwrite,
+            layout_dir,
+        } => match run_load(&input, overwrite, layout_dir.as_deref()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
@@ -1167,6 +1219,86 @@ fn layout_human_bytes_u64(bytes: u64) -> String {
     } else {
         format!("{bytes} B")
     }
+}
+
+// ── `umf save / load` (OCI archive) ─────────────────────────────────────────
+
+#[derive(Debug, Error)]
+enum CliArchiveError {
+    #[error("layout dir: {0}")]
+    LayoutDir(String),
+    #[error("archive: {0}")]
+    Archive(#[from] umf_oci::archive::ArchiveError),
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+fn run_save(
+    references: &[String],
+    output: &Path,
+    layout_dir: Option<&Path>,
+) -> Result<(), CliArchiveError> {
+    let layout_dir = match layout_dir {
+        Some(p) => p.to_path_buf(),
+        None => default_layout_dir_for_layout()
+            .map_err(|e| CliArchiveError::LayoutDir(e.to_string()))?,
+    };
+    let layout = ImageLayout::init(&layout_dir)
+        .map_err(|e| CliArchiveError::Archive(umf_oci::archive::ArchiveError::Registry(e)))?;
+
+    if output == Path::new("-") {
+        let stdout = std::io::stdout();
+        let handle = stdout.lock();
+        umf_oci::archive::save_to_writer(&layout, references, handle)?;
+    } else {
+        let file = std::fs::File::create(output)?;
+        let buffered = std::io::BufWriter::new(file);
+        umf_oci::archive::save_to_writer(&layout, references, buffered)?;
+    }
+    eprintln!(
+        "Saved {} ref(s) to {}",
+        references.len(),
+        if output == Path::new("-") {
+            "<stdout>".to_string()
+        } else {
+            output.display().to_string()
+        },
+    );
+    Ok(())
+}
+
+fn run_load(
+    input: &Path,
+    overwrite: bool,
+    layout_dir: Option<&Path>,
+) -> Result<(), CliArchiveError> {
+    let layout_dir = match layout_dir {
+        Some(p) => p.to_path_buf(),
+        None => default_layout_dir_for_layout()
+            .map_err(|e| CliArchiveError::LayoutDir(e.to_string()))?,
+    };
+    let layout = ImageLayout::init(&layout_dir)
+        .map_err(|e| CliArchiveError::Archive(umf_oci::archive::ArchiveError::Registry(e)))?;
+
+    let loaded = if input == Path::new("-") {
+        let stdin = std::io::stdin();
+        let handle = stdin.lock();
+        umf_oci::archive::load_from_reader(&layout, handle, overwrite)?
+    } else {
+        let file = std::fs::File::open(input)?;
+        let buffered = std::io::BufReader::new(file);
+        umf_oci::archive::load_from_reader(&layout, buffered, overwrite)?
+    };
+
+    if loaded.is_empty() {
+        eprintln!("(archive carried no tagged refs to merge)");
+    } else {
+        eprintln!("Loaded {} ref(s):", loaded.len());
+        for r in &loaded {
+            eprintln!("  {r}");
+        }
+    }
+    Ok(())
 }
 
 // ── `umf debug build` ───────────────────────────────────────────────────────
