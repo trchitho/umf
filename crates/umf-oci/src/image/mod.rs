@@ -36,10 +36,12 @@
 //!   directory contents produce byte-identical tar (and therefore identical
 //!   diff_ids).
 
+mod serde;
+mod tar_util;
+
 use std::collections::BTreeMap;
-use std::fs::{File, read_dir};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use bytes::Bytes;
 use flate2::Compression;
@@ -48,13 +50,17 @@ use oci_client::manifest::{
     IMAGE_CONFIG_MEDIA_TYPE, IMAGE_LAYER_GZIP_MEDIA_TYPE, ImageIndexEntry, OCI_IMAGE_MEDIA_TYPE,
     OciDescriptor, OciImageManifest,
 };
-use serde::Serialize;
 use umf_core::l0::L0Kind;
 use umf_core::label;
 
 use crate::registry::ImageLayout;
 use crate::registry::error::RegistryError;
 use crate::registry::layout::sha256_digest;
+
+use self::serde::{
+    EmptyObject, OciImageConfigDoc, Rootfs, SerializedContainerConfig, SerializedHistoryEntry,
+};
+use self::tar_util::build_tar;
 
 // ── Public types ────────────────────────────────────────────────────────────
 
@@ -308,142 +314,6 @@ pub fn emit_image(
     };
     layout.upsert_ref(ref_name, entry.clone())?;
     Ok(entry)
-}
-
-// ── Private serialisation shape (matches the OCI image config JSON) ─────────
-
-#[derive(Debug, Serialize)]
-struct OciImageConfigDoc {
-    architecture: String,
-    os: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    created: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    author: Option<String>,
-    config: SerializedContainerConfig,
-    rootfs: Rootfs,
-    /// Per-layer / per-step history. Omitted from the serialised JSON when
-    /// empty so producers that don't track history don't write an empty
-    /// array into every config blob.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    history: Vec<SerializedHistoryEntry>,
-}
-
-/// On-wire shape of a single `history` entry.
-///
-/// `empty_layer` is `Option<bool>` because the OCI spec defines its default
-/// as `false` — omitting it instead of writing `false` is the conventional
-/// producer behaviour and keeps trivial config blobs minimal.
-#[derive(Debug, Serialize)]
-struct SerializedHistoryEntry {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    created: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    created_by: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    author: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    comment: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    empty_layer: Option<bool>,
-}
-
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "PascalCase")]
-struct SerializedContainerConfig {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    user: Option<String>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    env: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    entrypoint: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cmd: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    working_dir: Option<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    exposed_ports: BTreeMap<String, EmptyObject>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    volumes: BTreeMap<String, EmptyObject>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop_signal: Option<String>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    labels: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Serialize)]
-struct EmptyObject {}
-
-#[derive(Debug, Serialize)]
-struct Rootfs {
-    #[serde(rename = "type")]
-    fs_type: String,
-    diff_ids: Vec<String>,
-}
-
-// ── Internal: reproducible tar from a directory tree ────────────────────────
-
-fn build_tar(root: &Path) -> Result<Vec<u8>, RegistryError> {
-    let mut paths = Vec::new();
-    collect_sorted(root, &mut paths)?;
-
-    let mut tar_buf = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut tar_buf);
-        builder.mode(tar::HeaderMode::Deterministic);
-        for path in &paths {
-            let relative = path.strip_prefix(root).map_err(|e| {
-                RegistryError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("strip_prefix: {e}"),
-                ))
-            })?;
-            // Use symlink_metadata so we classify symlinks correctly
-            // rather than chasing them and packing the target twice.
-            let meta = std::fs::symlink_metadata(path)?;
-            if meta.file_type().is_symlink() {
-                let target = std::fs::read_link(path)?;
-                let mut header = tar::Header::new_gnu();
-                header.set_entry_type(tar::EntryType::Symlink);
-                header.set_mode(0o777);
-                header.set_uid(0);
-                header.set_gid(0);
-                header.set_size(0);
-                header.set_mtime(0);
-                header.set_cksum();
-                builder.append_link(&mut header, relative, &target)?;
-            } else if meta.is_dir() {
-                builder.append_dir(relative, path)?;
-            } else if meta.is_file() {
-                let mut file = File::open(path)?;
-                builder.append_file(relative, &mut file)?;
-            }
-            // Sockets, fifos and other special files are skipped — we
-            // don't have a use case for them yet, and OCI tools tolerate
-            // their absence in a layer tarball.
-        }
-        builder.finish()?;
-    }
-    Ok(tar_buf)
-}
-
-fn collect_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), RegistryError> {
-    let mut children: Vec<PathBuf> = read_dir(dir)?
-        .collect::<std::io::Result<Vec<_>>>()?
-        .into_iter()
-        .map(|entry| entry.path())
-        .collect();
-    children.sort();
-    for child in children {
-        out.push(child.clone());
-        // Don't recurse into symlinks — we treat them as a single
-        // entry. `is_dir` chases symlinks; `symlink_metadata` does not.
-        let meta = std::fs::symlink_metadata(&child)?;
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            collect_sorted(&child, out)?;
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
