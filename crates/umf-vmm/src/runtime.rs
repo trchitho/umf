@@ -72,6 +72,33 @@ pub struct PortForward {
     pub tcp: bool,
 }
 
+/// A host directory shared into the guest over virtio-9p (`-virtfs`).
+///
+/// The guest mounts it by `mount_tag` (`mount -t 9p <tag> /mnt`). Used by
+/// the build path's per-RUN micro-VM to expose the staging tree so the
+/// guest can read the command + write its results back to the host.
+#[derive(Debug, Clone)]
+pub struct NinePShare {
+    /// Host directory to export.
+    pub host_path: PathBuf,
+    /// Tag the guest mounts the share by.
+    pub mount_tag: String,
+}
+
+/// Where the guest's serial console is routed.
+#[derive(Debug, Clone)]
+pub enum SerialMode {
+    /// Forward the serial console to the host's stdout/stderr — the
+    /// `umf run` shape, where the user watches the console live. Wired
+    /// as `-serial mon:stdio` for a headless guest.
+    Inherit,
+    /// Capture the serial console to a file the caller reads after the
+    /// VM exits — the per-RUN micro-VM shape, where the build collects
+    /// the command's output without it landing on the build's own
+    /// stdout. Wired as `-serial file:<path>`.
+    File(PathBuf),
+}
+
 /// The spec a [`VmRuntime`] consumes to spawn one VM.
 #[derive(Debug, Clone)]
 pub struct VmSpec {
@@ -93,6 +120,13 @@ pub struct VmSpec {
     pub port_forwards: Vec<PortForward>,
     /// How the host controls the guest after spawn.
     pub control: ControlMode,
+    /// virtio-9p directory shares exported into the guest. Empty for a
+    /// plain disk boot.
+    pub shares: Vec<NinePShare>,
+    /// Where the guest serial console is routed (host stdio vs a capture
+    /// file). Honoured by the QEMU backend; the cloud-hypervisor backend
+    /// is disk-boot only and treats every mode as inherit.
+    pub serial: SerialMode,
 }
 
 impl VmSpec {
@@ -111,6 +145,8 @@ impl VmSpec {
             display: DisplayMode::None,
             port_forwards: Vec::new(),
             control: ControlMode::Channel,
+            shares: Vec::new(),
+            serial: SerialMode::Inherit,
         }
     }
 }

@@ -6,30 +6,35 @@
 //! 1. Write the command to `<staging>/.umf-cmd` and env to
 //!    `<staging>/.umf-env` so the guest reads them via the 9p share.
 //! 2. Generate a run-flavour initramfs ([`crate::initrd::InitramfsFlavor::Run`]).
-//! 3. Spawn `qemu-system-x86_64` with direct kernel boot
-//!    (`-kernel` + `-initrd`) + a 9p mount of the staging dir + a
-//!    virtio-net interface for outbound network access. Boot is fast
-//!    (~1 s with KVM) because we skip OVMF / GPT / FAT entirely.
+//! 3. Hand a [`umf_vmm::VmSpec`] (direct kernel boot + a 9p share of the
+//!    staging dir + serial captured to a file) to the [`umf_vmm`] QEMU
+//!    backend. Boot is fast (~1 s with KVM) because we skip OVMF / GPT /
+//!    FAT entirely.
 //! 4. The guest's init mounts the 9p share, sources `.umf-env`, chroots
 //!    into `/sysroot`, exec's the command, writes the exit code to
 //!    `<staging>/.umf-run-exit`, powers off.
-//! 5. Host reads the exit code, captures the serial output that QEMU
-//!    streamed back over stdio, cleans up the helper files.
+//! 5. The host reads the exit code, reads the captured serial output,
+//!    cleans up the helper files.
 //!
 //! Result: filesystem mutations the RUN performed are already on the host
 //! (the 9p share writes through), and the host sees stdout/stderr + exit
 //! code without any per-RUN disk-diff machinery. Subsequent RUN steps
 //! see the cumulative state.
+//!
+//! The actual `qemu-system-*` spawn lives in [`umf_vmm`]'s QEMU backend —
+//! this module owns only the build-specific lifecycle (helper files,
+//! initramfs, exit-code marker) around it.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use thiserror::Error;
-use tokio::process::Command;
 use tokio::time::Instant;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
+
+use umf_vmm::backends::qemu::QemuRuntime;
+use umf_vmm::{BootSource, ControlMode, DisplayMode, NinePShare, SerialMode, VmRuntime, VmSpec};
 
 use crate::initrd::{InitramfsFlavor, InitrdError, generate_initramfs_with_flavor};
 use crate::kernel::KernelLayout;
@@ -46,11 +51,14 @@ pub enum RunStepError {
     #[error("qemu-system-x86_64 not on PATH — required to execute VM RUN steps")]
     QemuMissing,
 
-    /// QEMU spawned but failed to exit cleanly (segfault / kill / similar).
-    #[error("qemu exited abnormally with status {status:?}")]
+    /// QEMU spawned but exited with a non-zero / signalled status. The
+    /// guest powers off cleanly (`-no-reboot` ⇒ qemu exits 0), so a bad
+    /// *QEMU* status means the VM itself faulted (panic / OOM / kill); the
+    /// guest's own exit code lives in the staging marker file.
+    #[error("qemu exited abnormally (status code {code:?})")]
     QemuAbnormalExit {
-        /// Exit status the QEMU process reported.
-        status: std::process::ExitStatus,
+        /// QEMU's process exit code, or `None` if it was killed by a signal.
+        code: Option<i32>,
     },
 
     /// The guest's init wrote nothing to `<staging>/.umf-run-exit` —
@@ -70,6 +78,10 @@ pub enum RunStepError {
     /// Initramfs generation for this RUN step failed.
     #[error("initrd: {0}")]
     Initrd(#[from] InitrdError),
+
+    /// The umf-vmm layer failed to spawn or wait on the micro-VM.
+    #[error("vmm: {0}")]
+    Vmm(#[from] umf_vmm::VmError),
 
     /// Underlying I/O error (writing helper files, reading exit code, ...).
     #[error("I/O: {0}")]
@@ -101,7 +113,7 @@ pub struct RunStepConfig {
     /// [`crate::host_requirements::DetectedRuntimes`].
     pub qemu_path: PathBuf,
     /// Whether `/dev/kvm` is accessible — drives the choice between
-    /// `-enable-kvm` (hardware acceleration) and TCG (software emulation,
+    /// hardware acceleration (`-enable-kvm`) and TCG (software emulation,
     /// much slower).
     pub kvm_available: bool,
     /// Guest RAM in MiB. Default 512.
@@ -188,24 +200,39 @@ pub async fn run_step_vm(
     let initrd_path = scratch.path().join("initrd.img");
     std::fs::write(&initrd_path, &initrd_bytes)?;
 
-    // 3. Build the QEMU command line.
-    let qemu_args = build_qemu_args(&kernel.vmlinuz, &initrd_path, staging.path(), config);
-    debug!(?qemu_args, "vm_runner: qemu command line");
+    // 3. Build the micro-VM spec: direct-kernel boot, the staging tree
+    //    shared in over 9p, serial captured to a file, no control channel
+    //    (the guest powers itself off when the command finishes).
+    let serial_path = scratch.path().join("serial.log");
+    let spec = VmSpec {
+        boot: BootSource::DirectKernel {
+            kernel: kernel.vmlinuz.clone(),
+            initrd: initrd_path.clone(),
+            cmdline: "console=ttyS0 quiet panic=1".to_string(),
+        },
+        memory_mib: config.memory_mib,
+        cpus: config.cpus,
+        kvm: config.kvm_available,
+        display: DisplayMode::None,
+        port_forwards: Vec::new(),
+        control: ControlMode::None,
+        shares: vec![NinePShare {
+            host_path: staging.path().to_path_buf(),
+            mount_tag: crate::disk::MOUNT_TAG_STAGING.to_string(),
+        }],
+        serial: SerialMode::File(serial_path.clone()),
+    };
 
-    // 4. Spawn + wait with timeout.
+    // 4. Spawn through umf-vmm and wait for the guest to power off,
+    //    bounded by the configured timeout. On timeout the handle drops
+    //    and umf-vmm's `kill_on_drop` terminates qemu — no orphan.
+    let runtime = QemuRuntime::with_binary(config.qemu_path.to_string_lossy().into_owned());
     let started = Instant::now();
-    let mut cmd = Command::new(&config.qemu_path);
-    cmd.args(&qemu_args);
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    cmd.stdin(Stdio::null());
-
-    let child = cmd.spawn()?;
-    let output_future = child.wait_with_output();
-    let output = match tokio::time::timeout(config.timeout, output_future).await {
+    let mut handle = runtime.create(&spec).await?;
+    let exit = match tokio::time::timeout(config.timeout, runtime.wait(&mut handle)).await {
         Ok(res) => res?,
         Err(_) => {
-            warn!("vm_runner: timeout — killing qemu");
+            warn!("vm_runner: timeout — qemu killed via kill_on_drop");
             return Err(RunStepError::Timeout {
                 timeout: config.timeout,
             });
@@ -213,13 +240,11 @@ pub async fn run_step_vm(
     };
     let duration = started.elapsed();
 
-    // 5. Surface QEMU's status — for diagnostics. The build outcome
-    // depends on the *guest's* exit code, not QEMU's, so a non-zero
-    // QEMU status is itself a fault (panic / OOM / kill).
-    if !output.status.success() {
-        return Err(RunStepError::QemuAbnormalExit {
-            status: output.status,
-        });
+    // 5. QEMU's own status is a fault signal: the guest powers off cleanly
+    //    (`-no-reboot` ⇒ qemu exits 0), so a non-zero / signalled qemu
+    //    means the VM itself faulted (panic / OOM / kill).
+    if exit != Some(0) {
+        return Err(RunStepError::QemuAbnormalExit { code: exit });
     }
 
     // 6. Read the guest's exit code from the staging marker file.
@@ -231,16 +256,13 @@ pub async fn run_step_vm(
         .map_err(|_| RunStepError::MalformedExitCode(exit_code_raw.clone()))?;
 
     // 7. Clean up helper files so subsequent RUNs / the final squashfs
-    // don't see UMF-internal markers.
+    //    don't see UMF-internal markers.
     let _ = std::fs::remove_file(&cmd_path);
     let _ = std::fs::remove_file(&env_path);
     let _ = std::fs::remove_file(&exit_path);
 
-    let serial_output = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // 8. The guest console was captured to the serial file.
+    let serial_output = std::fs::read_to_string(&serial_path).unwrap_or_default();
 
     info!(
         exit_code,
@@ -252,70 +274,6 @@ pub async fn run_step_vm(
         serial_output,
         duration,
     })
-}
-
-// ── QEMU argument assembly ──────────────────────────────────────────────────
-
-/// Assemble the QEMU command-line arguments for one RUN step.
-///
-/// Direct kernel boot (no OVMF, no GPT/FAT) so the VM is up in ~1 second
-/// with KVM. 9p shares the host staging dir; virtio-net (user-mode
-/// networking) gives outbound access without bridge config.
-fn build_qemu_args(
-    kernel: &Path,
-    initrd: &Path,
-    staging_dir: &Path,
-    config: &RunStepConfig,
-) -> Vec<String> {
-    let mut args: Vec<String> = Vec::with_capacity(24);
-
-    args.push("-machine".into());
-    args.push(if config.kvm_available {
-        "q35,accel=kvm".into()
-    } else {
-        "q35,accel=tcg".into()
-    });
-    if config.kvm_available {
-        args.push("-enable-kvm".into());
-        args.push("-cpu".into());
-        args.push("host".into());
-    } else {
-        args.push("-cpu".into());
-        args.push("max".into());
-    }
-    args.push("-m".into());
-    args.push(format!("{}", config.memory_mib));
-    args.push("-smp".into());
-    args.push(format!("{}", config.cpus));
-    args.push("-no-reboot".into());
-    args.push("-display".into());
-    args.push("none".into());
-    args.push("-serial".into());
-    args.push("stdio".into());
-
-    args.push("-kernel".into());
-    args.push(kernel.display().to_string());
-    args.push("-initrd".into());
-    args.push(initrd.display().to_string());
-    args.push("-append".into());
-    args.push("console=ttyS0 quiet panic=1".into());
-
-    // 9p share for the staging dir.
-    args.push("-virtfs".into());
-    args.push(format!(
-        "local,path={},mount_tag={},security_model=mapped-xattr,id=stage",
-        staging_dir.display(),
-        crate::disk::MOUNT_TAG_STAGING,
-    ));
-
-    // User-mode networking — no bridge or root needed, the guest gets
-    // outbound NAT.
-    args.push("-netdev".into());
-    args.push("user,id=net0".into());
-    args.push("-device".into());
-    args.push("virtio-net-pci,netdev=net0".into());
-
-    args
 }
 
 fn short_command(cmd: &str) -> String {
@@ -333,83 +291,6 @@ fn short_command(cmd: &str) -> String {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn qemu_args_use_kvm_when_available() {
-        let config = RunStepConfig::new(
-            PathBuf::from("/usr/bin/qemu-system-x86_64"),
-            true,
-            "true".into(),
-        );
-        let args = build_qemu_args(
-            Path::new("/tmp/vmlinuz"),
-            Path::new("/tmp/initrd.img"),
-            Path::new("/tmp/staging"),
-            &config,
-        );
-        let joined = args.join(" ");
-        assert!(joined.contains("accel=kvm"), "missing kvm accel: {joined}");
-        assert!(joined.contains("-enable-kvm"));
-        assert!(joined.contains("-cpu host"));
-    }
-
-    #[test]
-    fn qemu_args_fall_back_to_tcg_without_kvm() {
-        let config = RunStepConfig::new(
-            PathBuf::from("/usr/bin/qemu-system-x86_64"),
-            false,
-            "true".into(),
-        );
-        let args = build_qemu_args(
-            Path::new("/tmp/vmlinuz"),
-            Path::new("/tmp/initrd.img"),
-            Path::new("/tmp/staging"),
-            &config,
-        );
-        let joined = args.join(" ");
-        assert!(
-            joined.contains("accel=tcg"),
-            "expected tcg fallback: {joined}"
-        );
-        assert!(!joined.contains("-enable-kvm"));
-    }
-
-    #[test]
-    fn qemu_args_mount_staging_as_9p_share() {
-        let config = RunStepConfig::new(
-            PathBuf::from("/usr/bin/qemu-system-x86_64"),
-            true,
-            "true".into(),
-        );
-        let args = build_qemu_args(
-            Path::new("/tmp/vmlinuz"),
-            Path::new("/tmp/initrd.img"),
-            Path::new("/var/staging"),
-            &config,
-        );
-        let joined = args.join(" ");
-        assert!(joined.contains("mount_tag=umfstage"));
-        assert!(joined.contains("path=/var/staging"));
-        assert!(joined.contains("security_model=mapped-xattr"));
-    }
-
-    #[test]
-    fn qemu_args_attach_virtio_net_for_outbound() {
-        let config = RunStepConfig::new(
-            PathBuf::from("/usr/bin/qemu-system-x86_64"),
-            true,
-            "true".into(),
-        );
-        let args = build_qemu_args(
-            Path::new("/tmp/vmlinuz"),
-            Path::new("/tmp/initrd.img"),
-            Path::new("/tmp/staging"),
-            &config,
-        );
-        let joined = args.join(" ");
-        assert!(joined.contains("user,id=net0"));
-        assert!(joined.contains("virtio-net-pci,netdev=net0"));
-    }
 
     #[test]
     fn short_command_truncates_long_lines() {

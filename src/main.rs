@@ -2972,7 +2972,7 @@ fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
 /// the constructor selection.
 fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunError> {
     use umf_vmm::{
-        BootSource, ControlMode, DisplayMode, VmRuntime, VmSpec,
+        BootSource, ControlMode, DisplayMode, SerialMode, VmRuntime, VmSpec,
         backends::{cloud_hypervisor::CloudHypervisorRuntime, qemu::QemuRuntime},
     };
 
@@ -2996,6 +2996,8 @@ fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunE
         },
         port_forwards,
         control: ControlMode::Channel,
+        shares: Vec::new(),
+        serial: SerialMode::Inherit,
     };
 
     let rt = tokio::runtime::Runtime::new()?;

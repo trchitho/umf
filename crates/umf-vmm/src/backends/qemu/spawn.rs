@@ -13,7 +13,7 @@ use tracing::debug;
 
 use crate::error::VmError;
 use crate::handle::VmHandle;
-use crate::runtime::{BootSource, ControlMode, DisplayMode, PortForward, VmSpec};
+use crate::runtime::{BootSource, ControlMode, DisplayMode, PortForward, SerialMode, VmSpec};
 
 // `validate_spec_inputs` lives in `crate::backends::common` — shared
 // across the qemu + cloud-hypervisor backends so the fail-fast disk /
@@ -45,14 +45,28 @@ pub async fn spawn_qemu(binary: &str, spec: &VmSpec) -> Result<VmHandle, VmError
     let mut cmd = Command::new(binary);
     cmd.args(&args);
     cmd.stdin(Stdio::null());
-    // Inherit (don't pipe) the child's stdout/stderr. Nothing in this crate
-    // drains those pipes, and headless QEMU streams the entire guest serial
-    // console to stdout via `-serial mon:stdio`; a piped-but-undrained fd
-    // fills the ~64 KiB OS pipe buffer and deadlocks the VM mid-boot.
-    // Inheriting forwards the console — and any QEMU start-up errors — to the
-    // caller's terminal, which is what `umf run` wants.
-    cmd.stdout(Stdio::inherit());
-    cmd.stderr(Stdio::inherit());
+    // Route stdout/stderr per the serial mode. Never *pipe* them: nothing
+    // in this crate drains a pipe, and headless QEMU streams the whole
+    // guest console to stdout via `-serial mon:stdio`, so an undrained pipe
+    // fills the ~64 KiB OS buffer and deadlocks the VM mid-boot.
+    //   * Inherit — forward the console + any QEMU start-up errors to the
+    //     caller's terminal (`umf run`).
+    //   * File    — the guest console is captured to the file; suppress
+    //     QEMU's own chatter so it doesn't bleed into a build's stdout.
+    match &spec.serial {
+        SerialMode::Inherit => {
+            cmd.stdout(Stdio::inherit());
+            cmd.stderr(Stdio::inherit());
+        }
+        SerialMode::File(_) => {
+            cmd.stdout(Stdio::null());
+            cmd.stderr(Stdio::null());
+        }
+    }
+    // Kill the VMM if its handle is dropped — e.g. a `wait` future cancelled
+    // by a build-step timeout — so a stuck guest never orphans a qemu
+    // process on the host.
+    cmd.kill_on_drop(true);
 
     let child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -126,7 +140,10 @@ pub(crate) fn build_qemu_args(spec: &VmSpec, qmp_socket: Option<&Path>, id: &str
             args.push("-display".into());
             args.push("none".into());
             args.push("-serial".into());
-            args.push("mon:stdio".into());
+            args.push(match &spec.serial {
+                SerialMode::Inherit => "mon:stdio".to_string(),
+                SerialMode::File(path) => format!("file:{}", path.display()),
+            });
         }
         DisplayMode::Window => {
             // Let qemu pick its default front-end (SDL/GTK).
@@ -159,6 +176,18 @@ pub(crate) fn build_qemu_args(spec: &VmSpec, qmp_socket: Option<&Path>, id: &str
             args.push("-append".into());
             args.push(cmdline.clone());
         }
+    }
+
+    // virtio-9p shares (-virtfs). The guest mounts each by its tag; the
+    // mapped-xattr security model stores guest uid/gid as xattrs so a
+    // staging tree round-trips ownership without host root.
+    for (i, share) in spec.shares.iter().enumerate() {
+        args.push("-virtfs".into());
+        args.push(format!(
+            "local,path={},mount_tag={},security_model=mapped-xattr,id=umf9p{i}",
+            share.host_path.display(),
+            share.mount_tag,
+        ));
     }
 
     // User-mode networking. One -netdev with all hostfwd specs collapsed
@@ -311,6 +340,37 @@ mod tests {
         assert_eq!(args[append_idx + 1], "console=ttyS0 quiet");
         // Disk boot's `-drive` must not appear.
         assert!(!args.iter().any(|a| a == "-drive"));
+    }
+
+    #[test]
+    fn run_micro_vm_emits_9p_share_and_file_serial() {
+        let spec = VmSpec {
+            boot: BootSource::DirectKernel {
+                kernel: PathBuf::from("/k/vmlinuz"),
+                initrd: PathBuf::from("/k/initrd.img"),
+                cmdline: "console=ttyS0 quiet panic=1".to_string(),
+            },
+            shares: vec![crate::runtime::NinePShare {
+                host_path: PathBuf::from("/var/staging"),
+                mount_tag: "umfstage".to_string(),
+            }],
+            serial: SerialMode::File(PathBuf::from("/tmp/serial.log")),
+            ..base_spec()
+        };
+        let args = build_qemu_args(&spec, None, "test");
+        let joined = args.join(" ");
+        // 9p share: the tag the guest mounts by + the mapped-xattr model the
+        // staging round-trip depends on (must match the build's expectation).
+        assert!(joined.contains("mount_tag=umfstage"), "{joined}");
+        assert!(joined.contains("path=/var/staging"), "{joined}");
+        assert!(joined.contains("security_model=mapped-xattr"), "{joined}");
+        // Serial captured to a file, not multiplexed onto stdio.
+        let serial_idx = args.iter().position(|a| a == "-serial").expect("-serial");
+        assert_eq!(args[serial_idx + 1], "file:/tmp/serial.log");
+        assert!(!joined.contains("mon:stdio"), "{joined}");
+        // Still a direct-kernel boot with outbound user-net.
+        assert!(joined.contains("-kernel /k/vmlinuz"), "{joined}");
+        assert!(joined.contains("virtio-net-pci,netdev=net0"), "{joined}");
     }
 
     #[test]

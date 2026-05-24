@@ -7,11 +7,13 @@ use tokio::process::Child;
 
 /// A live VMM instance the host can drive.
 ///
-/// Owned by the caller for the duration of the VM. Dropping a `VmHandle`
-/// does **not** kill the VMM — the caller is responsible for explicitly
-/// driving [`crate::VmRuntime::shutdown`] + [`crate::VmRuntime::wait`].
-/// This mirrors how `tokio::process::Child` behaves: a forgotten child
-/// keeps running.
+/// Owned by the caller for the duration of the VM. The backends spawn the
+/// VMM child with `kill_on_drop`, so dropping a `VmHandle` — or cancelling
+/// a [`crate::VmRuntime::wait`] future, which takes the child with it —
+/// terminates the VMM rather than orphaning it. That matters for the build
+/// path, where a per-RUN micro-VM that wedges past its timeout must not
+/// leak a qemu process. For an orderly stop, drive
+/// [`crate::VmRuntime::shutdown`] + [`crate::VmRuntime::wait`] explicitly.
 #[derive(Debug)]
 pub struct VmHandle {
     /// The spawned VMM child process. `None` once [`crate::VmRuntime::wait`]

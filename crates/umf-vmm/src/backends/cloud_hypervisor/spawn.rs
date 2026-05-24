@@ -46,6 +46,9 @@ pub async fn spawn_cloud_hypervisor(binary: &str, spec: &VmSpec) -> Result<VmHan
     // forwards cloud-hypervisor's diagnostics straight to the caller.
     cmd.stdout(Stdio::inherit());
     cmd.stderr(Stdio::inherit());
+    // Kill the daemon if its handle is dropped, so we never orphan a
+    // cloud-hypervisor process on the host.
+    cmd.kill_on_drop(true);
 
     let child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
