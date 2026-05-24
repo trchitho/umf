@@ -225,6 +225,110 @@ impl ImageLayout {
             .into_iter()
             .find(|e| ref_name_of(e).as_deref() == Some(ref_name)))
     }
+
+    /// List every (ref_name, entry) pair currently in `index.json`.
+    /// Order matches the on-disk index — what `umf images` displays.
+    pub fn list_refs(&self) -> Result<Vec<(String, ImageIndexEntry)>, RegistryError> {
+        let index = self.read_index()?;
+        Ok(index
+            .manifests
+            .into_iter()
+            .filter_map(|e| ref_name_of(&e).map(|n| (n, e)))
+            .collect())
+    }
+
+    /// Drop the entry whose `ref.name` matches `ref_name`. Returns
+    /// `true` when something was removed, `false` when the ref
+    /// wasn't present. Blobs are untouched — use
+    /// [`Self::prune_blobs`] after one or more removes to GC any
+    /// blobs no longer reachable from the index.
+    pub fn remove_ref(&self, ref_name: &str) -> Result<bool, RegistryError> {
+        let mut index = self.read_index()?;
+        let before = index.manifests.len();
+        index
+            .manifests
+            .retain(|e| ref_name_of(e).as_deref() != Some(ref_name));
+        let removed = before != index.manifests.len();
+        if removed {
+            self.write_index(&index)?;
+        }
+        Ok(removed)
+    }
+
+    /// Walk every manifest currently in the index, recurse through
+    /// referenced manifests + configs + layers, and delete any
+    /// `blobs/sha256/<hex>` file that isn't in the reachable set.
+    /// Returns `(blobs_removed, bytes_freed)`.
+    ///
+    /// Best-effort I/O: a file that fails to delete is logged and
+    /// the rest of the prune continues. Index updates are not made
+    /// here — the index is what defines reachability.
+    pub fn prune_blobs(&self) -> Result<(usize, u64), RegistryError> {
+        use std::collections::HashSet;
+
+        let index = self.read_index()?;
+        let mut reachable: HashSet<String> = HashSet::new();
+        for entry in &index.manifests {
+            collect_reachable(self, &entry.digest, &mut reachable)?;
+        }
+
+        let blobs_dir = self.root.join(BLOBS_DIR).join(SHA256_ALGO);
+        if !blobs_dir.is_dir() {
+            return Ok((0, 0));
+        }
+        let mut removed = 0_usize;
+        let mut bytes_freed = 0_u64;
+        for entry in fs::read_dir(&blobs_dir)? {
+            let entry = entry?;
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let digest = format!("{SHA256_ALGO}:{name}");
+            if reachable.contains(&digest) {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+                bytes_freed += size;
+            }
+        }
+        Ok((removed, bytes_freed))
+    }
+}
+
+/// Walk a manifest (or index) blob's transitive reachable set —
+/// config + layers + (for index) child manifests. Adds every visited
+/// digest to `out`, including the starting one.
+fn collect_reachable(
+    layout: &ImageLayout,
+    digest: &str,
+    out: &mut std::collections::HashSet<String>,
+) -> Result<(), RegistryError> {
+    if !out.insert(digest.to_string()) {
+        return Ok(()); // already walked
+    }
+    let bytes = match layout.read_blob(digest) {
+        Ok(b) => b,
+        Err(_) => return Ok(()), // missing — nothing to walk under it
+    };
+    let Ok(parsed) = serde_json::from_slice::<oci_client::manifest::OciManifest>(&bytes) else {
+        return Ok(()); // not a manifest — leaf blob (layer / config / unknown)
+    };
+    match parsed {
+        oci_client::manifest::OciManifest::Image(m) => {
+            out.insert(m.config.digest.clone());
+            for layer in &m.layers {
+                out.insert(layer.digest.clone());
+            }
+        }
+        oci_client::manifest::OciManifest::ImageIndex(index) => {
+            for child in &index.manifests {
+                collect_reachable(layout, &child.digest, out)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Compute the sha256 of `data` and return it in OCI form (`sha256:<lower-hex>`).

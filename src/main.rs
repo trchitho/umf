@@ -298,6 +298,70 @@ enum Command {
         #[arg(long)]
         graphic: bool,
     },
+    /// List images currently in the on-disk OCI layout — refs the
+    /// builder has emitted or pulled. Columns: REF, TYPE
+    /// (`org.imagilux.umf.type`), DIGEST. `--format=json` for tooling.
+    Images {
+        /// Override the OCI image-layout directory.
+        #[arg(long)]
+        layout_dir: Option<PathBuf>,
+        /// Output format. `table` (default) is human-readable;
+        /// `json` dumps the full per-ref entry shape.
+        #[arg(long, value_enum, default_value_t = ImagesFormat::Table)]
+        format: ImagesFormat,
+    },
+    /// Remove one or more refs from the layout. With `--prune`, also
+    /// GC blobs no longer reachable from the surviving index.
+    Rmi {
+        /// One or more refs to remove.
+        #[arg(required = true)]
+        references: Vec<String>,
+        /// After dropping the refs, walk the index and delete blobs
+        /// that aren't reachable from any surviving manifest.
+        #[arg(long)]
+        prune: bool,
+        /// Override the OCI image-layout directory.
+        #[arg(long)]
+        layout_dir: Option<PathBuf>,
+    },
+    /// Push an existing image from the layout to the registry implied
+    /// by its ref. Same credential / TLS resolution as `umf build --push`.
+    Push {
+        /// OCI reference already present in the layout.
+        reference: String,
+        /// Allow plain-HTTP push (e.g. for a local `registry:2`).
+        #[arg(long)]
+        insecure_registry: bool,
+        /// Registry username. When omitted, falls back to env vars +
+        /// `~/.docker/config.json`.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read registry password from stdin (use with `--username`).
+        #[arg(long)]
+        password_stdin: bool,
+        /// Override the OCI image-layout directory.
+        #[arg(long)]
+        layout_dir: Option<PathBuf>,
+    },
+    /// Pull an image from the registry implied by its ref into the
+    /// layout without building anything. Useful to pre-warm a `FROM`
+    /// base for offline builds.
+    Pull {
+        /// OCI reference to pull.
+        reference: String,
+        /// Allow plain-HTTP pull (e.g. for a local `registry:2`).
+        #[arg(long)]
+        insecure_registry: bool,
+        /// Registry username.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read registry password from stdin (use with `--username`).
+        #[arg(long)]
+        password_stdin: bool,
+        /// Override the OCI image-layout directory.
+        #[arg(long)]
+        layout_dir: Option<PathBuf>,
+    },
     /// Interactive debugger. Today supports container builds via
     /// `umf debug build <recipe>`. The build pauses before each
     /// RUN/ADD/metadata directive and offers a small REPL with
@@ -423,6 +487,15 @@ enum BenchFormat {
     /// Human-readable bench report (default).
     Text,
     /// Structured JSON `BenchReport` for CI / regression-tracking.
+    Json,
+}
+
+/// Output format for `umf images`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ImagesFormat {
+    /// Column-aligned table (default).
+    Table,
+    /// Structured JSON for tooling.
     Json,
 }
 
@@ -553,6 +626,62 @@ fn main() -> ExitCode {
             graphic,
         }) {
             Ok(exit_code) => ExitCode::from(u8::try_from(exit_code.clamp(0, 255)).unwrap_or(0)),
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Images { layout_dir, format } => match run_images(layout_dir.as_deref(), format) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Rmi {
+            references,
+            prune,
+            layout_dir,
+        } => match run_rmi(&references, prune, layout_dir.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Push {
+            reference,
+            insecure_registry,
+            username,
+            password_stdin,
+            layout_dir,
+        } => match run_push_subcommand(
+            &reference,
+            insecure_registry,
+            username.as_deref(),
+            password_stdin,
+            layout_dir.as_deref(),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Pull {
+            reference,
+            insecure_registry,
+            username,
+            password_stdin,
+            layout_dir,
+        } => match run_pull_subcommand(
+            &reference,
+            insecure_registry,
+            username.as_deref(),
+            password_stdin,
+            layout_dir.as_deref(),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE
@@ -781,6 +910,262 @@ fn run_parse(path: &Path, format: ParseFormat) -> ExitCode {
             }
             ExitCode::FAILURE
         }
+    }
+}
+
+// ── `umf images / rmi / push / pull` (layout management) ────────────────────
+
+#[derive(Debug, Error)]
+enum CliLayoutError {
+    #[error("layout dir: {0}")]
+    LayoutDir(String),
+    #[error("registry: {0}")]
+    Registry(#[from] umf_oci::registry::RegistryError),
+    #[error("invalid OCI reference {reference:?}: {err}")]
+    BadReference {
+        reference: String,
+        err: oci_client::ParseError,
+    },
+    #[error("ref not found in layout: {0}")]
+    RefNotFound(String),
+    #[error("read password from stdin: {0}")]
+    PasswordStdin(std::io::Error),
+    #[error("--password-stdin requires --username")]
+    PasswordStdinWithoutUsername,
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+fn default_layout_dir_for_layout() -> Result<PathBuf, CliLayoutError> {
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        return Ok(PathBuf::from(xdg).join("umf").join("oci-layout"));
+    }
+    let home = std::env::var("HOME")
+        .map_err(|_| CliLayoutError::LayoutDir("$HOME not set; pass --layout-dir".into()))?;
+    Ok(PathBuf::from(home)
+        .join(".cache")
+        .join("umf")
+        .join("oci-layout"))
+}
+
+fn resolve_layout_dir(override_: Option<&Path>) -> Result<PathBuf, CliLayoutError> {
+    match override_ {
+        Some(p) => Ok(p.to_path_buf()),
+        None => default_layout_dir_for_layout(),
+    }
+}
+
+fn layout_credential_override(
+    username: Option<&str>,
+    password_stdin: bool,
+) -> Result<CredentialOverride, CliLayoutError> {
+    if password_stdin && username.is_none() {
+        return Err(CliLayoutError::PasswordStdinWithoutUsername);
+    }
+    let Some(user) = username else {
+        return Ok(CredentialOverride::default());
+    };
+    let password = if password_stdin {
+        let mut buf = String::new();
+        std::io::stdin()
+            .read_line(&mut buf)
+            .map_err(CliLayoutError::PasswordStdin)?;
+        Some(buf.trim_end_matches(['\r', '\n']).to_string())
+    } else {
+        None
+    };
+    Ok(CredentialOverride {
+        username: Some(user.to_string()),
+        password,
+    })
+}
+
+/// Compact per-ref summary for `umf images`.
+#[derive(Debug, serde::Serialize)]
+struct ImagesRow {
+    reference: String,
+    digest: String,
+    size_bytes: i64,
+    umf_type: Option<String>,
+}
+
+fn run_images(layout_dir: Option<&Path>, format: ImagesFormat) -> Result<(), CliLayoutError> {
+    let layout_dir = resolve_layout_dir(layout_dir)?;
+    let layout = ImageLayout::init(&layout_dir)?;
+    let entries = layout.list_refs()?;
+
+    // Build the rows — best-effort UMF-type lookup per ref via the
+    // existing introspect helper. Failures (corrupt blob, missing
+    // config) just leave the type column empty.
+    let rows: Vec<ImagesRow> = entries
+        .into_iter()
+        .map(|(name, entry)| {
+            let umf_type = umf_builder::introspect::introspect(&layout, &name)
+                .ok()
+                .map(|p| format!("{:?}", p.kind).to_lowercase());
+            ImagesRow {
+                reference: name,
+                digest: entry.digest,
+                size_bytes: entry.size,
+                umf_type,
+            }
+        })
+        .collect();
+
+    match format {
+        ImagesFormat::Table => {
+            if rows.is_empty() {
+                println!("(no images in layout)");
+                return Ok(());
+            }
+            println!(
+                "{ref_col:<60} {type_col:<14} {size_col:>10}  {dig:.<24}",
+                ref_col = "REFERENCE",
+                type_col = "TYPE",
+                size_col = "SIZE",
+                dig = "DIGEST",
+            );
+            for r in &rows {
+                println!(
+                    "{ref_col:<60} {type_col:<14} {size_col:>10}  {dig}",
+                    ref_col = truncate_for_column(&r.reference, 60),
+                    type_col = r.umf_type.as_deref().unwrap_or("?"),
+                    size_col = layout_human_bytes(r.size_bytes),
+                    dig = &r.digest[..r.digest.len().min(24)],
+                );
+            }
+        }
+        ImagesFormat::Json => {
+            let json = serde_json::to_string_pretty(&rows)?;
+            println!("{json}");
+        }
+    }
+    Ok(())
+}
+
+fn run_rmi(
+    references: &[String],
+    prune: bool,
+    layout_dir: Option<&Path>,
+) -> Result<(), CliLayoutError> {
+    let layout_dir = resolve_layout_dir(layout_dir)?;
+    let layout = ImageLayout::init(&layout_dir)?;
+    let mut removed_any = false;
+    for r in references {
+        if layout.remove_ref(r)? {
+            println!("Untagged: {r}");
+            removed_any = true;
+        } else {
+            eprintln!("warning: ref not in layout: {r}");
+        }
+    }
+    if prune {
+        let (n, bytes) = layout.prune_blobs()?;
+        if n == 0 {
+            println!("(no unreachable blobs)");
+        } else {
+            println!(
+                "Pruned {n} blob(s), {} freed",
+                layout_human_bytes_u64(bytes)
+            );
+        }
+    } else if removed_any {
+        println!("(blobs not pruned; pass --prune to GC unreachable blobs)");
+    }
+    Ok(())
+}
+
+fn run_push_subcommand(
+    reference: &str,
+    insecure_registry: bool,
+    username: Option<&str>,
+    password_stdin: bool,
+    layout_dir: Option<&Path>,
+) -> Result<(), CliLayoutError> {
+    let layout_dir = resolve_layout_dir(layout_dir)?;
+    let layout = ImageLayout::init(&layout_dir)?;
+
+    if layout.lookup_ref(reference)?.is_none() {
+        return Err(CliLayoutError::RefNotFound(reference.to_string()));
+    }
+
+    let parsed_ref: Reference =
+        reference
+            .parse()
+            .map_err(|err: oci_client::ParseError| CliLayoutError::BadReference {
+                reference: reference.to_string(),
+                err,
+            })?;
+
+    let credentials = layout_credential_override(username, password_stdin)?;
+    let auth = resolve_auth_for(Some(parsed_ref.registry()), &credentials);
+    let client = registry_client_for(&parsed_ref, insecure_registry);
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(client.push(&parsed_ref, reference, &layout, &auth))?;
+    println!("Pushed {reference}");
+    Ok(())
+}
+
+fn run_pull_subcommand(
+    reference: &str,
+    insecure_registry: bool,
+    username: Option<&str>,
+    password_stdin: bool,
+    layout_dir: Option<&Path>,
+) -> Result<(), CliLayoutError> {
+    let layout_dir = resolve_layout_dir(layout_dir)?;
+    let layout = ImageLayout::init(&layout_dir)?;
+
+    let parsed_ref: Reference =
+        reference
+            .parse()
+            .map_err(|err: oci_client::ParseError| CliLayoutError::BadReference {
+                reference: reference.to_string(),
+                err,
+            })?;
+
+    let credentials = layout_credential_override(username, password_stdin)?;
+    let auth = resolve_auth_for(Some(parsed_ref.registry()), &credentials);
+    let client = registry_client_for(&parsed_ref, insecure_registry);
+
+    let rt = tokio::runtime::Runtime::new()?;
+    let entry = rt.block_on(client.pull(&parsed_ref, &auth, &layout))?;
+    println!(
+        "Pulled {reference} -> {digest} ({} bytes)",
+        entry.size,
+        digest = entry.digest,
+    );
+    Ok(())
+}
+
+fn truncate_for_column(s: &str, width: usize) -> String {
+    if s.len() <= width {
+        s.to_string()
+    } else {
+        format!("{}…", &s[..width.saturating_sub(1)])
+    }
+}
+
+fn layout_human_bytes(bytes: i64) -> String {
+    layout_human_bytes_u64(bytes.max(0) as u64)
+}
+
+fn layout_human_bytes_u64(bytes: u64) -> String {
+    let b = bytes as f64;
+    const KI: f64 = 1024.0;
+    const MI: f64 = KI * 1024.0;
+    const GI: f64 = MI * 1024.0;
+    if b >= GI {
+        format!("{:.2} Gi", b / GI)
+    } else if b >= MI {
+        format!("{:.2} Mi", b / MI)
+    } else if b >= KI {
+        format!("{:.2} Ki", b / KI)
+    } else {
+        format!("{bytes} B")
     }
 }
 

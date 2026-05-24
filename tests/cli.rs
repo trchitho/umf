@@ -198,6 +198,169 @@ fn run_help_mentions_both_vmm_backends() {
 }
 
 #[test]
+fn images_on_empty_layout_prints_friendly_message() {
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    umf()
+        .args(["images", "--layout-dir"])
+        .arg(layout_dir.path())
+        .assert()
+        .success()
+        .stdout(contains("(no images in layout)"));
+}
+
+#[test]
+fn images_table_lists_staged_ref() {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+    let ref_name = "example.invalid/images-test:latest";
+    let cfg = ImageConfig {
+        container: ContainerConfig::default(),
+        umf_type: L0Kind::Container,
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit");
+
+    umf()
+        .args(["images", "--layout-dir"])
+        .arg(layout_dir.path())
+        .assert()
+        .success()
+        .stdout(contains("REFERENCE"))
+        .stdout(contains(ref_name))
+        .stdout(contains("container"));
+}
+
+#[test]
+fn images_json_format_round_trips() {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+    let ref_name = "example.invalid/images-json:latest";
+    let cfg = ImageConfig {
+        container: ContainerConfig::default(),
+        umf_type: L0Kind::Container,
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit");
+
+    let out = umf()
+        .args(["images", "--format=json", "--layout-dir"])
+        .arg(layout_dir.path())
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let text = String::from_utf8(out).expect("utf8");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&text).expect("images --format=json should produce valid JSON");
+    let arr = parsed.as_array().expect("array root");
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["reference"].as_str(), Some(ref_name));
+    assert_eq!(arr[0]["umf_type"].as_str(), Some("container"));
+    assert!(arr[0]["digest"].as_str().unwrap().starts_with("sha256:"));
+}
+
+#[test]
+fn rmi_removes_ref_from_layout() {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+    let ref_name = "example.invalid/rmi-test:latest";
+    let cfg = ImageConfig {
+        container: ContainerConfig::default(),
+        umf_type: L0Kind::Container,
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit");
+
+    umf()
+        .args(["rmi", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg(ref_name)
+        .assert()
+        .success()
+        .stdout(contains("Untagged"))
+        .stdout(contains(ref_name));
+
+    // After rmi, the ref is gone.
+    assert!(layout.lookup_ref(ref_name).expect("lookup").is_none());
+}
+
+#[test]
+fn rmi_with_prune_gcs_unreachable_blobs() {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+    let ref_name = "example.invalid/prune-test:latest";
+    let cfg = ImageConfig {
+        container: ContainerConfig::default(),
+        umf_type: L0Kind::Container,
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit");
+
+    // Count blobs before and after — prune should drop them all
+    // since nothing remains in the index.
+    let blobs_dir = layout_dir.path().join("blobs").join("sha256");
+    let before = std::fs::read_dir(&blobs_dir).expect("read blobs").count();
+    assert!(before > 0, "should have blobs before prune");
+
+    umf()
+        .args(["rmi", "--prune", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg(ref_name)
+        .assert()
+        .success()
+        .stdout(contains("Pruned"));
+
+    let after = std::fs::read_dir(&blobs_dir)
+        .expect("read blobs after")
+        .count();
+    assert!(
+        after < before,
+        "prune should have removed blobs: before={before}, after={after}"
+    );
+}
+
+#[test]
+fn push_subcommand_errors_when_ref_not_in_layout() {
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    umf()
+        .args(["push", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg("example.invalid/nope:latest")
+        .assert()
+        .failure()
+        .stderr(contains("ref not found in layout"));
+}
+
+#[test]
+fn help_lists_new_layout_subcommands() {
+    let assert = umf().arg("--help").assert().success();
+    let out = String::from_utf8(assert.get_output().stdout.clone()).expect("utf8");
+    for subcommand in ["images", "rmi", "push", "pull"] {
+        assert!(
+            out.contains(subcommand),
+            "expected `{subcommand}` in help; got: {out}",
+        );
+    }
+}
+
+#[test]
 fn debug_help_mentions_build_target() {
     umf()
         .args(["debug", "--help"])
