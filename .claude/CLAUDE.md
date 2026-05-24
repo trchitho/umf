@@ -151,6 +151,17 @@ uv remove <package>    # inverse of uv add
 
 Don't pre-emptively check for system Python packages — assume Python and uv are present on the host.
 
+## Release notes — reno
+
+Binary-release notes are managed with **[`reno`](https://docs.openstack.org/reno/)**, a `uv`-managed dev dependency. Each change worth a line in the next release adds one YAML note under `releasenotes/notes/`; reno aggregates them by git tag.
+
+```bash
+uv run reno new <slug>     # create releasenotes/notes/<slug>-<hash>.yaml
+uv run reno report         # render accumulated notes, grouped by tag
+```
+
+A note is RST-bodied YAML using reno's standard sections (`prelude`, `security`, `features`, `fixes`, `upgrade`, `deprecations`, `other`). Notes committed after the last `vX.Y.Z` tag belong to the next release; tagging freezes them into that version. Prefer adding a note **with** the change that warrants it rather than batching at release time — this bootstrap release (1.0.1) is the exception.
+
 ## Rust tooling — cargo-native (for the reference implementation)
 
 The implementation is a **Cargo workspace** in hybrid layout: the `umf` CLI sits at the repo root (`src/main.rs`) and the three library crates live under `crates/` as `umf-core`, `umf-parser`, `umf-builder`. Each library has its own dependency footprint and is consumed by the CLI through workspace deps.

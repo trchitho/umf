@@ -1,0 +1,40 @@
+---
+prelude: >
+    UMF 1.0.1 is a maintenance release: security and reliability hardening,
+    internal de-duplication, and a unified VMM path. The command-line
+    surface, on-disk layout, and image format are unchanged from 1.0.0, and
+    it implements the same UMF specification (0.3.1).
+security:
+  - |
+    Fixed a path-traversal flaw in the OCI image-layer unpacker
+    (``umf-engine``). A crafted layer containing ``../`` path entries — or a
+    ``.wh.`` whiteout marker with ``../`` — could write to, or delete, files
+    outside the build's root filesystem on the host. The unpacker now
+    refuses any entry whose path escapes the target tree, on both the write
+    and the whiteout-removal paths.
+fixes:
+  - |
+    Fixed a pipe-buffer deadlock in the QEMU and Cloud Hypervisor spawners
+    (``umf-vmm``). A headless guest's serial console could fill the operating
+    system's pipe buffer and hang the VM mid-boot; the spawners no longer
+    leave an undrained pipe.
+  - |
+    The build path and ``umf run`` now share a single environment-merge
+    implementation, so a ``RUN`` step and an image run order ``$PATH``
+    identically. Previously a replaced variable could change position
+    between the two paths.
+  - |
+    The Cloud Hypervisor backend now returns a clear error for port-forward
+    requests (which it does not yet implement) instead of silently attaching
+    a non-functional network interface.
+upgrade:
+  - |
+    No action required. This release makes no changes to the command line,
+    the on-disk OCI layout, or the produced image format.
+other:
+  - |
+    Internal refactors with no user-visible effect: removed four duplicated
+    helper functions, unified the per-``RUN`` micro-VM onto the ``umf-vmm``
+    QEMU backend (eliminating a second, hand-rolled QEMU integration path so
+    every VMM spawn now flows through one place), and split the monolithic
+    CLI entrypoint into a focused ``cli/`` module tree.
