@@ -189,4 +189,50 @@ EXPOSE 80/tcp
 
 ---
 
+## Air-gapped operation
+
+UMF builds resolve every `FROM`, `ROOTFS`, and `BOOTLOADER` reference through a uniform `registry → local cache → source build` chain. When the local cache is populated, no remote registry is contacted — which is the principle behind the [sovereignty-first pillar](index.md): an air-gapped node, given a pre-populated layout, can build new images from cached components alone.
+
+### Pre-warming a layout from a connected node
+
+On an internet-reachable machine, pull the base images the air-gapped builder will need:
+
+```bash
+# Pull each base into the same layout dir, then archive it for transport.
+umf pull --layout-dir ./airgap-layout debian:bookworm
+umf pull --layout-dir ./airgap-layout imagilux/kernel-build-env:1.0
+umf save --layout-dir ./airgap-layout \
+    --output ./airgap-layout.tar \
+    debian:bookworm \
+    imagilux/kernel-build-env:1.0
+```
+
+`umf save` produces a standard OCI Image Layout v1 tar archive, compatible with `skopeo copy oci-archive:` and `docker load`.
+
+### Building on the air-gapped node
+
+Transfer `airgap-layout.tar` to the air-gapped node and load it into the operator's layout:
+
+```bash
+umf load --layout-dir ~/.cache/umf/oci-layout --input ./airgap-layout.tar
+```
+
+From this point onward, any build whose `FROM` resolves to one of the pre-loaded refs runs entirely off the local cache — no registry, no DNS, no outbound TCP. The `umf build`'s internal `FROM` resolver short-circuits the pull step when the cached digest is already present.
+
+```bash
+# Build a derivative image; nothing reaches the network.
+umf build -t local/derivative:1.0 ./my-recipe.umf
+```
+
+To verify the layout contents at any time:
+
+```bash
+umf images           # list cached refs + types + sizes
+umf inspect <ref>    # full target type / runtime config / layers / labels
+```
+
+The container-target air-gapped flow is locked in by `crates/umf-builder/tests/air_gapped_container_build.rs`, which proves a build whose inputs are pre-cached completes without any registry access. The VM-target equivalent — bootable disk emission from pre-cached kernel / rootfs / bootloader artifacts — is supported by the same resolution chain; full end-to-end VM-target sovereignty testing follows the bootable-target work landing.
+
+---
+
 For the full directive reference and resolution rules these workflows depend on, see the [Specification](specification.md).
