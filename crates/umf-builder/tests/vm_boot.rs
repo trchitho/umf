@@ -2,6 +2,15 @@
 //! under QEMU + OVMF, and look for evidence that the firmware reached the
 //! bootloader stage.
 //!
+//! The disk is assembled from *synthetic* kernel + rootfs tarballs (a dummy
+//! `boot/vmlinuz-<rel>` + non-empty `lib/modules/<rel>/`, and a dummy
+//! `bin/busybox`) fed through `build_vm`'s override seams. This test
+//! exercises the firmware → ESP → systemd-boot chain, not a bootable guest,
+//! so the kernel/rootfs only need to satisfy the builder's structural
+//! checks. (v0.3 rejects `FROM scratch` when `FIRMWARE` is set — FROM must
+//! name a kernel artifact — so the recipe uses a real ref short-circuited by
+//! the kernel override rather than an empty base.)
+//!
 //! Default behaviour: ignored — `cargo test` does not run it. The test
 //! activates with `cargo test --workspace -- --ignored vm_boot_disk`.
 //!
@@ -59,16 +68,31 @@ async fn vm_boot_disk_reaches_bootloader() {
     let layout = ImageLayout::init(dir.path()).expect("layout init");
     let disk_path = dir.path().join("vm.img");
 
+    // Synthetic scaffolding: v0.3's `build_vm` requires FROM to resolve to a
+    // kernel artifact and assembles a full bootable image, but we only care
+    // about the firmware→systemd-boot chain — so feed dummy kernel + rootfs
+    // tarballs through the override seams instead of pulling a real kernel.
+    let kernel_tar = synth_kernel_tarball(dir.path(), "6.6.0-umf-test");
+    let rootfs_tar = synth_rootfs_tarball(dir.path());
+
     // Build the disk. Prefer the env-var override when set so the test can
     // be steered to a specific systemd-boot binary; otherwise the resolver
     // walks the host fallback table.
     let bootloader_override = std::env::var_os("UMF_TEST_BOOTLOADER").map(PathBuf::from);
     let opts = DiskBuildOptions {
         bootloader_path_override: bootloader_override,
+        from_kernel_path_override: Some(kernel_tar),
+        rootfs_path_override: Some(rootfs_tar),
         ..DiskBuildOptions::default()
     };
 
-    let ast = parse("FROM scratch\nFIRMWARE uefi\nBOOTLOADER systemd-boot\n").expect("parse");
+    let ast = parse(
+        "FROM example.com/umf/kernel:test\n\
+         FIRMWARE uefi\n\
+         BOOTLOADER systemd-boot\n\
+         ROOTFS example.com/umf/rootfs:test\n",
+    )
+    .expect("parse");
     let _build = match build_vm(&ast, &layout, None, &disk_path, &opts).await {
         Ok(out) => out,
         Err(err) => {
@@ -104,6 +128,49 @@ async fn vm_boot_disk_reaches_bootloader() {
 struct CapturedOutput {
     stdout: String,
     stderr: String,
+}
+
+/// Build a synthetic kernel tarball: `boot/vmlinuz-<release>` plus a
+/// non-empty `lib/modules/<release>/` so `build_vm`'s kernel-layout
+/// detection succeeds. The bytes are dummies — this test never boots the
+/// guest kernel, only checks that the bootloader stage is reached.
+fn synth_kernel_tarball(dir: &Path, release: &str) -> PathBuf {
+    let path = dir.join("kernel.tar");
+    let mut b = tar::Builder::new(fs::File::create(&path).expect("create kernel tar"));
+    append_tar_file(
+        &mut b,
+        &format!("boot/vmlinuz-{release}"),
+        b"umf-test-not-a-real-kernel",
+        0o644,
+    );
+    append_tar_file(
+        &mut b,
+        &format!("lib/modules/{release}/modules.dep"),
+        b"# umf synthetic modules tree\n",
+        0o644,
+    );
+    b.finish().expect("finish kernel tar");
+    path
+}
+
+/// Build a synthetic rootfs tarball carrying only a dummy `bin/busybox` —
+/// the one file `generate_initramfs` requires to exist (it copies the bytes
+/// verbatim; they need not be a real ELF for this test).
+fn synth_rootfs_tarball(dir: &Path) -> PathBuf {
+    let path = dir.join("rootfs.tar");
+    let mut b = tar::Builder::new(fs::File::create(&path).expect("create rootfs tar"));
+    append_tar_file(&mut b, "bin/busybox", b"umf-test-not-a-real-busybox", 0o755);
+    b.finish().expect("finish rootfs tar");
+    path
+}
+
+fn append_tar_file<W: std::io::Write>(b: &mut tar::Builder<W>, path: &str, data: &[u8], mode: u32) {
+    let mut header = tar::Header::new_gnu();
+    header.set_path(path).expect("tar set_path");
+    header.set_size(data.len() as u64);
+    header.set_mode(mode);
+    header.set_cksum();
+    b.append(&header, data).expect("tar append");
 }
 
 fn run_qemu_with_timeout(
