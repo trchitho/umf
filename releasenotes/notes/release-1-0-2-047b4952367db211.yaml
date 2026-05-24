@@ -1,0 +1,19 @@
+---
+prelude: >
+    UMF 1.0.2 is an internal-refactoring release. It carries no user-facing
+    changes — the command line, on-disk layout, image format, and
+    implemented UMF specification (0.3.1) are identical to 1.0.1.
+other:
+  - |
+    Restructured the implementation's largest modules into focused module
+    trees, with no behavior or public-API change. The build engine
+    (``engine_build``) was split into orchestration, directive-interpreter,
+    cache, build-state, systemd/openrc unit-emission, base-image-resolution,
+    and secrets submodules. The VM disk emitter (``disk``) was split to
+    separate the ``build_vm`` orchestration from the low-level GPT / ESP /
+    partition-format layer and the AST validation. The artifact ``resolver``
+    became one module per artifact type (bootloader, rootfs, kernel). The
+    ``umf-core`` identifier newtypes were grouped into per-domain modules
+    (label, env, stage, unit, user). And ``umf-oci``'s ``image`` module was
+    split into its public types, the OCI-JSON wire structs, and the
+    reproducible-tar builder.

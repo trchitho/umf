@@ -54,7 +54,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -63,12 +63,12 @@ homepage = "https://umf.imagilux.org/"
 repository = "https://github.com/imagilux/umf"
 
 [workspace.dependencies]
-umf-core = { path = "crates/umf-core", version = "1.0.1" }
-umf-parser = { path = "crates/umf-parser", version = "1.0.1" }
-umf-oci = { path = "crates/umf-oci", version = "1.0.1" }
-umf-engine = { path = "crates/umf-engine", version = "1.0.1" }
-umf-vmm = { path = "crates/umf-vmm", version = "1.0.1" }
-umf-builder = { path = "crates/umf-builder", version = "1.0.1" }
+umf-core = { path = "crates/umf-core", version = "1.0.2" }
+umf-parser = { path = "crates/umf-parser", version = "1.0.2" }
+umf-oci = { path = "crates/umf-oci", version = "1.0.2" }
+umf-engine = { path = "crates/umf-engine", version = "1.0.2" }
+umf-vmm = { path = "crates/umf-vmm", version = "1.0.2" }
+umf-builder = { path = "crates/umf-builder", version = "1.0.2" }
 ariadne = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
