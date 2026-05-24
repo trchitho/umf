@@ -2,12 +2,15 @@ name: Release
 
 # Builds the `umf` binary for every supported target and publishes a
 # GitHub Release with all artifacts + an SHA256SUMS file. Driven by
-# annotated `vX.Y.Z` tag pushes, mirroring the convention the docs
-# workflow already uses.
+# `vX.Y.Z` tag pushes.
 #
-# The docs site is published by `deploy-docs.yml` on the same tag — both
-# fire in parallel, so a single `git push origin vX.Y.Z` ships both the
-# spec version and the matching binary.
+# Binary releases version independently from the UMF spec they
+# implement — the implementation may evolve (bug fixes, perf work,
+# additional backends) without the spec changing, and vice versa.
+# Spec docs are published by `deploy-docs.yml` on `spec-vX.Y[.Z]`
+# tags, which is a deliberately separate event from binary releases.
+# A given binary release advertises which spec version it implements
+# via the release body below.
 #
 # A `workflow_dispatch` trigger is provided for re-running a release on
 # an existing tag (e.g. after a transient runner failure) without having
@@ -25,6 +28,13 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # The UMF spec version this binary release implements. Update this
+  # when the implementation tracks a new spec revision — it controls
+  # the "Implements UMF spec" line + docs link in the release notes.
+  # The spec is published independently via `spec-vX.Y[.Z]` tags
+  # (see deploy-docs.yml); this value is the consumer-facing pointer
+  # from a binary release back to the matching spec docs.
+  IMPLEMENTED_SPEC_VERSION: "0.3.1"
 
 permissions:
   # softprops/action-gh-release needs write access to publish the release.
@@ -207,10 +217,16 @@ jobs:
             umf --help
             ```
 
-            ### Documentation
+            ### Implemented spec version
 
-            Specification and usage docs for this release:
-            <https://umf.imagilux.org/${{ steps.tag.outputs.tag_name }}/>
+            This binary implements **UMF spec v${{ env.IMPLEMENTED_SPEC_VERSION }}**.
+
+            Spec and implementation version independently — a binary release does not
+            republish the spec. The spec docs at the version this binary targets:
+            <https://umf.imagilux.org/${{ env.IMPLEMENTED_SPEC_VERSION }}/>
+
+            Always-current spec (may be ahead of what this binary implements):
+            <https://umf.imagilux.org/latest/>
           files: |
             assets/*.tar.gz
             assets/SHA256SUMS

@@ -1,11 +1,20 @@
 name: Deploy docs
 
-# Releases the MkDocs site via mike on tag pushes. The tag name (with the
-# leading 'v' stripped) becomes the published mike version slot, and the
-# 'latest' alias is repointed to it.
+# Releases the MkDocs site via mike on spec tag pushes. The tag name
+# (with the 'spec-v' prefix stripped) becomes the published mike
+# version slot, and the 'latest' alias is repointed to it.
+#
+# The 'spec-v' prefix exists to decouple spec releases from binary
+# releases: the implementation now versions independently from the
+# spec it implements (binary v1.0.0 implements spec v0.3.1, future
+# binary tags like v1.1.0 must NOT republish the docs). `release.yml`
+# fires on bare `vX.Y.Z`; this workflow fires on `spec-vX.Y[.Z]`.
+#
+# Legacy v0.1 / v0.2 / v0.3 / v0.3.1 tags predate the split and stay
+# published as-is. Future spec revisions should use the new prefix.
 #
 # main is a continuous-development branch — pushes to main do NOT publish.
-# Cut a tag (vX.Y or vX.Y.Z) to release.
+# Cut a `spec-vX.Y` or `spec-vX.Y.Z` tag to release.
 #
 # Manual escape hatch: workflow_dispatch lets you re-publish an existing
 # version, backport a patch under its own alias, or publish off-schedule.
@@ -13,8 +22,8 @@ name: Deploy docs
 on:
   push:
     tags:
-      - 'v[0-9]+.[0-9]+'         # vX.Y      — minor releases
-      - 'v[0-9]+.[0-9]+.[0-9]+'  # vX.Y.Z    — patch releases
+      - 'spec-v[0-9]+.[0-9]+'         # spec-vX.Y      — minor spec releases
+      - 'spec-v[0-9]+.[0-9]+.[0-9]+'  # spec-vX.Y.Z    — patch spec releases
   workflow_dispatch:
     inputs:
       version:
@@ -64,14 +73,14 @@ jobs:
       - name: Resolve version + alias
         id: meta
         # Tag pushes derive version from the ref (strip refs/tags/ and
-        # leading 'v'); workflow_dispatch passes them in directly.
+        # the 'spec-v' prefix); workflow_dispatch passes them in directly.
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             VERSION="${{ github.event.inputs.version }}"
             ALIAS="${{ github.event.inputs.alias }}"
           else
             TAG="${GITHUB_REF#refs/tags/}"
-            VERSION="${TAG#v}"
+            VERSION="${TAG#spec-v}"
             ALIAS="latest"
           fi
           echo "Resolved: version=$VERSION alias=${ALIAS:-<none>}"
