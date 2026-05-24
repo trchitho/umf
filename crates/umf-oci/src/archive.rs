@@ -122,7 +122,7 @@ pub fn save_to_writer<W: Write>(
     // 3. Walk every reachable blob and pack it.
     let mut reachable: HashSet<String> = HashSet::new();
     for digest in &to_walk {
-        collect_reachable(layout, digest, &mut reachable)?;
+        layout.collect_reachable(digest, &mut reachable)?;
     }
     let mut sorted: Vec<_> = reachable.into_iter().collect();
     sorted.sort_unstable(); // deterministic archive ordering
@@ -254,37 +254,6 @@ fn write_string_entry<W: Write>(
     body: &str,
 ) -> Result<(), ArchiveError> {
     write_bytes_entry(tar, path, body.as_bytes())
-}
-
-fn collect_reachable(
-    layout: &ImageLayout,
-    digest: &str,
-    out: &mut HashSet<String>,
-) -> Result<(), ArchiveError> {
-    if !out.insert(digest.to_string()) {
-        return Ok(());
-    }
-    let bytes = match layout.read_blob(digest) {
-        Ok(b) => b,
-        Err(_) => return Ok(()),
-    };
-    let Ok(parsed) = serde_json::from_slice::<oci_client::manifest::OciManifest>(&bytes) else {
-        return Ok(());
-    };
-    match parsed {
-        oci_client::manifest::OciManifest::Image(m) => {
-            out.insert(m.config.digest.clone());
-            for layer in &m.layers {
-                out.insert(layer.digest.clone());
-            }
-        }
-        oci_client::manifest::OciManifest::ImageIndex(index) => {
-            for child in &index.manifests {
-                collect_reachable(layout, &child.digest, out)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// Local mirror of the archive's `index.json` shape — we don't need

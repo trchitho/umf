@@ -13,7 +13,7 @@
 
 use serde::Serialize;
 
-use crate::metrics::BuildMetrics;
+use crate::metrics::{BuildMetrics, human_bytes};
 
 /// Full bench report — every run's measurements + aggregated stats
 /// over the warm runs.
@@ -220,22 +220,6 @@ pub fn percentile(sorted: &[u128], p: f64) -> u128 {
         let lo_v = sorted[lo] as f64;
         let hi_v = sorted[hi] as f64;
         (lo_v + (hi_v - lo_v) * frac) as u128
-    }
-}
-
-fn human_bytes(bytes: i64) -> String {
-    let bytes = bytes.max(0) as f64;
-    const KI: f64 = 1024.0;
-    const MI: f64 = KI * 1024.0;
-    const GI: f64 = MI * 1024.0;
-    if bytes >= GI {
-        format!("{:.2} Gi", bytes / GI)
-    } else if bytes >= MI {
-        format!("{:.2} Mi", bytes / MI)
-    } else if bytes >= KI {
-        format!("{:.2} Ki", bytes / KI)
-    } else {
-        format!("{bytes:.0} B")
     }
 }
 

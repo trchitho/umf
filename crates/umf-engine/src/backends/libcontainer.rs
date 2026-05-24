@@ -122,7 +122,7 @@ impl ContainerRuntime for LibcontainerRuntime {
 /// Wait for the container's init process to exit and return its
 /// numeric exit code (or `128 + signal` for signal kills — best-effort
 /// translation).
-fn wait_for_container_exit(
+pub(crate) fn wait_for_container_exit(
     container: &libcontainer::container::Container,
 ) -> Result<i32, EngineError> {
     let Some(pid) = container.pid() else {

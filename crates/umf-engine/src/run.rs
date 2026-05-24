@@ -37,7 +37,6 @@ use std::path::PathBuf;
 
 use libcontainer::container::builder::ContainerBuilder;
 use libcontainer::syscall::syscall::SyscallType;
-use nix::sys::wait::{WaitStatus, waitpid};
 use oci_spec::runtime::{LinuxBuilder, LinuxNamespaceBuilder, LinuxNamespaceType, MountBuilder};
 use tracing::debug;
 use umf_oci::registry::ImageLayout;
@@ -175,7 +174,7 @@ pub fn run_image(
         EngineError::runtime(format!("Container start failed: {e}"), Some(Box::new(e)))
     })?;
 
-    let exit_code = wait_for_container_exit(&container)?;
+    let exit_code = crate::backends::libcontainer::wait_for_container_exit(&container)?;
 
     // Best-effort cleanup of libcontainer state. We've already captured
     // the exit code; a delete failure is informational.
@@ -329,32 +328,6 @@ fn generate_container_id() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("umf-run-{pid}-{nanos}")
-}
-
-/// Wait for the container's init process to exit and return its
-/// numeric exit code (or `128 + signal` for signal kills — best-effort
-/// translation).
-fn wait_for_container_exit(
-    container: &libcontainer::container::Container,
-) -> Result<i32, EngineError> {
-    let Some(pid) = container.pid() else {
-        return Err(EngineError::runtime(
-            "container has no PID after start (libcontainer didn't fork an init?)",
-            None,
-        ));
-    };
-    let status = waitpid(pid, None).map_err(|e| {
-        EngineError::runtime(format!("waitpid({pid}) failed: {e}"), Some(Box::new(e)))
-    })?;
-    Ok(match status {
-        WaitStatus::Exited(_, code) => code,
-        WaitStatus::Signaled(_, sig, _) => 128 + (sig as i32),
-        WaitStatus::Stopped(_, _)
-        | WaitStatus::PtraceEvent(_, _, _)
-        | WaitStatus::PtraceSyscall(_)
-        | WaitStatus::Continued(_)
-        | WaitStatus::StillAlive => -1,
-    })
 }
 
 #[cfg(test)]

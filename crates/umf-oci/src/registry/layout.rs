@@ -269,7 +269,7 @@ impl ImageLayout {
         let index = self.read_index()?;
         let mut reachable: HashSet<String> = HashSet::new();
         for entry in &index.manifests {
-            collect_reachable(self, &entry.digest, &mut reachable)?;
+            self.collect_reachable(&entry.digest, &mut reachable)?;
         }
 
         let blobs_dir = self.root.join(BLOBS_DIR).join(SHA256_ALGO);
@@ -297,38 +297,42 @@ impl ImageLayout {
     }
 }
 
-/// Walk a manifest (or index) blob's transitive reachable set —
-/// config + layers + (for index) child manifests. Adds every visited
-/// digest to `out`, including the starting one.
-fn collect_reachable(
-    layout: &ImageLayout,
-    digest: &str,
-    out: &mut std::collections::HashSet<String>,
-) -> Result<(), RegistryError> {
-    if !out.insert(digest.to_string()) {
-        return Ok(()); // already walked
-    }
-    let bytes = match layout.read_blob(digest) {
-        Ok(b) => b,
-        Err(_) => return Ok(()), // missing — nothing to walk under it
-    };
-    let Ok(parsed) = serde_json::from_slice::<oci_client::manifest::OciManifest>(&bytes) else {
-        return Ok(()); // not a manifest — leaf blob (layer / config / unknown)
-    };
-    match parsed {
-        oci_client::manifest::OciManifest::Image(m) => {
-            out.insert(m.config.digest.clone());
-            for layer in &m.layers {
-                out.insert(layer.digest.clone());
+impl ImageLayout {
+    /// Walk a manifest (or index) blob's transitive reachable set —
+    /// config + layers + (for index) child manifests. Adds every visited
+    /// digest to `out`, including the starting one. Missing or non-manifest
+    /// blobs are treated as leaves. Shared by [`Self::prune_blobs`] and the
+    /// archive exporter ([`crate::archive`]) so the two GC walks can't drift.
+    pub(crate) fn collect_reachable(
+        &self,
+        digest: &str,
+        out: &mut std::collections::HashSet<String>,
+    ) -> Result<(), RegistryError> {
+        if !out.insert(digest.to_string()) {
+            return Ok(()); // already walked
+        }
+        let bytes = match self.read_blob(digest) {
+            Ok(b) => b,
+            Err(_) => return Ok(()), // missing — nothing to walk under it
+        };
+        let Ok(parsed) = serde_json::from_slice::<oci_client::manifest::OciManifest>(&bytes) else {
+            return Ok(()); // not a manifest — leaf blob (layer / config / unknown)
+        };
+        match parsed {
+            oci_client::manifest::OciManifest::Image(m) => {
+                out.insert(m.config.digest.clone());
+                for layer in &m.layers {
+                    out.insert(layer.digest.clone());
+                }
+            }
+            oci_client::manifest::OciManifest::ImageIndex(index) => {
+                for child in &index.manifests {
+                    self.collect_reachable(&child.digest, out)?;
+                }
             }
         }
-        oci_client::manifest::OciManifest::ImageIndex(index) => {
-            for child in &index.manifests {
-                collect_reachable(layout, &child.digest, out)?;
-            }
-        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// Compute the sha256 of `data` and return it in OCI form (`sha256:<lower-hex>`).

@@ -635,7 +635,7 @@ fn persist_staging(staging: BuildStaging, target: &Path) -> Result<PathBuf, Disk
     // ext4).
     if let Err(err) = std::fs::rename(&detached, target) {
         if err.raw_os_error() == Some(libc_exdev_compat()) {
-            copy_dir_recursive(&detached, target)?;
+            crate::fsutil::copy_dir_recursive(&detached, target)?;
             std::fs::remove_dir_all(&detached)?;
         } else {
             return Err(DiskBuildError::Io(err));
@@ -649,25 +649,6 @@ const fn libc_exdev_compat() -> i32 {
     // on every other Unix we care about. Hard-coded so we don't pull in the
     // libc crate just for one constant.
     18
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
-        if kind.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else if kind.is_symlink() {
-            let target = std::fs::read_link(&src_path)?;
-            std::os::unix::fs::symlink(target, &dst_path)?;
-        } else {
-            std::fs::copy(&src_path, &dst_path)?;
-        }
-    }
-    Ok(())
 }
 
 // ── AST validation ──────────────────────────────────────────────────────────

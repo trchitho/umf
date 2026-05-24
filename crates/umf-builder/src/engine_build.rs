@@ -1282,7 +1282,7 @@ fn apply_add(
         std::fs::create_dir_all(parent)?;
     }
     if src_abs.is_dir() {
-        copy_dir_recursive(&src_abs, &dst_in_upper)?;
+        crate::fsutil::copy_dir_recursive(&src_abs, &dst_in_upper)?;
     } else {
         std::fs::copy(&src_abs, &dst_in_upper)?;
     }
@@ -1379,7 +1379,7 @@ fn apply_add_from_stage(
         std::fs::create_dir_all(parent)?;
     }
     if src_abs.is_dir() {
-        copy_dir_recursive(&src_abs, &dst_in_upper)?;
+        crate::fsutil::copy_dir_recursive(&src_abs, &dst_in_upper)?;
     } else {
         std::fs::copy(&src_abs, &dst_in_upper)?;
     }
@@ -1909,25 +1909,6 @@ fn compute_add_destination(dst: &str, src: &Path) -> String {
 fn path_within_upper(upper_root: &Path, dst_inside: &str) -> PathBuf {
     let trimmed = dst_inside.trim_start_matches('/');
     upper_root.join(trimmed)
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(dst)?;
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let kind = entry.file_type()?;
-        let child_src = entry.path();
-        let child_dst = dst.join(entry.file_name());
-        if kind.is_dir() {
-            copy_dir_recursive(&child_src, &child_dst)?;
-        } else if kind.is_symlink() {
-            let target = std::fs::read_link(&child_src)?;
-            std::os::unix::fs::symlink(&target, &child_dst)?;
-        } else {
-            std::fs::copy(&child_src, &child_dst)?;
-        }
-    }
-    Ok(())
 }
 
 // ── Misc ────────────────────────────────────────────────────────────────────

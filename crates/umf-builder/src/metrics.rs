@@ -231,7 +231,10 @@ where
 }
 
 /// Format `bytes` as `<N.NN> Ki/Mi/Gi`, leaving small values as raw.
-fn human_bytes(bytes: i64) -> String {
+///
+/// Shared by [`crate::bench`]'s report renderer too — both formatters were
+/// previously byte-identical copies.
+pub(crate) fn human_bytes(bytes: i64) -> String {
     let bytes = bytes.max(0) as f64;
     const KI: f64 = 1024.0;
     const MI: f64 = KI * 1024.0;
