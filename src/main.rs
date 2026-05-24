@@ -298,6 +298,39 @@ enum Command {
         #[arg(long)]
         graphic: bool,
     },
+    /// Benchmark a recipe — run the build N times under controlled
+    /// conditions (1 cold-cache + N warm-cache by default) and report
+    /// median / p99 / min / max wall-clock timing along with cache-
+    /// determinism flags (layer count + total bytes should be
+    /// invariant across warm runs of a deterministic recipe).
+    Bench {
+        /// Path to a `.umf` source file.
+        path: PathBuf,
+        /// Number of warm-cache measurement runs. Default 5.
+        #[arg(long, default_value_t = 5)]
+        runs: usize,
+        /// Pre-measurement warmup runs (excluded from aggregate stats).
+        #[arg(long, default_value_t = 0)]
+        warmup: usize,
+        /// Skip the warm runs entirely — only measure one cold-cache
+        /// build.
+        #[arg(long)]
+        cold_only: bool,
+        /// Output format. `text` (default) prints a human-readable
+        /// table; `json` dumps the structured `BenchReport` for CI
+        /// regression tracking.
+        #[arg(long, value_enum, default_value_t = BenchFormat::Text)]
+        format: BenchFormat,
+        /// Where to put the per-bench layout dir. Default: a tempdir
+        /// so production caches stay clean.
+        #[arg(long, value_name = "PATH")]
+        layout_dir: Option<PathBuf>,
+        /// Container target: tag the benched image lands under. Used
+        /// only to give the underlying `umf build` invocations a
+        /// concrete `--tag`; the registry is never contacted.
+        #[arg(long, value_name = "REF", default_value = "umf-bench/local:latest")]
+        tag: String,
+    },
     /// Inspect a resolved OCI artifact's UMF labels, runtime config,
     /// layer composition, and history. Pulls the image from the
     /// registry implied by the reference if it isn't already in the
@@ -372,6 +405,15 @@ enum MetricsFormat {
     Json,
     /// Suppress the summary entirely.
     None,
+}
+
+/// Output format for `umf bench`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum BenchFormat {
+    /// Human-readable bench report (default).
+    Text,
+    /// Structured JSON `BenchReport` for CI / regression-tracking.
+    Json,
 }
 
 fn main() -> ExitCode {
@@ -477,6 +519,29 @@ fn main() -> ExitCode {
             graphic,
         }) {
             Ok(exit_code) => ExitCode::from(u8::try_from(exit_code.clamp(0, 255)).unwrap_or(0)),
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Bench {
+            path,
+            runs,
+            warmup,
+            cold_only,
+            format,
+            layout_dir,
+            tag,
+        } => match run_bench(BenchArgs {
+            path: &path,
+            runs,
+            warmup,
+            cold_only,
+            format,
+            layout_dir_override: layout_dir.as_deref(),
+            tag: &tag,
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("error: {err}");
                 ExitCode::FAILURE
@@ -664,6 +729,163 @@ fn run_parse(path: &Path, format: ParseFormat) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+// ── `umf bench` ─────────────────────────────────────────────────────────────
+
+#[derive(Debug, Error)]
+enum CliBenchError {
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("could not locate the umf binary to drive the bench: {0}")]
+    LocateBinary(std::io::Error),
+    #[error("`umf build` failed during run {run}: {message}")]
+    BuildFailed { run: String, message: String },
+    #[error("could not parse metrics JSON from run {run}: {err}")]
+    ParseMetrics { run: String, err: serde_json::Error },
+    #[error("serialise bench report: {0}")]
+    SerialiseReport(#[from] serde_json::Error),
+}
+
+struct BenchArgs<'a> {
+    path: &'a Path,
+    runs: usize,
+    warmup: usize,
+    cold_only: bool,
+    format: BenchFormat,
+    layout_dir_override: Option<&'a Path>,
+    tag: &'a str,
+}
+
+fn run_bench(args: BenchArgs<'_>) -> Result<(), CliBenchError> {
+    let umf_bin = std::env::current_exe().map_err(CliBenchError::LocateBinary)?;
+
+    // Per-bench working dir. When the caller passes --layout-dir, we
+    // use it as the parent and create the per-run metrics + layout
+    // dirs inside; otherwise a tempdir keeps production caches
+    // pristine.
+    let workspace = match args.layout_dir_override {
+        Some(p) => p.to_path_buf(),
+        None => tempfile::tempdir()?.keep(),
+    };
+    let layout_dir = workspace.join("layout");
+    std::fs::create_dir_all(&layout_dir)?;
+    let metrics_dir = workspace.join("metrics");
+    std::fs::create_dir_all(&metrics_dir)?;
+
+    eprintln!(
+        "bench: working dir {} ({} warmup, {} measured run(s){})",
+        workspace.display(),
+        args.warmup,
+        args.runs,
+        if args.cold_only { ", cold-only" } else { "" },
+    );
+
+    // Cold run — clean cache before the first invocation.
+    purge_layout(&layout_dir)?;
+    let cold = run_one_bench_iteration(
+        &umf_bin,
+        args.path,
+        &layout_dir,
+        &metrics_dir,
+        args.tag,
+        "cold",
+    )?;
+
+    // Warmup runs are dropped (their metrics still get saved for
+    // debugging but they don't enter the aggregate).
+    for i in 0..args.warmup {
+        let label = format!("warmup-{}", i + 1);
+        let _ = run_one_bench_iteration(
+            &umf_bin,
+            args.path,
+            &layout_dir,
+            &metrics_dir,
+            args.tag,
+            &label,
+        )?;
+    }
+
+    // Measurement runs.
+    let mut warm_runs = Vec::with_capacity(if args.cold_only { 0 } else { args.runs });
+    if !args.cold_only {
+        for i in 0..args.runs {
+            let label = format!("warm-{}", i + 1);
+            let m = run_one_bench_iteration(
+                &umf_bin,
+                args.path,
+                &layout_dir,
+                &metrics_dir,
+                args.tag,
+                &label,
+            )?;
+            warm_runs.push(m);
+        }
+    }
+
+    let report = umf_builder::bench::BenchReport::aggregate(
+        args.path.display().to_string(),
+        args.warmup,
+        Some(cold),
+        warm_runs,
+    );
+
+    match args.format {
+        BenchFormat::Text => eprint!("{}", report.render_text()),
+        BenchFormat::Json => {
+            let json = serde_json::to_string_pretty(&report)?;
+            println!("{json}");
+        }
+    }
+    Ok(())
+}
+
+/// Wipe a layout directory between cold-cache runs. Preserves the
+/// directory itself (so subsequent runs find it where they expect).
+fn purge_layout(layout_dir: &Path) -> Result<(), CliBenchError> {
+    if layout_dir.exists() {
+        std::fs::remove_dir_all(layout_dir)?;
+    }
+    std::fs::create_dir_all(layout_dir)?;
+    Ok(())
+}
+
+/// Drive one bench iteration: spawn the umf binary as `umf build
+/// --metrics=json --metrics-output=<path> ...`, wait, parse the
+/// emitted metrics file.
+fn run_one_bench_iteration(
+    umf_bin: &Path,
+    recipe: &Path,
+    layout_dir: &Path,
+    metrics_dir: &Path,
+    tag: &str,
+    label: &str,
+) -> Result<umf_builder::metrics::BuildMetrics, CliBenchError> {
+    let metrics_path = metrics_dir.join(format!("{label}.json"));
+    let output = std::process::Command::new(umf_bin)
+        .arg("--trace-level=warn")
+        .arg("build")
+        .arg("--metrics=json")
+        .arg("--metrics-output")
+        .arg(&metrics_path)
+        .arg("--layout-dir")
+        .arg(layout_dir)
+        .arg("--tag")
+        .arg(tag)
+        .arg(recipe)
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        return Err(CliBenchError::BuildFailed {
+            run: label.to_string(),
+            message: stderr.trim().to_string(),
+        });
+    }
+    let bytes = std::fs::read(&metrics_path)?;
+    serde_json::from_slice(&bytes).map_err(|err| CliBenchError::ParseMetrics {
+        run: label.to_string(),
+        err,
+    })
 }
 
 // ── `umf inspect` ───────────────────────────────────────────────────────────

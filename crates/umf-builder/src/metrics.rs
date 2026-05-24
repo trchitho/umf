@@ -32,7 +32,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tracing::Subscriber;
 use tracing::span::{Attributes, Id};
 use tracing_subscriber::Layer;
@@ -42,7 +42,7 @@ use tracing_subscriber::registry::LookupSpan;
 /// Collected per-build measurements. Built up by the
 /// [`MetricsLayer`] (phase timings) + the caller's `finish_with_*`
 /// methods (image-shape stats).
-#[derive(Debug, Default, Clone, Serialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct BuildMetrics {
     /// Wall-clock duration of the whole build, in milliseconds.
     /// Set by [`MetricsBuilder::finish`].

@@ -26,6 +26,9 @@ oci-client = { workspace = true }
 oci-spec = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# `umf bench` needs a tempdir for its per-bench layout, parallel to
+# `umf build`'s tempdir usage.
+tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing = { workspace = true }

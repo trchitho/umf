@@ -198,6 +198,29 @@ fn run_help_mentions_both_vmm_backends() {
 }
 
 #[test]
+fn bench_help_lists_expected_flags() {
+    umf()
+        .args(["bench", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--runs"))
+        .stdout(contains("--warmup"))
+        .stdout(contains("--cold-only"))
+        .stdout(contains("--format"))
+        .stdout(contains("--layout-dir"))
+        .stdout(contains("--tag"));
+}
+
+#[test]
+fn help_lists_bench_subcommand() {
+    umf()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(contains("bench"));
+}
+
+#[test]
 fn build_help_lists_metrics_flags() {
     umf()
         .args(["build", "--help"])

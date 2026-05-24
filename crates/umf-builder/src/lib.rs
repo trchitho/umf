@@ -14,6 +14,7 @@
 //! **not** depend on `umf-parser` — the AST is the shared interface
 //! between the two.
 
+pub mod bench;
 pub mod disk;
 pub mod engine_build;
 pub mod filesystem;
