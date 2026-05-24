@@ -1,0 +1,754 @@
+//! `umf` CLI surface — argument parsing ([`Cli`] / [`Command`]) and the
+//! top-level dispatch ([`run`]). Each subcommand's implementation lives
+//! in its own submodule; this module owns only the clap definitions,
+//! the shared `*Format` value-enums, and the wiring that routes a
+//! parsed command to its handler.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use clap::{Parser, Subcommand, ValueEnum};
+
+mod archive;
+mod bench;
+mod build;
+mod debug;
+mod doctor;
+mod images;
+mod inspect;
+mod parse;
+mod run;
+mod tracing;
+mod util;
+
+use tracing::{TraceFormat, setup_tracing};
+
+/// Universal Machine Format command-line interface.
+#[derive(Debug, Parser)]
+#[command(name = "umf", version, about, long_about = None)]
+struct Cli {
+    /// Trace output format. `text` (default) keeps today's log shape;
+    /// `json` emits one structured JSON object per span event for
+    /// piping into `jq` / Loki / Honeycomb; `pretty` emits the
+    /// tracing-subscriber tree-shaped human format.
+    #[arg(long, global = true, value_enum, value_name = "FORMAT")]
+    trace_format: Option<TraceFormat>,
+    /// Where trace output goes. `stderr` (default) and `stdout` are
+    /// special tokens; anything else is treated as a file path the
+    /// run will overwrite + append to.
+    #[arg(long, global = true, value_name = "DEST")]
+    trace_output: Option<String>,
+    /// Tracing level filter — sugar over `RUST_LOG`. Accepts
+    /// `trace|debug|info|warn|error`. `RUST_LOG`, when set, wins —
+    /// this flag is the fallback when the env var is absent.
+    #[arg(long, global = true, value_name = "LEVEL")]
+    trace_level: Option<String>,
+    /// Override the OCI image-layout directory. Defaults to
+    /// `$XDG_CACHE_HOME/umf/oci-layout` or `~/.cache/umf/oci-layout`.
+    ///
+    /// Applies to every subcommand that reads or writes the local
+    /// layout (build / run / images / push / pull / save / load /
+    /// inspect / debug). `bench` honours it as the parent dir for
+    /// its per-bench tempdir; `parse` and `doctor` don't touch the
+    /// layout and ignore the flag.
+    #[arg(long, global = true, value_name = "PATH")]
+    layout_dir: Option<PathBuf>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+// `Build` carries a dozen optional fields (container + VM target). The
+// resulting variant size dwarfs `Parse` / `Inspect`, but the enum lives for
+// a fraction of a second per process — boxing would just add ceremony.
+#[allow(clippy::large_enum_variant)]
+enum Command {
+    /// Parse a UMF source file and print the AST.
+    Parse {
+        /// Path to a `.umf` source file.
+        path: PathBuf,
+        /// Output format for the parsed AST.
+        ///
+        /// `table` (default): human-readable column summary, one row per
+        /// directive. `json`: machine-readable AST including spans, for
+        /// tooling. `debug`: Rust `Debug` representation — verbose, mostly
+        /// useful when debugging the parser itself.
+        #[arg(long, value_enum, default_value_t = ParseFormat::Table)]
+        format: ParseFormat,
+    },
+    /// Build a UMF source file into an OCI artifact (container target) or a
+    /// sparse disk image (VM target). The target is inferred from the source:
+    /// presence of `FIRMWARE` selects the VM target (FROM resolves to a kernel
+    /// artifact); absence selects the container target (FROM is a base image).
+    Build {
+        /// Path to a `.umf` source file.
+        path: PathBuf,
+        /// Container target: reference under which the built image is
+        /// registered (e.g. `registry.example.com/repo:tag`). Required for
+        /// container builds; VM builds ignore it in this release (an
+        /// OCI artifact for VM builds lands in a follow-up).
+        #[arg(long)]
+        tag: Option<String>,
+        /// Container target: target platform in `os/arch` form (e.g.
+        /// `linux/amd64`). Cross-arch container builds are tracked as a
+        /// follow-up; today this flag is honoured only for VM-target
+        /// preflight (qemu-system-<arch> detection).
+        #[arg(long)]
+        platform: Option<String>,
+        /// Build-time secret in `id=<id>,src=<path>` or
+        /// `id=<id>,env=<NAME>` form, matching BuildKit. Repeatable.
+        /// Secrets are bind-mounted at `/run/secrets/<id>` (or the
+        /// directive's explicit `target=`) for the duration of any
+        /// RUN step that references them via `RUN --mount=type=secret,
+        /// id=<id>`. Never enters a layer.
+        #[arg(long, value_name = "SPEC")]
+        secret: Vec<String>,
+        /// Container target: push the built image to the registry implied
+        /// by `--tag`.
+        #[arg(long)]
+        push: bool,
+        /// Container target: allow plain-HTTP push (e.g. for a local
+        /// `registry:2` running on `localhost:<port>`). Off by default.
+        #[arg(long)]
+        insecure_registry: bool,
+        /// Registry username. When omitted, UMF looks up credentials in
+        /// `UMF_REGISTRY_USERNAME`/`UMF_REGISTRY_PASSWORD` env vars and then
+        /// in `~/.docker/config.json`. Combine with `--password-stdin` to
+        /// supply the password without leaking it through shell history.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read the registry password from stdin. Intended to keep secrets
+        /// out of process listings and shell history. Use with `--username`;
+        /// ignored otherwise.
+        #[arg(long)]
+        password_stdin: bool,
+        /// VM target: output path for the produced sparse raw disk image.
+        /// Required for VM builds.
+        #[arg(long, value_name = "PATH")]
+        disk_out: Option<PathBuf>,
+        /// VM target: explicit path to a `systemd-bootx64.efi` binary,
+        /// short-circuiting the bootloader resolver.
+        #[arg(long, value_name = "PATH")]
+        bootloader_path: Option<PathBuf>,
+        /// VM target: OCI reference to a bootloader artifact (`type=bootloader`)
+        /// the resolver will try to pull when no override is given.
+        #[arg(long, value_name = "REF")]
+        bootloader_ref: Option<String>,
+        /// VM target: total disk image size in bytes. Defaults to 512 MiB.
+        #[arg(long, value_name = "BYTES")]
+        disk_size: Option<u64>,
+        /// VM target: EFI System Partition size in bytes. Defaults to 500 MiB
+        /// (per spec).
+        #[arg(long, value_name = "BYTES")]
+        esp_size: Option<u64>,
+        /// VM target: explicit path to a rootfs tarball (gzipped or plain),
+        /// short-circuiting the ROOTFS resolver chain. Useful for air-gapped
+        /// builds and tests.
+        #[arg(long, value_name = "PATH")]
+        rootfs_tarball: Option<PathBuf>,
+        /// VM target: OCI reference to a rootfs artifact (`type=rootfs`)
+        /// the resolver will try to pull when no override is given.
+        #[arg(long, value_name = "REF")]
+        rootfs_ref: Option<String>,
+        /// Hidden test seam: explicit path to a kernel tarball for the
+        /// FROM resolver. Not exposed in `--help`. Sovereign builds will
+        /// use the registry-URL replacement mechanism instead.
+        #[arg(long, value_name = "PATH", hide = true)]
+        from_kernel_path: Option<PathBuf>,
+        /// Hidden test seam: OCI ref to pull as the FROM kernel artifact.
+        /// Not exposed in `--help`.
+        #[arg(long, value_name = "REF", hide = true)]
+        from_kernel_ref: Option<String>,
+        /// VM target: persist the unpacked staging tree at this path after
+        /// the build finishes (otherwise it's dropped with the tempdir).
+        /// Debugging aid.
+        #[arg(long, value_name = "PATH")]
+        staging_keep: Option<PathBuf>,
+        /// Per-build metrics report rendering. `text` (default) prints
+        /// a column-aligned "Build summary" at end of the build;
+        /// `json` writes structured JSON suitable for CI consumption;
+        /// `none` suppresses the summary entirely.
+        #[arg(long, value_enum, value_name = "FORMAT", default_value_t = MetricsFormat::Text)]
+        metrics: MetricsFormat,
+        /// Write the metrics report to a file (in addition to
+        /// printing). Use with any `--metrics` mode except `none`.
+        #[arg(long, value_name = "PATH")]
+        metrics_output: Option<PathBuf>,
+    },
+    /// Execute a previously-built image. The target type is detected from
+    /// the image's `org.imagilux.umf.type` label: container artifacts run
+    /// via the linked-in libcontainer runtime (no host container CLI
+    /// needed); VM / bootc / unikernel artifacts require a backend that
+    /// isn't shipped yet and are rejected with a diagnostic pointing at
+    /// the relevant follow-up issue.
+    Run {
+        /// OCI reference (`registry/repo:tag` or `registry/repo@digest`).
+        /// Looked up in the on-disk layout first; pulled from the
+        /// registry implied by the ref if absent.
+        reference: String,
+        /// Allocate a pseudo-TTY for the container — same shape as
+        /// `podman run -i`. Required when running an interactive shell
+        /// or any program that checks `isatty(0)`.
+        #[arg(short, long)]
+        interactive: bool,
+        /// Set an environment variable inside the container in
+        /// `KEY=VALUE` form. Merged with the image's `Env`; on key
+        /// collision, the CLI value wins. Repeatable.
+        #[arg(short = 'e', long = "env", value_name = "KEY=VAL")]
+        env_overrides: Vec<String>,
+        /// Override the image's `ENTRYPOINT`. Passed verbatim as the
+        /// first argv element; the image's `CMD` is dropped (mirrors
+        /// the standard `--entrypoint` convention).
+        #[arg(long, value_name = "CMD")]
+        entrypoint: Option<String>,
+        /// Preserve the on-disk OCI bundle prepared for this run after
+        /// the container exits. Path is printed to stderr on completion.
+        /// Use for debugging the bundle contents libcontainer saw.
+        #[arg(long)]
+        keep_bundle: bool,
+        /// Container target: allow plain-HTTP pull (e.g. for a local
+        /// `registry:2` on `localhost:<port>`). Off by default.
+        #[arg(long)]
+        insecure_registry: bool,
+        /// Registry username. When omitted, UMF looks up credentials
+        /// in `UMF_REGISTRY_USERNAME`/`UMF_REGISTRY_PASSWORD` env vars
+        /// and then in `~/.docker/config.json`. Combine with
+        /// `--password-stdin`.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read the registry password from stdin. Use with
+        /// `--username`; ignored otherwise.
+        #[arg(long)]
+        password_stdin: bool,
+        /// Override the image's `CMD` and arguments. Everything after
+        /// the reference (or after a literal `--`) is collected as
+        /// argv after the entrypoint. Use `--` if the args start with
+        /// a dash. Container target only.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        cmd: Vec<String>,
+        /// VM target only: select the VMM backend. Supported values:
+        /// `qemu` (universal, mature), `ch` (Cloud Hypervisor — Rust-
+        /// native, faster boot, requires `--firmware PATH`). Implies
+        /// VM-target dispatch — combine with `--disk` to boot a sparse
+        /// disk image until VM artifacts in the OCI layout land in a
+        /// follow-up.
+        #[arg(long, value_name = "BACKEND")]
+        vmm: Option<String>,
+        /// VM target only: path to the sparse raw disk image to boot.
+        /// Transitional until VM builds emit into the OCI layout
+        /// (today they emit to `umf build --disk-out PATH`); pair this
+        /// flag with `--vmm=qemu` to launch a previously-built VM.
+        #[arg(long, value_name = "PATH")]
+        disk: Option<PathBuf>,
+        /// VM target only: optional OVMF / EDK II firmware override.
+        /// When absent the backend uses its default UEFI firmware
+        /// resolution (`-bios` lookup for QEMU).
+        #[arg(long, value_name = "PATH")]
+        firmware: Option<PathBuf>,
+        /// VM target only: guest RAM in MiB. Default 1024.
+        #[arg(long, value_name = "MIB")]
+        memory: Option<u32>,
+        /// VM target only: guest vCPU count. Default 2.
+        #[arg(long, value_name = "N")]
+        cpus: Option<u32>,
+        /// VM target only: host:guest port forward (e.g. `8080:80` or
+        /// `8080:80/udp`). Implemented via user-mode networking;
+        /// repeatable.
+        #[arg(short = 'p', long = "port-forward", value_name = "HOST:GUEST")]
+        port_forwards: Vec<String>,
+        /// VM target only: render qemu's display in a graphical window
+        /// instead of `-display none -serial mon:stdio`. Off by default;
+        /// the headless mode is what powers automation / CI use.
+        #[arg(long)]
+        graphic: bool,
+    },
+    /// Manage images in the on-disk OCI layout. With no action flag
+    /// (the default), lists the cached refs in a table with REF /
+    /// TYPE / SIZE / DIGEST columns. `--remove <REF>...` drops one
+    /// or more refs; `--prune` GCs blobs that aren't reachable from
+    /// any surviving manifest (combine with `--remove` to delete +
+    /// GC in one shot). `--format=json` emits structured output
+    /// suitable for tooling.
+    ///
+    /// (The action lives here rather than under a separate `rmi`
+    /// subcommand because removing images is an image-management
+    /// operation — every `images` action acts on the same layout.)
+    Images {
+        /// Output format. `table` (default) is human-readable;
+        /// `json` dumps the full per-ref entry shape. Honoured by
+        /// list and (in a smaller way) by remove + prune reports.
+        #[arg(long, value_enum, default_value_t = ImagesFormat::Table)]
+        format: ImagesFormat,
+        /// Explicit "list the cached refs" action. Equivalent to
+        /// passing no action flag at all — exposed so scripted
+        /// invocations can be unambiguous about their intent.
+        #[arg(long, conflicts_with = "remove")]
+        list: bool,
+        /// One or more refs to remove from the layout. Repeatable
+        /// or space-separated (e.g. `--remove ref1 ref2 ref3`).
+        /// Blobs aren't touched unless `--prune` is also passed.
+        #[arg(long, value_name = "REF", num_args = 1..)]
+        remove: Vec<String>,
+        /// Walk the index and delete blobs no longer reachable from
+        /// any surviving manifest. Pair with `--remove` to remove +
+        /// GC in one shot; on its own, just GCs the layout.
+        #[arg(long)]
+        prune: bool,
+    },
+    /// Push an existing image from the layout to the registry implied
+    /// by its ref. Same credential / TLS resolution as `umf build --push`.
+    Push {
+        /// OCI reference already present in the layout.
+        reference: String,
+        /// Allow plain-HTTP push (e.g. for a local `registry:2`).
+        #[arg(long)]
+        insecure_registry: bool,
+        /// Registry username. When omitted, falls back to env vars +
+        /// `~/.docker/config.json`.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read registry password from stdin (use with `--username`).
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Pull an image from the registry implied by its ref into the
+    /// layout without building anything. Useful to pre-warm a `FROM`
+    /// base for offline builds.
+    Pull {
+        /// OCI reference to pull.
+        reference: String,
+        /// Allow plain-HTTP pull (e.g. for a local `registry:2`).
+        #[arg(long)]
+        insecure_registry: bool,
+        /// Registry username.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read registry password from stdin (use with `--username`).
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Save one or more refs from the layout to an OCI Image Layout
+    /// tarball. Round-trip compatible with `skopeo copy
+    /// oci-archive:<file>` and the `docker save` archive format.
+    Save {
+        /// One or more refs to save.
+        #[arg(required = true)]
+        references: Vec<String>,
+        /// Output tarball path. Use `-` for stdout.
+        #[arg(short, long, value_name = "PATH")]
+        output: PathBuf,
+    },
+    /// Load an OCI Image Layout tarball into the local layout. Use
+    /// with `umf save`'s output or any `oci-archive:` produced by
+    /// skopeo / docker save.
+    Load {
+        /// Input tarball path. Use `-` for stdin.
+        #[arg(short, long, value_name = "PATH")]
+        input: PathBuf,
+        /// When a ref in the archive already exists in the layout,
+        /// replace it. Without `--overwrite` the load errors fast
+        /// and the layout is left untouched.
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Interactive debugger. Today supports container builds via
+    /// `umf debug build <recipe>`. The build pauses before each
+    /// RUN/ADD/metadata directive and offers a small REPL with
+    /// continue / step / inspect / breakpoint / quit. Use it to walk
+    /// through a recipe and see what each directive does without
+    /// rebuilding from scratch every time.
+    Debug {
+        #[command(subcommand)]
+        what: DebugTarget,
+    },
+    /// Benchmark a recipe — run the build N times under controlled
+    /// conditions (1 cold-cache + N warm-cache by default) and report
+    /// median / p99 / min / max wall-clock timing along with cache-
+    /// determinism flags (layer count + total bytes should be
+    /// invariant across warm runs of a deterministic recipe).
+    Bench {
+        /// Path to a `.umf` source file.
+        path: PathBuf,
+        /// Number of warm-cache measurement runs. Default 5.
+        #[arg(long, default_value_t = 5)]
+        runs: usize,
+        /// Pre-measurement warmup runs (excluded from aggregate stats).
+        #[arg(long, default_value_t = 0)]
+        warmup: usize,
+        /// Skip the warm runs entirely — only measure one cold-cache
+        /// build.
+        #[arg(long)]
+        cold_only: bool,
+        /// Output format. `text` (default) prints a human-readable
+        /// table; `json` dumps the structured `BenchReport` for CI
+        /// regression tracking.
+        #[arg(long, value_enum, default_value_t = BenchFormat::Text)]
+        format: BenchFormat,
+        /// Container target: tag the benched image lands under. Used
+        /// only to give the underlying `umf build` invocations a
+        /// concrete `--tag`; the registry is never contacted.
+        #[arg(long, value_name = "REF", default_value = "umf-bench/local:latest")]
+        tag: String,
+    },
+    /// Inspect a resolved OCI artifact's UMF labels, runtime config,
+    /// layer composition, and history. Pulls the image from the
+    /// registry implied by the reference if it isn't already in the
+    /// local layout.
+    Inspect {
+        /// OCI reference (`registry/repo:tag` or `registry/repo@digest`).
+        reference: String,
+        /// Output format. `table` (default) is the human-readable
+        /// summary; `json` dumps the full structured data the
+        /// table is built from (target type, runtime config, layers,
+        /// history, labels, manifest + config digests).
+        #[arg(long, value_enum, default_value_t = InspectFormat::Table)]
+        format: InspectFormat,
+        /// In the table view, also enumerate blob digests + sizes per
+        /// layer. No-op for `--format=json` (which always includes
+        /// blob info).
+        #[arg(long)]
+        show_blobs: bool,
+        /// Allow plain-HTTP pull (e.g. for a local `registry:2` on
+        /// `localhost:<port>`).
+        #[arg(long)]
+        insecure_registry: bool,
+        /// Registry username for the pull-on-miss path. Same
+        /// resolution chain as `umf build --push` / `umf run`.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read the registry password from stdin. Use with `--username`.
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Report which host runtimes UMF needs and what's actually
+    /// installed. Pass a `.umf` file to scope the report to a specific
+    /// build; without one, the full set of known runtimes is listed.
+    Doctor {
+        /// Optional `.umf` source whose requirements should be checked.
+        path: Option<PathBuf>,
+    },
+}
+
+/// AST output format for `umf parse`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ParseFormat {
+    /// Human-readable table summary (default).
+    Table,
+    /// JSON representation (machine-friendly; for tooling and IDEs).
+    Json,
+    /// Rust `Debug` representation (verbose; mostly for debugging the parser).
+    Debug,
+}
+
+/// Output format for `umf inspect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum InspectFormat {
+    /// Human-readable table summary (default).
+    Table,
+    /// Structured JSON for tooling — the full L0 profile, runtime
+    /// config, layers, history, labels.
+    Json,
+}
+
+/// Output format for the `umf build` metrics report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum MetricsFormat {
+    /// Column-aligned "Build summary" table (default). Printed to
+    /// stderr at the end of the build.
+    Text,
+    /// Structured JSON. Pipe-friendly for CI.
+    Json,
+    /// Suppress the summary entirely.
+    None,
+}
+
+/// Output format for `umf bench`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum BenchFormat {
+    /// Human-readable bench report (default).
+    Text,
+    /// Structured JSON `BenchReport` for CI / regression-tracking.
+    Json,
+}
+
+/// Output format for `umf images`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum ImagesFormat {
+    /// Column-aligned table (default).
+    Table,
+    /// Structured JSON for tooling.
+    Json,
+}
+
+/// What `umf debug` is debugging. Today only `build` is supported;
+/// future targets (run-time, image inspection, etc.) plug in here
+/// without breaking the top-level `umf debug` shape.
+#[derive(Debug, Subcommand)]
+enum DebugTarget {
+    /// Step through a container build directive-by-directive.
+    Build {
+        /// Path to a `.umf` source file.
+        path: PathBuf,
+        /// Container target: tag the debugged image will land under.
+        #[arg(long, default_value = "umf-debug/local:latest")]
+        tag: String,
+        /// Preset breakpoints, comma-separated 1-based step indices
+        /// (e.g. `--break-on=3,5`). When set, `c` (continue) runs
+        /// until the next breakpoint instead of to the end.
+        #[arg(long, value_name = "INDEX[,INDEX...]")]
+        break_on: Option<String>,
+    },
+}
+
+/// Parse the CLI, install tracing, and dispatch the chosen subcommand.
+/// Returns the process exit code.
+pub fn run() -> ExitCode {
+    let cli = Cli::parse();
+
+    if let Err(err) = setup_tracing(
+        cli.trace_format.unwrap_or(TraceFormat::Text),
+        cli.trace_output.as_deref(),
+        cli.trace_level.as_deref(),
+    ) {
+        eprintln!("error: tracing setup failed: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    // Move the global `--layout-dir` out of `cli` so each arm can hand it
+    // to its handler without re-borrowing `cli`. Partial move is fine —
+    // we still consume `cli.command` below.
+    let layout_dir_global = cli.layout_dir;
+    let layout_dir_override = layout_dir_global.as_deref();
+
+    match cli.command {
+        Command::Parse { path, format } => parse::run_parse(&path, format),
+        Command::Build {
+            path,
+            tag,
+            platform,
+            secret,
+            push,
+            insecure_registry,
+            username,
+            password_stdin,
+            disk_out,
+            bootloader_path,
+            bootloader_ref,
+            disk_size,
+            esp_size,
+            rootfs_tarball,
+            rootfs_ref,
+            from_kernel_path,
+            from_kernel_ref,
+            staging_keep,
+            metrics,
+            metrics_output,
+        } => match build::run_build(build::BuildArgs {
+            path: &path,
+            tag: tag.as_deref(),
+            platform,
+            secret_specs: &secret,
+            push,
+            layout_dir_override,
+            insecure_registry,
+            username: username.as_deref(),
+            password_stdin,
+            disk_out: disk_out.as_deref(),
+            bootloader_path: bootloader_path.as_deref(),
+            bootloader_ref: bootloader_ref.as_deref(),
+            disk_size,
+            esp_size,
+            rootfs_tarball: rootfs_tarball.as_deref(),
+            rootfs_ref: rootfs_ref.as_deref(),
+            from_kernel_path: from_kernel_path.as_deref(),
+            from_kernel_ref: from_kernel_ref.as_deref(),
+            staging_keep: staging_keep.as_deref(),
+            metrics,
+            metrics_output: metrics_output.as_deref(),
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Run {
+            reference,
+            interactive,
+            env_overrides,
+            entrypoint,
+            keep_bundle,
+            insecure_registry,
+            username,
+            password_stdin,
+            cmd,
+            vmm,
+            disk,
+            firmware,
+            memory,
+            cpus,
+            port_forwards,
+            graphic,
+        } => match run::run_run(run::RunArgs {
+            reference: &reference,
+            interactive,
+            env_overrides: &env_overrides,
+            entrypoint: entrypoint.as_deref(),
+            keep_bundle,
+            layout_dir_override,
+            insecure_registry,
+            username: username.as_deref(),
+            password_stdin,
+            cmd: &cmd,
+            vmm: vmm.as_deref(),
+            disk: disk.as_deref(),
+            firmware: firmware.as_deref(),
+            memory,
+            cpus,
+            port_forwards: &port_forwards,
+            graphic,
+        }) {
+            Ok(exit_code) => ExitCode::from(u8::try_from(exit_code.clamp(0, 255)).unwrap_or(0)),
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Images {
+            format,
+            list,
+            remove,
+            prune,
+        } => match images::run_images(images::ImagesArgs {
+            layout_dir_override,
+            format,
+            explicit_list: list,
+            remove: &remove,
+            prune,
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Push {
+            reference,
+            insecure_registry,
+            username,
+            password_stdin,
+        } => match images::run_push_subcommand(
+            &reference,
+            insecure_registry,
+            username.as_deref(),
+            password_stdin,
+            layout_dir_override,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Pull {
+            reference,
+            insecure_registry,
+            username,
+            password_stdin,
+        } => match images::run_pull_subcommand(
+            &reference,
+            insecure_registry,
+            username.as_deref(),
+            password_stdin,
+            layout_dir_override,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Save { references, output } => {
+            match archive::run_save(&references, &output, layout_dir_override) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Load { input, overwrite } => {
+            match archive::run_load(&input, overwrite, layout_dir_override) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Command::Debug { what } => match what {
+            DebugTarget::Build {
+                path,
+                tag,
+                break_on,
+            } => match debug::run_debug_build(debug::DebugBuildArgs {
+                path: &path,
+                tag: &tag,
+                layout_dir_override,
+                break_on: break_on.as_deref(),
+            }) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    ExitCode::FAILURE
+                }
+            },
+        },
+        Command::Bench {
+            path,
+            runs,
+            warmup,
+            cold_only,
+            format,
+            tag,
+        } => match bench::run_bench(bench::BenchArgs {
+            path: &path,
+            runs,
+            warmup,
+            cold_only,
+            format,
+            layout_dir_override,
+            tag: &tag,
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Inspect {
+            reference,
+            format,
+            show_blobs,
+            insecure_registry,
+            username,
+            password_stdin,
+        } => match inspect::run_inspect(inspect::InspectArgs {
+            reference: &reference,
+            format,
+            show_blobs,
+            layout_dir_override,
+            insecure_registry,
+            username: username.as_deref(),
+            password_stdin,
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Doctor { path } => doctor::run_doctor(path.as_deref()),
+    }
+}

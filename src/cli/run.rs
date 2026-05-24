@@ -1,0 +1,291 @@
+//! `umf run` — execute a previously-built image. Container artifacts
+//! run via the linked-in libcontainer runtime; VM artifacts dispatch
+//! to a `umf-vmm` backend (`--vmm=qemu|ch` + `--disk`).
+
+use std::path::Path;
+
+use oci_client::Reference;
+use thiserror::Error;
+use tracing::info;
+use umf_oci::registry::ImageLayout;
+use umf_oci::registry::auth::resolve_auth_for;
+
+use crate::cli::util::{self, CredentialError};
+
+/// Errors surfaced by `umf run`. Distinct from
+/// [`crate::cli::build::CliBuildError`] so the run-path can report its
+/// own concerns (image not runnable, container runtime failure, target
+/// mismatch) with target-appropriate diagnostics.
+#[derive(Debug, Error)]
+pub(crate) enum CliRunError {
+    #[error("layout dir: {0}")]
+    LayoutDir(String),
+    #[error("read password from stdin: {0}")]
+    PasswordStdin(std::io::Error),
+    #[error("--password-stdin requires --username")]
+    PasswordStdinWithoutUsername,
+    #[error("invalid OCI reference {reference:?}: {err}")]
+    BadReference {
+        reference: String,
+        err: oci_client::ParseError,
+    },
+    #[error("registry: {0}")]
+    Registry(#[from] umf_oci::registry::RegistryError),
+    #[error("engine: {0}")]
+    Engine(#[from] umf_engine::EngineError),
+    #[error("I/O: {0}")]
+    Io(#[from] std::io::Error),
+    #[error(
+        "{reference} is a {kind} artifact — `umf run` only supports container artifacts in \
+         this release. VM / bootc / unikernel target support lands with #106 and #107 \
+         (`--target=vm --vmm=qemu|ch`)."
+    )]
+    NotRunnableTarget { reference: String, kind: String },
+    #[error(
+        "{reference} is a {kind} component artifact (consumed by `FROM` / `ROOTFS` / \
+         `BOOTLOADER` directives in downstream builds); it isn't intended to run \
+         standalone."
+    )]
+    NotRunnableComponent { reference: String, kind: String },
+    #[error("unknown --vmm backend `{0}` (supported: qemu, ch)")]
+    UnknownVmmBackend(String),
+    #[error(
+        "--vmm requires --disk PATH (VM artifacts in the OCI layout are tracked as a follow-up)"
+    )]
+    VmmWithoutDisk,
+    #[error("--disk only meaningful with --vmm=<backend>")]
+    DiskWithoutVmm,
+    #[error("invalid port forward `{spec}`: {reason}")]
+    BadPortForward { spec: String, reason: String },
+    #[error("vmm: {0}")]
+    Vmm(#[from] umf_vmm::VmError),
+}
+
+impl From<CredentialError> for CliRunError {
+    fn from(err: CredentialError) -> Self {
+        match err {
+            CredentialError::PasswordStdinWithoutUsername => Self::PasswordStdinWithoutUsername,
+            CredentialError::PasswordStdin(e) => Self::PasswordStdin(e),
+        }
+    }
+}
+
+/// Bundled `umf run` flags. Threaded through `run_run` to avoid a
+/// many-argument function signature.
+pub(crate) struct RunArgs<'a> {
+    pub(crate) reference: &'a str,
+    pub(crate) interactive: bool,
+    pub(crate) env_overrides: &'a [String],
+    pub(crate) entrypoint: Option<&'a str>,
+    pub(crate) keep_bundle: bool,
+    pub(crate) layout_dir_override: Option<&'a Path>,
+    pub(crate) insecure_registry: bool,
+    pub(crate) username: Option<&'a str>,
+    pub(crate) password_stdin: bool,
+    pub(crate) cmd: &'a [String],
+    // VM-target flags (`--vmm`, `--disk`, ...) — only meaningful when
+    // dispatching to the VM path. The reference may be the literal
+    // `--disk` placeholder convention for now, until VM artifacts get
+    // OCI-layout integration.
+    pub(crate) vmm: Option<&'a str>,
+    pub(crate) disk: Option<&'a Path>,
+    pub(crate) firmware: Option<&'a Path>,
+    pub(crate) memory: Option<u32>,
+    pub(crate) cpus: Option<u32>,
+    pub(crate) port_forwards: &'a [String],
+    pub(crate) graphic: bool,
+}
+
+/// Resolve + introspect the image, reject non-container targets, then
+/// run it. `--vmm` + `--disk` short-circuits to the VM path.
+pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
+    // Fast paths: --vmm without --disk (and vice versa) are user errors
+    // worth surfacing before we touch the filesystem.
+    match (args.vmm, args.disk) {
+        (Some(backend), None) if backend != "container" => {
+            return Err(CliRunError::VmmWithoutDisk);
+        }
+        (None, Some(_)) => return Err(CliRunError::DiskWithoutVmm),
+        _ => {}
+    }
+
+    // VM-target dispatch: explicit `--vmm` + `--disk` shortcut. Skips
+    // OCI introspect entirely — disk images aren't OCI-cataloged yet.
+    if let (Some(backend), Some(disk)) = (args.vmm, args.disk) {
+        return run_vm(backend, disk, &args);
+    }
+
+    let layout_dir = match args.layout_dir_override {
+        Some(p) => p.to_path_buf(),
+        None => util::default_layout_dir().map_err(CliRunError::LayoutDir)?,
+    };
+    let layout = ImageLayout::init(&layout_dir)?;
+    info!(layout = %layout_dir.display(), "layout ready");
+
+    // Resolve the image: try the layout first; pull from the implied
+    // registry on miss. Pulling is async (oci-client); the rest of the
+    // run path is sync (libcontainer waitpid).
+    let reference: Reference = args
+        .reference
+        .parse()
+        .map_err(|err: oci_client::ParseError| CliRunError::BadReference {
+            reference: args.reference.to_string(),
+            err,
+        })?;
+
+    if umf_builder::introspect::introspect(&layout, args.reference).is_err() {
+        info!(reference = %reference, "image not in layout; pulling");
+        let credentials = util::credential_override(args.username, args.password_stdin)?;
+        let auth = resolve_auth_for(Some(reference.registry()), &credentials);
+        let client = util::registry_client_for(&reference, args.insecure_registry);
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(client.pull(&reference, &auth, &layout))?;
+    }
+
+    // Now the image is in the layout. Introspect to find the target type.
+    let profile = umf_builder::introspect::introspect(&layout, args.reference)?;
+    dispatch_runnable(args.reference, &profile.kind)?;
+
+    let options = umf_engine::RunOptions {
+        entrypoint_override: args.entrypoint.map(|s| vec![s.to_string()]),
+        cmd_override: if args.cmd.is_empty() {
+            None
+        } else {
+            Some(args.cmd.to_vec())
+        },
+        env_overrides: args.env_overrides.to_vec(),
+        interactive: args.interactive,
+        keep_bundle: args.keep_bundle,
+        ..umf_engine::RunOptions::default()
+    };
+
+    let result = umf_engine::run_image(&layout, args.reference, &options)?;
+    if let Some(path) = result.bundle_path {
+        eprintln!("bundle preserved at: {}", path.display());
+    }
+    Ok(result.exit_code.unwrap_or(1))
+}
+
+/// VM-target run: dispatch the requested backend with a `VmSpec`
+/// assembled from the CLI flags. Both `qemu` and `ch` (Cloud
+/// Hypervisor) are wired in; the trait abstraction in `umf-vmm`
+/// keeps the dispatch site free of backend-specific code beyond
+/// the constructor selection.
+fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunError> {
+    use umf_vmm::{
+        BootSource, ControlMode, DisplayMode, SerialMode, VmRuntime, VmSpec,
+        backends::{cloud_hypervisor::CloudHypervisorRuntime, qemu::QemuRuntime},
+    };
+
+    let mut port_forwards = Vec::with_capacity(args.port_forwards.len());
+    for spec in args.port_forwards {
+        port_forwards.push(parse_port_forward(spec)?);
+    }
+
+    let spec = VmSpec {
+        boot: BootSource::Disk {
+            path: disk.to_path_buf(),
+            firmware: args.firmware.map(Path::to_path_buf),
+        },
+        memory_mib: args.memory.unwrap_or(1024),
+        cpus: args.cpus.unwrap_or(2),
+        kvm: true,
+        display: if args.graphic {
+            DisplayMode::Window
+        } else {
+            DisplayMode::None
+        },
+        port_forwards,
+        control: ControlMode::Channel,
+        shares: Vec::new(),
+        serial: SerialMode::Inherit,
+    };
+
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(async move {
+        let runner: Box<dyn VmRuntime> = match backend {
+            "qemu" => Box::new(QemuRuntime::default()),
+            "ch" | "cloud-hypervisor" => Box::new(CloudHypervisorRuntime::default()),
+            other => return Err(CliRunError::UnknownVmmBackend(other.to_string())),
+        };
+        let mut vm = runner.create(&spec).await?;
+        runner.boot(&mut vm).await?;
+        info!(backend = %backend, "VM running — Ctrl-C to shut down");
+        // We don't install a signal handler in this PR; rely on the
+        // child receiving SIGINT via the foreground process group when
+        // the user Ctrl-Cs us. Signal-driven graceful shutdown via
+        // tokio::signal lands as a follow-up (the abstraction is ready;
+        // the wiring is just orthogonal to this scope).
+        let exit = runner.wait(&mut vm).await?;
+        Ok::<i32, CliRunError>(exit.unwrap_or(0))
+    })
+}
+
+/// Parse `host:guest` or `host:guest/proto` (proto in {tcp, udp},
+/// default tcp). Returns a `umf_vmm::PortForward`.
+fn parse_port_forward(spec: &str) -> Result<umf_vmm::PortForward, CliRunError> {
+    let (pair, tcp) = if let Some(stripped) = spec.strip_suffix("/tcp") {
+        (stripped, true)
+    } else if let Some(stripped) = spec.strip_suffix("/udp") {
+        (stripped, false)
+    } else {
+        (spec, true)
+    };
+    let (host_s, guest_s) = pair
+        .split_once(':')
+        .ok_or_else(|| CliRunError::BadPortForward {
+            spec: spec.to_string(),
+            reason: "expected `host:guest`".into(),
+        })?;
+    let host_port = host_s
+        .parse::<u16>()
+        .map_err(|e| CliRunError::BadPortForward {
+            spec: spec.to_string(),
+            reason: format!("host port: {e}"),
+        })?;
+    let guest_port = guest_s
+        .parse::<u16>()
+        .map_err(|e| CliRunError::BadPortForward {
+            spec: spec.to_string(),
+            reason: format!("guest port: {e}"),
+        })?;
+    Ok(umf_vmm::PortForward {
+        host_port,
+        guest_port,
+        tcp,
+    })
+}
+
+/// Reject non-container artifacts up front with a target-aware diagnostic.
+/// Container-shaped kinds (Container, KernelBuildEnv, and the lenient
+/// Unknown bucket) fall through to the engine.
+fn dispatch_runnable(reference: &str, kind: &umf_core::l0::L0Kind) -> Result<(), CliRunError> {
+    use umf_core::l0::{L0Kind, Payload};
+    match kind {
+        L0Kind::Container | L0Kind::KernelBuildEnv | L0Kind::Unknown(_) | L0Kind::Scratch => Ok(()),
+        L0Kind::Vm => Err(CliRunError::NotRunnableTarget {
+            reference: reference.to_string(),
+            kind: "VM".into(),
+        }),
+        L0Kind::Bootc => Err(CliRunError::NotRunnableTarget {
+            reference: reference.to_string(),
+            kind: "bootc".into(),
+        }),
+        L0Kind::Unikernel => Err(CliRunError::NotRunnableTarget {
+            reference: reference.to_string(),
+            kind: "unikernel".into(),
+        }),
+        L0Kind::Payload(p) => {
+            let kind_str = match p {
+                Payload::Kernel => "kernel",
+                Payload::Rootfs => "rootfs",
+                Payload::Bootloader => "bootloader",
+                Payload::Firmware => "firmware",
+            };
+            Err(CliRunError::NotRunnableComponent {
+                reference: reference.to_string(),
+                kind: kind_str.into(),
+            })
+        }
+    }
+}
