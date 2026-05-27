@@ -1,0 +1,19 @@
+---
+features:
+  - |
+    Bootable builds now support a **binary `ENTRYPOINT` as PID 1**. A VM
+    build (`FIRMWARE` present) whose `ENTRYPOINT` is a binary path — e.g.
+    ``ENTRYPOINT /myapp`` or the exec form ``ENTRYPOINT ["/usr/sbin/app",
+    "-flag"]`` — now boots the kernel straight into that binary as PID 1:
+    the builder adds ``init=<binary>`` to the kernel command line (args
+    passed after ``--``, which the kernel hands to init) and — as before —
+    generates no initramfs and installs no init system for binary
+    ENTRYPOINTs. This is the "appliance" shape: one program, no userland
+    init. (It is *not* a unikernel in the library-OS sense — it's a normal
+    Linux kernel running a single process.)
+upgrade:
+  - |
+    No action required, and no change to existing builds: init-system
+    ENTRYPOINTs (``systemd`` / ``openrc``) produce the exact same boot
+    entry as before. The ``init=`` command-line argument is added only for
+    binary-path / exec-form ENTRYPOINTs.

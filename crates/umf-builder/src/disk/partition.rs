@@ -183,6 +183,10 @@ pub(super) fn write_gpt(
 /// the initramfs alongside it (when supplied), and emit the systemd-boot
 /// `loader/loader.conf` + `loader/entries/umf.conf` so the firmware
 /// boots the staged kernel referencing the initrd.
+// A flat list of ESP-layout inputs (disk geometry + the three boot-entry
+// payloads). Grouping them into a struct would add indirection without
+// improving clarity for this single internal caller.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn populate_esp(
     disk_path: &Path,
     esp_start_bytes: u64,
@@ -191,6 +195,12 @@ pub(super) fn populate_esp(
     kernel: &KernelLayout,
     initrd: Option<(&[u8], &str)>,
     architecture: Architecture,
+    // Extra kernel-cmdline tokens appended verbatim to the boot entry's
+    // `options` line. Empty for init-system (VM) builds; for a unikernel
+    // (binary ENTRYPOINT) it carries ` init=<binary> [-- args]` so the
+    // kernel execs the binary as PID 1. Caller-built; see
+    // `super::unikernel_init_cmdline`.
+    extra_cmdline: &str,
 ) -> Result<(), DiskBuildError> {
     let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
     let mut view = PartitionView::new(file, esp_start_bytes, esp_size_bytes);
@@ -246,7 +256,7 @@ pub(super) fn populate_esp(
         let mut entry = entries_dir.create_file(LOADER_ENTRY_NAME)?;
         let entry_body = format!(
             "title UMF\nversion {release}\nlinux /{vmlinuz}\n{initrd_line}options \
-             root=/dev/vda2 rootfstype=squashfs ro console=ttyS0,115200n8\n",
+             root=/dev/vda2 rootfstype=squashfs ro console=ttyS0,115200n8{extra_cmdline}\n",
             release = kernel.release,
             vmlinuz = vmlinuz_name,
         );
