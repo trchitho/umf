@@ -1,0 +1,26 @@
+# Reference recipe for the erofs-vs-overlayfs A/B benchmark.
+#
+# debian:bookworm-slim was chosen because:
+# - Smallish base (~30 MB compressed, ~80 MB unpacked, ~30k files) —
+#   tractable for repeated builds in a CI/dev cycle.
+# - Real-world distro shape (multi-layer, lots of small files) —
+#   exercises the inode-pressure axis that erofs is supposed to mitigate.
+# - Reliable upstream availability.
+#
+# What the benchmark actually measures is base-image *bundle prep* —
+# unpacking ~30k files into a directory tree vs. mounting cached erofs
+# images. That cost is paid once per build before any RUN step, so the
+# RUN steps only need to be representative file-touching work over the
+# base tree. They are deliberately:
+#   - offline: RUN executes in an isolated network namespace today, so no
+#     apt-get/curl; we walk and snapshot the base instead.
+#   - rooted at / : RUN's cwd defaults to /, and writes go to existing
+#     parents (no WORKDIR — it sets the cwd without creating the dir).
+
+FROM debian:bookworm-slim
+RUN find /usr -xdev -type f | wc -l > /usr-file-count
+ADD config.toml /etc/bench-config.toml
+RUN cp -a /etc /etc-snapshot && ls /etc-snapshot | wc -l > /etc-entry-count
+ENV LANG=C.UTF-8
+LABEL org.imagilux.umf.author="erofs-bench"
+ENTRYPOINT ["/bin/sh"]

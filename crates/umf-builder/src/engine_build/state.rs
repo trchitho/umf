@@ -91,11 +91,16 @@ impl BuildState {
     }
 
     /// Compute the list of lower directories for the next overlay.
-    /// Top → bottom; previous uppers (newest first), then the bundle's
-    /// own rootfs at the bottom.
-    pub(crate) fn lower_stack<'a>(&'a self, bundle_rootfs: &'a Path) -> Vec<&'a Path> {
+    /// Top → bottom; previous uppers (newest first), then the base
+    /// image's lower stack (`base_lowers`, already newest → oldest).
+    ///
+    /// `base_lowers` is what the bundle exposes for the FROM image —
+    /// either the single merged rootfs directory or, under the erofs
+    /// strategy, one mountpoint per base layer (see
+    /// [`umf_engine::bundle::Bundle::base_lowers`]).
+    pub(crate) fn lower_stack<'a>(&'a self, base_lowers: &[&'a Path]) -> Vec<&'a Path> {
         let mut lowers: Vec<&Path> = self.upper_guards.iter().rev().map(|u| u.path()).collect();
-        lowers.push(bundle_rootfs);
+        lowers.extend_from_slice(base_lowers);
         lowers
     }
 

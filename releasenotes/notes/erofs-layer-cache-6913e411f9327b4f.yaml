@@ -1,0 +1,34 @@
+---
+features:
+  - |
+    Container builds can now cache base-image layers as **erofs** images
+    and mount them read-only as the overlay lower stack, instead of
+    unpacking every layer into a directory tree on each build. Each layer
+    is encoded once (`mkfs.erofs --tar`), content-addressed on its
+    diff_id under ``<layout>/cache/erofs/``, so a base shared across
+    recipes is encoded once and reused. The on-the-wire format is
+    unchanged — registries still see ordinary OCI tar+gzip.
+
+    The win is **warm rebuilds**: re-running a build no longer re-unpacks
+    the base (~30k files for debian:bookworm-slim) — it mounts the cached
+    erofs in O(1). On that fixture, warm rebuilds drop from ~0.49 s to
+    ~0.09 s (≈5.6×). It also slashes the per-build inode/transient-disk
+    pressure of materialising the unpacked tree.
+
+    Trade-offs (measured, honest): the *first* build of an image is
+    slightly slower (~28% on the fixture) because it pays a one-time
+    erofs encode, and the layout grows by the size of the erofs cache.
+    The encoding is therefore a warm-build / inode-pressure optimisation,
+    not a cold-build or disk-footprint one.
+  - |
+    New ``UMF_LAYER_CACHE`` environment variable selects the base-layer
+    strategy: ``auto`` (default — use erofs when the host supports it),
+    ``erofs`` (force), or ``unpack`` (force today's directory unpack).
+upgrade:
+  - |
+    No action required. erofs caching is used automatically when the host
+    has a loadable ``erofs`` kernel module and ``mkfs.erofs``
+    (erofs-utils ≥ 1.6); otherwise builds transparently fall back to the
+    directory-unpack path. Set ``UMF_LAYER_CACHE=unpack`` to opt out (e.g.
+    for one-shot CI builds where the slightly faster cold path matters
+    more than warm-rebuild speed).

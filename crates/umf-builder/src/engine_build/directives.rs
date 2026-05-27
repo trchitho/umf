@@ -16,7 +16,7 @@ use umf_core::ast::{
     Hostname, Label, Locale, Run, RunCommand, Shell, ShellKind, Timezone, User, Workdir,
 };
 use umf_engine::backends::LibcontainerRuntime;
-use umf_engine::bundle::{Bundle, BundleOptions};
+use umf_engine::bundle::{Bundle, BundleOptions, LayerStrategy};
 use umf_engine::overlay::{Overlay, PersistedUpper};
 use umf_engine::runtime::{ContainerRuntime, RunSpec};
 use umf_oci::registry::ImageLayout;
@@ -251,10 +251,22 @@ fn apply_run(
         return Ok(());
     }
 
-    // Set up the overlay (stacked lowers = previous uppers + base rootfs)
-    // and redirect the bundle's spec at the overlay's merged path.
-    let bundle_rootfs = bundle.rootfs().to_path_buf();
-    let lowers = state.lower_stack(&bundle_rootfs);
+    // Set up the overlay (stacked lowers = previous uppers + the base
+    // image's lower stack) and redirect the bundle's spec at the
+    // overlay's merged path. The base lowers are copied to owned PathBufs
+    // so the immutable borrow of `bundle` ends before `set_root_path`
+    // needs `&mut bundle`. The merge strategy yields one rootfs dir; the
+    // erofs strategy yields one mountpoint per base layer.
+    let base_lowers: Vec<std::path::PathBuf> = bundle
+        .base_lowers()
+        .iter()
+        .map(|p| p.to_path_buf())
+        .collect();
+    let base_refs: Vec<&Path> = base_lowers
+        .iter()
+        .map(std::path::PathBuf::as_path)
+        .collect();
+    let lowers = state.lower_stack(&base_refs);
     let overlay = Overlay::mount(&lowers)?;
     bundle.set_root_path(overlay.merged())?;
 
@@ -439,6 +451,9 @@ fn apply_add_from_stage(
         rootless: false,
         host_uid: 0,
         host_gid: 0,
+        // Cross-stage ADD reads files straight out of `rootfs()`, so it
+        // needs the merged tree — not the erofs lower stack.
+        layer_strategy: LayerStrategy::Merge,
     };
     let producer_bundle = Bundle::from_image(layout, producer_ref, &bundle_opts)?;
 

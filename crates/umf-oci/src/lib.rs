@@ -21,6 +21,11 @@
 //! - [`staging`] — temporary directory that accumulates filesystem content
 //!   across a build (rootfs unpack, kernel install, RUN-step diffs, …)
 //!   before it gets packed into a layer or written into a disk image.
+//! - [`erofs`] — encode a cached lower layer as an erofs image in the
+//!   layout's `cache/erofs/` sidecar, content-addressed on diff_id. The
+//!   engine mounts these as overlayfs lowers instead of unpacking
+//!   directories (issue #95). Optional acceleration with a graceful
+//!   unpack fallback when `mkfs.erofs` is absent.
 //! - [`test_registry`] (feature `test-server`) — in-process OCI
 //!   distribution v2 server used by round-trip tests. Replaces the
 //!   `registry:2` container the build-time tests used to spin up via
@@ -28,6 +33,7 @@
 //!   container runtime needed.
 
 pub mod archive;
+pub mod erofs;
 pub mod image;
 pub mod registry;
 pub mod staging;

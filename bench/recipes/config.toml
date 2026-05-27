@@ -1,0 +1,5 @@
+# Stand-in config consumed by the recipe's ADD line. Content
+# doesn't matter — the file exists so the ADD step has something
+# real to copy.
+[bench]
+purpose = "harness"

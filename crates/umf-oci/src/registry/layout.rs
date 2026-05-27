@@ -42,6 +42,12 @@ const OCI_LAYOUT_FILE: &str = "oci-layout";
 const INDEX_JSON_FILE: &str = "index.json";
 const BLOBS_DIR: &str = "blobs";
 const SHA256_ALGO: &str = "sha256";
+/// Non-spec sidecar cache for erofs-encoded lower layers (issue #95).
+/// Lives outside `blobs/` so OCI-layout consumers (skopeo, crane) ignore
+/// it and `prune_blobs` (which only walks `blobs/sha256/`) never touches
+/// it. Content-addressed on each layer's diff_id.
+const CACHE_DIR: &str = "cache";
+const EROFS_CACHE_DIR: &str = "erofs";
 
 /// Required content of the `oci-layout` marker file at the layout root.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -75,6 +81,7 @@ impl ImageLayout {
     pub fn init(root: impl AsRef<Path>) -> Result<Self, RegistryError> {
         let root = root.as_ref().to_path_buf();
         fs::create_dir_all(root.join(BLOBS_DIR).join(SHA256_ALGO))?;
+        fs::create_dir_all(root.join(CACHE_DIR).join(EROFS_CACHE_DIR))?;
 
         let marker_path = root.join(OCI_LAYOUT_FILE);
         if !marker_path.exists() {
@@ -129,6 +136,27 @@ impl ImageLayout {
             )));
         }
         Ok(self.root.join(BLOBS_DIR).join(algo).join(hex))
+    }
+
+    /// Filesystem path to the erofs-encoded form of the layer whose
+    /// uncompressed-tar digest (OCI `diff_id`) is `diff_id`. The file may
+    /// or may not exist; [`crate::erofs::ensure_layer_erofs`] produces it.
+    ///
+    /// Content-addressed on the diff_id, so a base layer shared across
+    /// images resolves to one erofs file (cross-image dedup). `diff_id`
+    /// must be in spec form `sha256:hex`.
+    pub fn erofs_cache_path(&self, diff_id: &str) -> Result<PathBuf, RegistryError> {
+        let (algo, hex) = split_digest(diff_id)?;
+        if algo != SHA256_ALGO {
+            return Err(RegistryError::MalformedDigest(format!(
+                "unsupported digest algorithm {algo:?}"
+            )));
+        }
+        Ok(self
+            .root
+            .join(CACHE_DIR)
+            .join(EROFS_CACHE_DIR)
+            .join(format!("{hex}.erofs")))
     }
 
     /// Whether the layout contains a blob with `digest`.

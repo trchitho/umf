@@ -41,4 +41,10 @@ pub enum RegistryError {
     /// A digest was not in the `algo:hex` form required by the spec.
     #[error("malformed digest: {0}")]
     MalformedDigest(String),
+
+    /// `mkfs.erofs` failed to encode a layer into an erofs image. The
+    /// caller is expected to fall back to the unpack path on this error
+    /// (erofs is an optional acceleration; see [`crate::erofs`]).
+    #[error("erofs encode: {0}")]
+    Erofs(String),
 }

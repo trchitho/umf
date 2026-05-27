@@ -34,6 +34,9 @@
 //!   actual execution.
 //! - [`overlay`] — kernel overlayfs setup so RUN-step writes land in a
 //!   captured upper-dir the caller can package as a layer.
+//! - [`erofs`] — mount erofs-encoded base layers (produced by
+//!   [`umf_oci::erofs`]) read-only as overlayfs lowers, instead of
+//!   unpacking every layer into a directory tree per build (issue #95).
 //! - [`run`] — user-facing "run a pre-built image" entrypoint that powers
 //!   `umf run <ref>`. Translates an image's ENTRYPOINT + CMD into a
 //!   runtime spec (with caller overrides on top) and drives libcontainer
@@ -44,6 +47,7 @@
 pub mod backends;
 pub mod bundle;
 mod env;
+pub mod erofs;
 pub mod error;
 pub mod hooks;
 pub mod overlay;

@@ -1,0 +1,18 @@
+{
+  "sha": "017279c",
+  "branch": "experiment/erofs-cache",
+  "timestamp": "2026-05-27T10:48:04Z",
+  "layer_cache": "unpack",
+  "host": {
+    "kernel": "6.17.0-19-generic",
+    "arch": "x86_64"
+  },
+  "recipe": "bench/recipes/multi-layer.umf",
+  "metrics": {
+    "cold_wall_time_seconds": 0.502913,
+    "warm_wall_time_seconds": 0.493308,
+    "layout_bytes_after_cold": 239407646,
+    "layout_bytes_after_warm": 239409897,
+    "layer_count": 4
+  }
+}

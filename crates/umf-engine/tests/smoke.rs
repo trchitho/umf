@@ -21,7 +21,7 @@
 
 use tempfile::TempDir;
 use umf_engine::backends::LibcontainerRuntime;
-use umf_engine::bundle::{Bundle, BundleOptions};
+use umf_engine::bundle::{Bundle, BundleOptions, LayerStrategy};
 use umf_engine::overlay::Overlay;
 use umf_engine::runtime::{ContainerRuntime, RunSpec};
 use umf_oci::registry::{ImageLayout, Reference, RegistryAuth, RegistryClient};
@@ -72,6 +72,9 @@ async fn alpine_echo_lands_in_upper_dir() {
         rootless: false,
         host_uid: 0,
         host_gid: 0,
+        // This test overlays directly on bundle.rootfs(), so it needs the
+        // merged tree (the erofs path leaves rootfs empty).
+        layer_strategy: LayerStrategy::Merge,
     };
     let mut bundle = Bundle::from_image(&layout, ref_name, &opts).expect("bundle prep");
 

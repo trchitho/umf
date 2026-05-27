@@ -43,10 +43,27 @@ use oci_spec::runtime::{
 };
 use serde::Deserialize;
 use tempfile::TempDir;
-use tracing::debug;
+use tracing::{debug, warn};
 use umf_oci::registry::ImageLayout;
 
+use crate::erofs::MountedErofsLayers;
 use crate::error::EngineError;
+
+/// How the base image's layers are materialised into the read-only lower
+/// stack that the build overlays on top of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayerStrategy {
+    /// Unpack every layer (merged, with OCI whiteouts applied) into a
+    /// single `rootfs/` directory. The lower stack is that one directory.
+    /// Used by `umf run` and as the erofs fallback.
+    #[default]
+    Merge,
+    /// Encode each layer as a content-addressed erofs image (cached in
+    /// the layout) and mount them read-only as a stacked lower set —
+    /// skips the per-build unpack (issue #95). Silently falls back to
+    /// [`Self::Merge`] when the host can't encode/mount erofs.
+    Erofs,
+}
 
 /// Per-bundle options the caller can override.
 #[derive(Debug, Clone)]
@@ -61,6 +78,10 @@ pub struct BundleOptions {
     pub host_uid: u32,
     /// Host gid to map to container gid 0 (rootless only).
     pub host_gid: u32,
+    /// How to materialise the base image's lower layers. Defaults to
+    /// [`LayerStrategy::Merge`] (today's unpack behaviour). The builder
+    /// requests [`LayerStrategy::Erofs`] when the host supports it.
+    pub layer_strategy: LayerStrategy,
 }
 
 impl Default for BundleOptions {
@@ -74,6 +95,7 @@ impl Default for BundleOptions {
             rootless: uid != 0,
             host_uid: uid,
             host_gid: gid,
+            layer_strategy: LayerStrategy::default(),
         }
     }
 }
@@ -100,6 +122,16 @@ pub struct Bundle {
     image_entrypoint: Vec<String>,
     /// The image-config's `Cmd` field. Same rationale as `image_entrypoint`.
     image_cmd: Vec<String>,
+    /// The base image's read-only lower stack, **top → bottom** (newest
+    /// layer first). For [`LayerStrategy::Merge`] this is the single
+    /// merged `rootfs` directory; for [`LayerStrategy::Erofs`] it's the
+    /// per-layer erofs mountpoints. The builder feeds this to its
+    /// overlay (see `umf-builder`'s `lower_stack`).
+    base_lowers: Vec<PathBuf>,
+    /// Drop guard for any mounted erofs layers. `None` under
+    /// [`LayerStrategy::Merge`]. Held so the mountpoints in `base_lowers`
+    /// stay live for the bundle's lifetime and are unmounted on drop.
+    _erofs: Option<MountedErofsLayers>,
 }
 
 impl Bundle {
@@ -186,22 +218,31 @@ impl Bundle {
         let rootfs = path.join("rootfs");
         fs::create_dir_all(&rootfs)?;
 
-        // Unpack each layer in manifest order. The manifest order is the
-        // diff_id order (oldest base layer first).
-        for descriptor in &manifest.layers {
-            if !is_supported_layer_media_type(&descriptor.media_type) {
-                return Err(EngineError::UnsupportedLayerMediaType(
-                    descriptor.media_type.clone(),
-                ));
+        // Materialise the base image's lower stack per the requested
+        // strategy. Erofs is an optional acceleration — any failure (or an
+        // unsupported host) falls back to the merged unpack so the build
+        // always succeeds.
+        let want_erofs = options.layer_strategy == LayerStrategy::Erofs
+            && !manifest.layers.is_empty()
+            && umf_oci::erofs::encoder_available()
+            && crate::erofs::mount_available();
+
+        let (base_lowers, erofs_guard): (Vec<PathBuf>, Option<MountedErofsLayers>) = if want_erofs {
+            match Self::mount_erofs_lowers(layout, &manifest, &image_config) {
+                Ok((lowers, mounted)) => {
+                    debug!(layers = lowers.len(), "bundle base lowers via erofs");
+                    (lowers, Some(mounted))
+                }
+                Err(e) => {
+                    warn!(error = %e, "erofs lower setup failed; falling back to unpack");
+                    unpack_layers_into(layout, &manifest, &rootfs)?;
+                    (vec![rootfs.clone()], None)
+                }
             }
-            let blob = layout.read_blob(&descriptor.digest)?;
-            unpack_layer_into(&blob, &rootfs)?;
-            debug!(
-                "unpacked layer {} ({} bytes) into bundle rootfs",
-                descriptor.digest,
-                blob.len(),
-            );
-        }
+        } else {
+            unpack_layers_into(layout, &manifest, &rootfs)?;
+            (vec![rootfs.clone()], None)
+        };
 
         // Build the runtime spec.
         let spec = build_runtime_spec(&rootfs, &image_config, options)?;
@@ -218,7 +259,43 @@ impl Bundle {
             spec,
             image_entrypoint: image_config.config.entrypoint.clone(),
             image_cmd: image_config.config.cmd.clone(),
+            base_lowers,
+            _erofs: erofs_guard,
         })
+    }
+
+    /// Encode every base layer to erofs (idempotent, cached) and mount
+    /// the images read-only as a stacked lower set, **top → bottom**
+    /// (newest layer first — the order overlayfs expects).
+    ///
+    /// Returns the mountpoint paths plus the [`MountedErofsLayers`] drop
+    /// guard that owns them.
+    fn mount_erofs_lowers(
+        layout: &ImageLayout,
+        manifest: &OciImageManifest,
+        image_config: &ImageConfigDoc,
+    ) -> Result<(Vec<PathBuf>, MountedErofsLayers), EngineError> {
+        // Encode in manifest (oldest → newest) order, validating media
+        // types as we go (erofs --gzip expects a gzipped tar layer).
+        let mut erofs_paths = Vec::with_capacity(manifest.layers.len());
+        for (descriptor, diff_id) in manifest.layers.iter().zip(&image_config.rootfs.diff_ids) {
+            if !is_supported_layer_media_type(&descriptor.media_type) {
+                return Err(EngineError::UnsupportedLayerMediaType(
+                    descriptor.media_type.clone(),
+                ));
+            }
+            let p = umf_oci::erofs::ensure_layer_erofs(layout, &descriptor.digest, diff_id)?;
+            erofs_paths.push(p);
+        }
+        // Overlay lowers are top → bottom = newest → oldest.
+        erofs_paths.reverse();
+        let mounted = MountedErofsLayers::mount(&erofs_paths)?;
+        let lowers = mounted
+            .mountpoints()
+            .iter()
+            .map(|p| p.to_path_buf())
+            .collect();
+        Ok((lowers, mounted))
     }
 
     /// The image-config's `Entrypoint` field as parsed from the manifest's
@@ -259,9 +336,22 @@ impl Bundle {
     }
 
     /// Absolute path to the bundle's rootfs directory.
+    ///
+    /// Under [`LayerStrategy::Erofs`] this directory is empty — the base
+    /// image lives in the erofs lowers ([`Self::base_lowers`]) instead.
     #[must_use]
     pub fn rootfs(&self) -> &Path {
         &self.rootfs
+    }
+
+    /// The base image's read-only lower stack, **top → bottom** (newest
+    /// layer first). Either the single merged `rootfs` directory
+    /// ([`LayerStrategy::Merge`]) or the per-layer erofs mountpoints
+    /// ([`LayerStrategy::Erofs`]). Callers stack their own RUN/ADD
+    /// upper-dirs on top of these to form the overlay lower list.
+    #[must_use]
+    pub fn base_lowers(&self) -> Vec<&Path> {
+        self.base_lowers.iter().map(PathBuf::as_path).collect()
     }
 
     /// The current runtime spec (in-memory, may not match `config.json`
@@ -327,6 +417,32 @@ fn is_supported_layer_media_type(media_type: &str) -> bool {
         oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE
             | "application/vnd.docker.image.rootfs.diff.tar.gzip"
     )
+}
+
+/// Unpack every layer of `manifest` into `dst` in manifest order
+/// (oldest base layer first), applying OCI whiteouts so the merged tree
+/// matches what a runtime would see. This is the [`LayerStrategy::Merge`]
+/// path (and the erofs fallback).
+fn unpack_layers_into(
+    layout: &ImageLayout,
+    manifest: &OciImageManifest,
+    dst: &Path,
+) -> Result<(), EngineError> {
+    for descriptor in &manifest.layers {
+        if !is_supported_layer_media_type(&descriptor.media_type) {
+            return Err(EngineError::UnsupportedLayerMediaType(
+                descriptor.media_type.clone(),
+            ));
+        }
+        let blob = layout.read_blob(&descriptor.digest)?;
+        unpack_layer_into(&blob, dst)?;
+        debug!(
+            "unpacked layer {} ({} bytes) into bundle rootfs",
+            descriptor.digest,
+            blob.len(),
+        );
+    }
+    Ok(())
 }
 
 /// Unpack `blob` (a gzipped tar) into `dst`, applying OCI whiteouts.

@@ -52,7 +52,7 @@ use thiserror::Error;
 use tracing::info;
 use umf_core::ast::{Ast, Directive, FromSource};
 use umf_engine::backends::LibcontainerRuntime;
-use umf_engine::bundle::{Bundle, BundleOptions};
+use umf_engine::bundle::{Bundle, BundleOptions, LayerStrategy};
 use umf_engine::error::EngineError;
 use umf_oci::image::emit_image;
 use umf_oci::registry::ImageLayout;
@@ -79,6 +79,28 @@ use units::materialise_pending_units;
 // Public re-exports — preserve the `umf_builder::engine_build::*` API
 // surface after splitting definitions into submodules.
 pub use secrets::{SecretInput, SecretSource};
+
+/// Pick the base-layer materialisation strategy from `UMF_LAYER_CACHE`
+/// (`auto` | `erofs` | `unpack`), mirroring the `UMF_OVERLAY_BACKEND`
+/// convention. `auto` (default) and `erofs` request the erofs lower
+/// cache — the bundle still falls back to unpack when the host can't
+/// encode/mount erofs. `unpack` forces today's merge behaviour (and is
+/// how the bench harness measures the overlayfs baseline). An
+/// unrecognised value warns and falls through to `auto`.
+fn layer_strategy_from_env() -> LayerStrategy {
+    match std::env::var("UMF_LAYER_CACHE").as_deref().map(str::trim) {
+        Ok("unpack") => LayerStrategy::Merge,
+        Ok("erofs" | "auto") | Err(_) => LayerStrategy::Erofs,
+        Ok("") => LayerStrategy::Erofs,
+        Ok(other) => {
+            tracing::warn!(
+                value = other,
+                "ignoring unknown UMF_LAYER_CACHE value; using auto (erofs when available)"
+            );
+            LayerStrategy::Erofs
+        }
+    }
+}
 
 // ── Public API ──────────────────────────────────────────────────────────────
 
@@ -443,6 +465,7 @@ async fn build_one_stage(
         rootless: false,
         host_uid: 0,
         host_gid: 0,
+        layer_strategy: layer_strategy_from_env(),
     };
     let mut bundle = Bundle::from_image(layout, &canonical_from, &bundle_opts)?;
 
