@@ -1,19 +1,25 @@
 # UMF — Universal Machine Format
 
-## Overview
-
-UMF is a declarative DSL that uses OCI image mechanics to produce bootable artifacts — from full VM disk images to unikernel payloads — through a Dockerfile-familiar syntax. The build pipeline leverages the same container/layer model (ephemeral execution environments, filesystem diffs, content-addressable layers) but extends it with VM-specific directives for firmware, bootloaders, and init systems, and reuses `FROM` polymorphically as the source of the kernel artifact in bootable builds.
+UMF is a declarative DSL that uses OCI image mechanics to produce **bootable** artifacts — from full VM disk images to unikernel payloads — through a Dockerfile-familiar syntax. It reuses the container/layer model (ephemeral execution environments, filesystem diffs, content-addressable layers) and extends it with directives for firmware, bootloaders, and init systems, treating `FROM` polymorphically as the kernel source in bootable builds. The target — VM, bootc, unikernel, or plain OCI container — is **inferred** from the directives, never declared.
 
 ## Core principles
 
-- **One DSL, multiple targets**: the same directive set can produce VM images, bootc images, unikernel payloads, and standard OCI container images.
+- **One DSL, multiple targets**: the same directive set produces VM images, bootc images, unikernel payloads, and standard OCI container images.
 - **OCI-native distribution**: all artifacts — including intermediate components like pre-built kernels — are OCI images stored in standard registries.
 - **Sovereignty-first**: every artifact can be built from source with zero network dependencies. Registries and caches accelerate but are never required.
-- **Composable supply chain**: individual components (kernels, bootloaders, rootfs) are independently versioned OCI artifacts that the builder resolves through a uniform pull-or-build pipeline.
+- **Composable supply chain**: individual components (kernels, bootloaders, rootfs) are independently versioned OCI artifacts the builder resolves through a uniform pull-or-build pipeline.
 
+## Reference implementation
 
-## Directives listing and compatibility
+The `umf` CLI (**v1.1.0**) is a single Rust binary that builds and runs these artifacts. The container target is feature-complete — build, run, registry push/pull, and OCI archive import/export, all **in-process** (no `docker` / `podman` daemon); the VM target emits bootable disk images and boots them via QEMU or Cloud Hypervisor. The tool is daemonless and OCI-native end to end. Start at the [Quickstart](quickstart.md), or see the [CLI Reference](cli.md) and [Architecture](architecture.md).
 
-- For which directives apply to which target, see [Compatibility](compatibility.md).
-- For the full directive reference, build order, and artifact resolution rules, see the [Specification](specification.md).
-- For end-to-end workflows examples (building a base kernel, rootfs, composing a VM), see [Examples](examples.md).
+The spec versions independently from the binary: these normative pages describe the DSL (currently v0.3.1); the implementation is tagged and released on its own cadence.
+
+## Find your way around
+
+- [Quickstart](quickstart.md) — install the CLI and build + run your first artifact.
+- [Specification](specification.md) — the normative directive reference, build order, and artifact resolution rules.
+- [Compatibility](compatibility.md) — which directives apply to which target.
+- [Examples](examples.md) — end-to-end workflows: building a base kernel, a curated rootfs, composing a VM, air-gapped operation.
+- [CLI Reference](cli.md) — every `umf` command and flag.
+- [Architecture](architecture.md) — how the reference implementation fits together.

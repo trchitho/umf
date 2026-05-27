@@ -5,21 +5,16 @@ Dockerfile-inspired DSL that uses OCI image mechanics (layered, content-addressa
 This repository hosts two things, tightly coupled:
 
 1. The **UMF specification** — normative source under `docs/`, published via MkDocs Material at <https://umf.imagilux.org/>.
-2. The **UMF reference implementation** — Rust Cargo workspace: the `umf` CLI at the root (`src/main.rs`) and three library crates under `crates/` (`umf-core`, `umf-parser`, `umf-builder`).
+2. The **UMF reference implementation** — Rust Cargo workspace: the `umf` CLI at the root (`src/main.rs`) and the library crates under `crates/` (`umf-core`, `umf-parser`, `umf-oci`, `umf-engine`, `umf-vmm`, `umf-builder`).
 
-The spec is normative; the implementation is canonical. Both live in the same git history so that spec changes and the implementation that matches them ship together.
+The spec is normative; the implementation is canonical. Both live in the same git history so that spec changes and the implementation that matches them ship together. They version independently: the spec is at v0.3.1, the binary at v1.1.0.
 
-- **Status**: spec v0.3 (draft); reference implementation under active development.
+- **Status**: spec v0.3.1 (draft); reference implementation v1.1.0 — container target feature-complete (build / run / registry / OCI archives, all in-process); VM target emits and boots bootable disk images; bootc and unikernel targets in progress.
 - **Author**: Gaël THEROND / Imagilux
 
 ## Naming
 
-UMF — *Universal* Machine Format. Matches the repo directory name `umf/` and is the canonical name throughout the spec. The label namespace is `org.imagilux.umf.*` — Imagilux is the operational entity that owns the spec and reference artifacts.
-
-**Historical notes**:
-
-- The project was originally framed as VMF (*Virtual* Machine Format) before the broader "Universal" framing took over. References to VMF or `org.vmf.*` predate the rename and should be migrated wherever encountered (old discussions, external mentions, downstream tooling).
-- The label namespace was briefly `org.umf.*` (unscoped) before settling on `org.imagilux.umf.*` once the operational org was confirmed (Bitswalk is the holding parent; Imagilux is the operational entity for product work). Migrate any `org.umf.*` reference encountered to `org.imagilux.umf.*`.
+UMF — *Universal* Machine Format. Matches the repo directory name `umf/` and is the canonical name throughout the spec. The label namespace is `org.imagilux.umf.*` — Imagilux is the operational entity that owns the spec and reference artifacts. Migrate any legacy `org.umf.*` (unscoped) or `org.vmf.*` / VMF reference encountered to `org.imagilux.umf.*` / UMF.
 
 ## Design pillars
 
@@ -31,7 +26,7 @@ UMF — *Universal* Machine Format. Matches the repo directory name `umf/` and i
 ## Build order (strict, boot-driven — not author-driven)
 
 ```
-L0  FIRMWARE + BOOTLOADER     boot partition (GPT/ESP)
+L0  FIRMWARE + BOOTLOADER     boot partition (GPT/ESP, UEFI-only)
 L1  ROOTFS                    distro-specific base userland on root partition
 L2  kernel install from FROM  FROM artifact (kernel OCI image) supplies vmlinuz + modules, installed onto L1
 L3  initramfs (implicit)      generated when ENTRYPOINT is systemd/openrc; skipped for binary-path ENTRYPOINT (unikernel)
@@ -68,32 +63,30 @@ These are intentionally Docker-shaped — reach for Docker intuition first.
 - **Cross-architecture**: `--platform=linux/<arch>` runtime flag (Buildx convention), not a DSL directive. Drives FROM / BOOTLOADER resolution (the kernel artifact pulled via FROM must match the target arch); `binfmt_misc` + qemu-user-static handle RUN steps in container mode.
 - **Build secrets**: `RUN --mount=type=secret,id=<id>,target=<path> ...` for sensitive material (Secure Boot signing keys, pull credentials, etc.). Never via ARG. Secret is scoped to a single RUN, never enters a layer, never contaminates the cache key.
 
-## Resolved design decisions
+## Reference implementation (v1.1.0)
 
-The spec's original "Open Questions" section was resolved and removed from the spec — resolutions below are authoritative. They don't alter any directive's semantics. (The v0.1 → v0.2 bump was driven separately by the addition of the L0 Introspection section.) Future spec revisions should not re-introduce these as open.
+The `umf` CLI is daemonless and OCI-native end to end. Subcommands, grouped:
 
-- **No DISK directive.** Builds emit sparse images; runtime tooling handles disk-side shaping. No build-time size declaration, no LABEL hint either.
-- **No PARTITION directive.** Flat ROOTFS for the system, additional volumes mounted at runtime for data. LVM and similar are intentionally out of scope — operators who need them get them via runtime provisioning, not the DSL.
-- **Multi-stage builds**: Docker model verbatim (`FROM ... AS <name>` + `ADD --from=<name>`).
-- **Cross-architecture**: runtime `--platform` flag, not a directive.
-- **Cloud-init / Ignition**: no directive. Documented pattern using existing primitives — `ADD ./user-data /var/lib/cloud/seed/nocloud/user-data` + `ENABLE cloud-init.service`. Same shape for ignition. DSL stays agnostic of first-boot tooling.
-- **Secure Boot key delivery**: BuildKit-style mounted secrets (see "Adopted Docker conventions" above). Documentation must cover both the sovereign air-gapped flow (operator-supplied local file) and the CI flow (secret manager mount).
-- **UEFI-only.** BIOS / MBR is dropped. `FIRMWARE` accepts `uefi` and `uefi-secure` only; the boot partition is always GPT/ESP. Future spec revisions should not re-introduce a `bios` value.
-- **FROM is polymorphic and structurally introspected.** Legal directive set, RUN execution environment, and the semantic role of FROM (base image vs kernel artifact) all derive from the FROM artifact's `org.imagilux.umf.type` label plus the companion directives (notably `FIRMWARE` for VM intent) — not from a per-directive exclusion table. This makes UMF recursive: a kernel build's build env is itself a UMF container artifact, the same rules apply at every level. Future spec revisions should not re-introduce hard-coded FROM exclusion lists, and should not re-introduce per-directive mode toggles.
-- **No KERNEL directive.** The kernel is sourced from `FROM` in bootable builds — when `FIRMWARE` is present, FROM must resolve to a kernel artifact (`org.imagilux.umf.type=kernel`) and its `boot/vmlinuz-*` + `lib/modules/*` payload is installed at L2. Kernel production is an ordinary container build that writes those binaries and labels itself accordingly. The two-mode KERNEL (producer/consumer) from earlier drafts was removed in v0.3 because FROM polymorphism covers both cases with simpler, single-sourced rules. Future spec revisions should not re-introduce a KERNEL directive or per-directive mode selection.
-- **No INITRD directive.** The initramfs is generated implicitly at L3 from `ENTRYPOINT` + ROOTFS context: init-system ENTRYPOINTs (`systemd`, `openrc`) trigger generation; binary-path ENTRYPOINTs (unikernel shape) skip it; the builder picks the generator (dracut, mkinitramfs, mkinitfs, …) based on the rootfs distribution. INITRD was removed in v0.3 because the directive carried no information the builder couldn't derive from ENTRYPOINT + ROOTFS. Future spec revisions should not re-introduce a standalone INITRD directive.
-- **ENTRYPOINT is polymorphic.** Values are interpreted by shape: bare keyword (`systemd` / `openrc` / `none`) selects an init system mode; a leading-`/` path (or exec form `["...", ...]`) means direct binary execution as PID 1. The leading-`/` rule disambiguates paths from keywords without escape syntax. Combined with `FIRMWARE`, this also discriminates VM (FIRMWARE + init keyword), unikernel (FIRMWARE + path), and container (no FIRMWARE + path or none). Future spec revisions should not re-introduce a `binary` keyword or other special-string forms — the bare leading-`/` convention is the contract.
-- **Kernel builds are ordinary container builds.** A kernel artifact is produced by a container build that writes `boot/vmlinuz-<release>` + `lib/modules/<release>/` and labels itself `org.imagilux.umf.type=kernel`. The build typically `FROM`s a published `kernel-build-env` (which carries gcc/make/the kernel's required libs), but `FROM scratch` with inline toolchain steps is equally valid. There is no special build mode — the kernel is just one more binary that a container build emits. The env is published, signable, swappable — the LLVM/clang/Rust-in-kernel escape hatch is "publish a different env and `FROM` it", no new directives. Future spec revisions should not introduce builder-supplied implicit toolchains.
+- **Authoring / build**: `parse`, `build` — target inferred (`FIRMWARE` ⇒ VM disk image via `--disk-out`, else container OCI image via `--tag`; `--push`, `--secret`, `--metrics`).
+- **Run**: `run` — container via linked-in libcontainer (`-i`, `-e`, `--entrypoint`, CMD override); VM via `--vmm=qemu|ch --disk <img>`.
+- **Layout / distribution**: `images` (list / `--remove` / `--prune` — `rmi` was folded in here), `push`, `pull`, `save`, `load` (OCI Image Layout archives, skopeo/`docker save`-compatible).
+- **Introspection / ops**: `inspect`, `ps` (process registry under `$XDG_STATE_HOME/umf/processes/`), `doctor` (host-runtime check).
+- **Dev tooling**: `debug build` (directive-by-directive step-through), `bench` (cold + N warm, cache-determinism flags).
+
+Global flags on every subcommand: `--layout-dir` (OCI layout cache, default `$XDG_CACHE_HOME/umf/oci-layout`) and `--trace-format` / `--trace-output` / `--trace-level` (structured tracing, sugar over `RUST_LOG`). Container builds and runs are fully in-process — no host `docker` / `podman`. Full reference in `docs/cli.md`; internals in `docs/architecture.md`.
 
 ## Repo layout
 
 ```
 umf/
-├── docs/                        # MkDocs source — normative spec
-│   ├── index.md                 # overview / pitch
+├── docs/                        # MkDocs source — spec + reference-implementation docs
+│   ├── index.md                 # overview / pitch + impl status
+│   ├── quickstart.md            # install → build → run (operator getting-started)
 │   ├── compatibility.md         # per-target directive matrix
 │   ├── specification.md         # normative reference — build order, resolution, directives
 │   ├── examples.md              # workflow recipes
+│   ├── cli.md                   # CLI reference — every umf command + flag
+│   ├── architecture.md          # reference-implementation internals (crate tree, pipelines)
 │   ├── assets/
 │   │   ├── logo-light.svg
 │   │   └── logo-dark.svg
@@ -106,7 +99,9 @@ umf/
 ├── pyproject.toml               # Python deps (uv-managed, MkDocs only)
 ├── uv.lock
 ├── src/                         # Rust — `umf` CLI binary
-│   └── main.rs                  # clap entrypoint
+│   ├── main.rs                  # thin entrypoint → cli::run
+│   ├── cli/                     # clap parsing + per-subcommand dispatch
+│   └── render.rs                # `umf parse` table renderer
 ├── crates/                      # Rust — library crates (umf- prefix: avoids std::core shadow + ready for crates.io publication)
 │   ├── umf-core/                # shared types, errors, AST, OCI label namespace
 │   │   ├── Cargo.toml
@@ -115,6 +110,12 @@ umf/
 │   │   ├── Cargo.toml
 │   │   └── src/
 │   ├── umf-oci/                 # OCI primitives — manifest/config/layer emission, registry client, layout cache, staging, archive import
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   ├── umf-engine/              # container build engine — libcontainer RUN executor, OCI bundle prep, overlayfs lower/upper capture; also powers umf run (container target)
+│   │   ├── Cargo.toml
+│   │   └── src/
+│   ├── umf-vmm/                 # VMM control layer — VmRuntime trait + QEMU/QMP & Cloud Hypervisor/REST backends; powers umf run (VM) + per-RUN micro-VMs
 │   │   ├── Cargo.toml
 │   │   └── src/
 │   └── umf-builder/             # AST → artifacts — target lowering, FROM resolution, RUN backends, VM/bootc/unikernel disk emission
@@ -133,7 +134,7 @@ umf/
     └── CLAUDE.md                # this file
 ```
 
-Edit `docs/specification.md` for normative spec revisions; `docs/index.md` for pitch/explanation changes; `docs/compatibility.md` for matrix or per-target notes; `docs/examples.md` for workflow recipes. The `crates/` libraries and `src/main.rs` hold the reference implementation — touch those for behavior, not spec wording.
+Edit `docs/specification.md` for normative spec revisions; `docs/index.md` for pitch/overview changes; `docs/compatibility.md` for matrix or per-target notes; `docs/examples.md` for workflow recipes; `docs/quickstart.md` / `docs/cli.md` / `docs/architecture.md` for the reference-implementation (tool) docs. The `crates/` libraries and `src/` hold the reference implementation — touch those for behavior, not spec wording.
 
 ## Python tooling — uv-native (for the spec site)
 
@@ -160,11 +161,11 @@ uv run reno new <slug>     # create releasenotes/notes/<slug>-<hash>.yaml
 uv run reno report         # render accumulated notes, grouped by tag
 ```
 
-A note is RST-bodied YAML using reno's standard sections (`prelude`, `security`, `features`, `fixes`, `upgrade`, `deprecations`, `other`). Notes committed after the last `vX.Y.Z` tag belong to the next release; tagging freezes them into that version. Prefer adding a note **with** the change that warrants it rather than batching at release time — this bootstrap release (1.0.1) is the exception.
+A note is RST-bodied YAML using reno's standard sections (`prelude`, `security`, `features`, `fixes`, `upgrade`, `deprecations`, `other`). Notes committed after the last `vX.Y.Z` tag belong to the next release; tagging freezes them into that version. Add a note **with** the change that warrants it rather than batching at release time.
 
 ## Rust tooling — cargo-native (for the reference implementation)
 
-The implementation is a **Cargo workspace** in hybrid layout: the `umf` CLI sits at the repo root (`src/main.rs`) and the three library crates live under `crates/` as `umf-core`, `umf-parser`, `umf-builder`. Each library has its own dependency footprint and is consumed by the CLI through workspace deps.
+The implementation is a **Cargo workspace** in hybrid layout: the `umf` CLI sits at the repo root (`src/main.rs`) and the library crates live under `crates/` as `umf-core`, `umf-parser`, `umf-oci`, `umf-engine`, `umf-vmm`, and `umf-builder`. Each library has its own dependency footprint and is consumed by the CLI through workspace deps.
 
 ```bash
 cargo check --workspace                                     # quick type-check across all crates
@@ -184,25 +185,26 @@ cargo run -- <args>                                         # run the CLI
 
 - `umf-core` — shared types, errors, AST node definitions, the `org.imagilux.umf.*` label namespace constants. No external IO. Depended on by everything else; depends on nothing.
 - `umf-parser` — `&str` → AST. Lexer + grammar + diagnostics. Depends only on `umf-core`. Future LSP / linting tools depend on this without pulling in builder dependencies.
-- `umf-oci` — OCI primitives. Image emission (manifest / config / layer blobs into a layout), on-disk image-layout cache, registry client (pull/push, distribution protocol), build staging directory. Depends only on `umf-core`.
-- `umf-engine` — UMF-native container build engine. youki/`libcontainer`-backed RUN executor, OCI bundle preparation from a pulled image, overlayfs setup with stackable lowers + captured upper-dir. Depends on `umf-core` + `umf-oci`. Container builds run in-process — no `docker build`, no host docker/podman dependency.
-- `umf-builder` — AST → artifacts. L0 introspection, FROM resolution, container-target lowering through `umf-engine`, micro-VM execution (VM target), sparse disk image emission, nftables rule generation, secrets handling. Depends on `umf-core` + `umf-oci` + `umf-engine`; deliberately does **not** depend on `umf-parser`.
-- `umf` (binary, in `src/main.rs`) — CLI wiring. Depends on `umf-core`, `umf-parser`, `umf-oci`, `umf-builder`.
+- `umf-oci` — OCI primitives. Image emission (manifest / config / layer blobs into a layout), on-disk image-layout cache, registry client (pull/push, distribution protocol), build staging directory, OCI Image Layout archive import/export. Depends only on `umf-core`.
+- `umf-engine` — UMF-native container build + run engine. youki/`libcontainer`-backed RUN executor, OCI bundle preparation from a pulled image, overlayfs setup with stackable lowers + captured upper-dir. Powers both container builds and `umf run`'s container path. Depends on `umf-core` + `umf-oci`. Runs in-process — no `docker build`, no host docker/podman dependency.
+- `umf-vmm` — VMM control layer. The `VmRuntime` trait plus QEMU (QMP) and Cloud Hypervisor (REST) backends. Powers both `umf run`'s VM boot path and the builder's per-RUN micro-VMs (VM target). A pure control surface — no internal umf deps.
+- `umf-builder` — AST → artifacts. L0 introspection, FROM resolution, container-target lowering through `umf-engine`, micro-VM execution through `umf-vmm` (VM target), sparse disk image emission, nftables rule generation, secrets handling. Depends on `umf-core` + `umf-oci` + `umf-engine` + `umf-vmm`; deliberately does **not** depend on `umf-parser`.
+- `umf` (binary, in `src/`) — CLI wiring. Depends on `umf-core`, `umf-parser`, `umf-oci`, `umf-engine`, `umf-vmm`, `umf-builder`.
 
-The AST lives in `umf-core`, not in `umf-parser`, deliberately: it keeps `umf-builder` / `umf-oci` / `umf-engine` free of any parser dependency and lets the layers evolve independently.
+The AST lives in `umf-core`, not in `umf-parser`, deliberately: it keeps `umf-builder` / `umf-oci` / `umf-engine` / `umf-vmm` free of any parser dependency and lets the layers evolve independently.
 
-**Naming**: workspace crates use the **`umf-`** prefix (`umf-core`, `umf-parser`, `umf-oci`, `umf-engine`, `umf-builder`). We initially tried unprefixed `core` / `parser` / `builder` — clap's `#[derive(Parser)]` broke on the first `cargo check` because the local `core` crate shadowed `std::core` in the macro's `core::env::*` paths. Beyond fixing that, the prefix is a precondition for publishing libraries independently under the `imagilux` umbrella on crates.io.
+**Naming**: workspace crates use the **`umf-`** prefix (`umf-core`, `umf-parser`, `umf-oci`, `umf-engine`, `umf-vmm`, `umf-builder`). The prefix avoids shadowing `std::core` in clap's derive macro and is a precondition for publishing the libraries independently under the `imagilux` umbrella on crates.io.
 
 ## Versioned docs — mike
 
-Versions are managed by **mike** and surfaced in the header via mkdocs-material's built-in version selector (`extra.version.provider: mike` in `mkdocs.yml`). Each published version lives in its own subdirectory of the `gh-pages` branch (`gh-pages/0.2/`, `gh-pages/latest/`, …), so they are independently browsable and frozen at publish time.
+Versions are managed by **mike** and surfaced in the header via mkdocs-material's built-in version selector (`extra.version.provider: mike` in `mkdocs.yml`). Each published version lives in its own subdirectory of the `gh-pages` branch (`gh-pages/0.3/`, `gh-pages/latest/`, …), so they are independently browsable and frozen at publish time.
 
 ```bash
-uv run mike serve                                    # local preview WITH version switcher
-uv run mike deploy --push --update-aliases 0.2 latest  # publish v0.2, alias /latest/ to it
-uv run mike set-default --push latest                # make /latest/ the root redirect
-uv run mike list                                     # show published versions
-uv run mike delete 0.2                               # remove a published version
+uv run mike serve                                      # local preview WITH version switcher
+uv run mike deploy --push --update-aliases 0.3 latest  # publish v0.3, alias /latest/ to it
+uv run mike set-default --push latest                  # make /latest/ the root redirect
+uv run mike list                                       # show published versions
+uv run mike delete 0.3                                 # remove a published version
 ```
 
 **Live site**: https://umf.imagilux.org/ (GitHub Pages, custom domain, HTTPS-enforced; serves the `gh-pages` branch of `imagilux/umf`).
@@ -213,8 +215,8 @@ uv run mike delete 0.2                               # remove a published versio
 
 ```bash
 # from main, after the spec content is ready
-git tag v0.2 && git push origin v0.2     # publishes 0.2 + repoints latest
-git tag v0.2.1 && git push origin v0.2.1 # patch release
+git tag v0.3 && git push origin v0.3     # publishes 0.3 + repoints latest
+git tag v0.3.1 && git push origin v0.3.1 # patch release
 ```
 
-**Convention**: tag major spec revisions with the spec version (`0.1`, `0.2`, `1.0`) plus the `latest` alias on whichever is current. Pre-release work-in-progress goes under `dev`. Once a version is published, treat it as immutable; corrections go into the next version, not amendments to a published one.
+**Convention**: tag spec revisions with the spec version (`0.1`, `0.2`, `0.3`, `1.0`) plus the `latest` alias on whichever is current. Pre-release work-in-progress goes under `dev`. Once a version is published, treat it as immutable; corrections go into the next version, not amendments to a published one.

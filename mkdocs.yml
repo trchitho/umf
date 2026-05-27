@@ -6,9 +6,12 @@ docs_dir: docs
 
 nav:
   - Overview: index.md
+  - Quickstart: quickstart.md
   - Compatibility: compatibility.md
   - Specification: specification.md
   - Examples: examples.md
+  - CLI Reference: cli.md
+  - Architecture: architecture.md
 
 theme:
   name: material

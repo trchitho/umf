@@ -4,56 +4,60 @@
 [![Docs](https://github.com/imagilux/umf/actions/workflows/deploy-docs.yml/badge.svg)](https://github.com/imagilux/umf/actions/workflows/deploy-docs.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-A Dockerfile-inspired DSL for building universal bootable artifacts — VM disk images, bootc images, unikernels, and OCI containers — through a single declarative spec.
+A Dockerfile-inspired DSL that uses OCI image mechanics — layered, content-addressable, registry-distributed — to build **bootable** artifacts: VM disk images, bootc images, unikernels, and OCI containers as the degenerate case. One declarative recipe; the target is inferred from the directives.
 
-**Status**: Spec v0.2 (draft); reference implementation under active development.
+📖 **Docs & specification**: <https://umf.imagilux.org/>
 
-This repository holds both the UMF **specification** (MkDocs site under `docs/`, published at <https://umf.imagilux.org/>) and the **reference implementation** (Rust workspace — `umf` CLI in `src/`, libraries in `crates/`).
+**Status** — spec **v0.3.1** (draft) · reference implementation **v1.1.0**. The container target is feature-complete (build + run + registry + OCI archives, all in-process); the VM target emits bootable disk images and boots them via QEMU / Cloud Hypervisor; bootc and unikernel targets are in progress. The spec and the binary version independently and ship from the same git history.
+
+This repository holds both the **specification** (MkDocs site under `docs/`) and the **reference implementation** (Rust workspace — `umf` CLI in `src/`, libraries in `crates/`).
+
+## What it does
+
+```dockerfile
+# hello.umf — no FIRMWARE ⇒ container target
+FROM scratch
+ROOTFS alpine:3.21
+RUN apk add --no-cache nginx
+ENTRYPOINT ["/usr/sbin/nginx", "-g", "daemon off;"]
+```
+
+```bash
+umf build --tag local/hello:1.0 ./hello.umf   # in-process — no docker daemon
+umf run local/hello:1.0                        # linked-in libcontainer runtime
+umf images                                     # inspect the local OCI layout
+```
+
+Add `FIRMWARE` plus a kernel artifact via `FROM`, and the same tool emits a bootable VM disk image. See the [Quickstart](docs/quickstart.md) and [CLI Reference](docs/cli.md).
 
 ## Reference implementation
 
-A Cargo workspace in hybrid layout:
+A Cargo workspace (edition 2024, stable toolchain pinned in `rust-toolchain.toml`):
 
-- `src/main.rs` — the `umf` CLI (clap).
-- `crates/umf-core` — shared types, errors, AST, OCI label namespace.
+- `umf` (`src/`) — the CLI (clap).
+- `crates/umf-core` — shared types, errors, AST, the `org.imagilux.umf.*` label namespace.
 - `crates/umf-parser` — UMF source → AST.
-- `crates/umf-oci` — OCI primitives — manifest / config / layer emission, registry client, on-disk layout cache, build staging.
-- `crates/umf-engine` — in-process container build engine — youki/`libcontainer`-backed RUN execution + overlayfs management. No `docker build` shell-out; container target runs entirely in-process.
-- `crates/umf-builder` — AST → artifacts (containers, VMs, bootc, unikernels) — target lowering, FROM resolution, sparse disk emission. Consumes umf-engine for the container target.
+- `crates/umf-oci` — OCI primitives: manifest / config / layer emission, registry client, on-disk layout cache, archive import/export.
+- `crates/umf-engine` — in-process container build + run (youki `libcontainer` + overlayfs). No `docker build`, no host container daemon.
+- `crates/umf-vmm` — VMM control layer: a `VmRuntime` trait with QEMU (QMP) and Cloud Hypervisor (REST) backends.
+- `crates/umf-builder` — AST → artifacts: target lowering, FROM resolution, sparse disk emission.
+
+See [Architecture](docs/architecture.md) for how they fit together.
 
 ```bash
-cargo build --release    # produces target/release/umf
+cargo build --release                                  # → target/release/umf
 cargo test --workspace
 cargo fmt --all
-cargo clippy --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Edition 2024, stable toolchain pinned in `rust-toolchain.toml`.
-
-## Spec — local preview
+## Spec site — local preview
 
 ```bash
 uv sync
-uv run mkdocs serve
+uv run mkdocs serve      # http://127.0.0.1:8000
 ```
 
-Then open <http://127.0.0.1:8000>.
+## License
 
-## Spec — static build
-
-```bash
-uv run mkdocs build
-```
-
-Output lands in `site/`.
-
-## Adding dependencies
-
-```bash
-uv add <package>     # Python (MkDocs site) — updates pyproject.toml + uv.lock
-cargo add <crate>    # Rust (run from inside a crate dir, or use -p <name>)
-```
-
-## Author
-
-Gaël THEROND / Imagilux
+Apache-2.0 — see [`LICENSE`](LICENSE). © 2026 Gaël THEROND / Imagilux.
