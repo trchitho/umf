@@ -1,6 +1,6 @@
 # UMF — Universal Machine Format
 
-Dockerfile-inspired DSL that uses OCI image mechanics (layered, content-addressable, registry-distributed) to produce bootable artifacts: VM disk images, bootc images, unikernels — and OCI containers as the degenerate case.
+Dockerfile-inspired DSL that uses OCI image mechanics (layered, content-addressable, registry-distributed) to produce bootable artifacts — VM and bare-metal disk images, classic-boot or UKI-packaged — and OCI containers as the degenerate case.
 
 This repository hosts two things, tightly coupled:
 
@@ -9,7 +9,7 @@ This repository hosts two things, tightly coupled:
 
 The spec is normative; the implementation is canonical. Both live in the same git history so that spec changes and the implementation that matches them ship together. They version independently: the spec is at v0.3.1, the binary at v1.1.0.
 
-- **Status**: spec v0.3.1 (draft); reference implementation v1.1.0 — container target feature-complete (build / run / registry / OCI archives, all in-process); VM target emits and boots bootable disk images; bootc and unikernel targets in progress.
+- **Status**: spec v0.3.1 (draft); reference implementation v1.1.0 — container target feature-complete (build / run / registry / OCI archives, all in-process); the unified **bootable** target emits and boots VM + bare-metal disk images (classic boot or UKI), with init-system or appliance (binary-`ENTRYPOINT`) PID 1. The former separate *bootc* and *unikernel* targets are folded into this one bootable path; real-kernel boot validation is the remaining gap.
 - **Author**: Gaël THEROND / Imagilux
 
 ## Naming
@@ -18,7 +18,7 @@ UMF — *Universal* Machine Format. Matches the repo directory name `umf/` and i
 
 ## Design pillars
 
-1. **One DSL, four targets** (VM / bootc / unikernel / container) — target is inferred from the combination of directives, not declared explicitly.
+1. **One DSL, two shapes — container and bootable** — inferred from the directive combination, never declared. A *bootable* build (any `FIRMWARE`) is shaped by three orthogonal axes: **`FIRMWARE`** (`none` = bare metal / hardware firmware, `uefi`/`uefi-secure` = VM via OVMF), **`BOOTLOADER`** (`systemd-boot`/`grub` = classic, `none` = UKI), and **`ENTRYPOINT`** (init system ⇒ `/sbin/init` + initramfs, binary path ⇒ *appliance* via `init=`). Container is the degenerate case: no `FIRMWARE`, no boot chain.
 2. **OCI-native** — every component, including kernels, bootloaders, and build environments, ships as an OCI artifact in a standard registry. A kernel artifact is itself a UMF build that `FROM`'s a kernel-build-env (which is itself a UMF build); the system self-hosts at every level.
 3. **Sovereignty-first** — any artifact is buildable from source on an air-gapped node. Registries and caches accelerate but are never required.
 4. **Composable supply chain** — components are independently versioned; the same `registry → local cache → source build` resolution applies to every OCI reference: `FROM`, `BOOTLOADER`, `ROOTFS`.
@@ -26,16 +26,16 @@ UMF — *Universal* Machine Format. Matches the repo directory name `umf/` and i
 ## Build order (strict, boot-driven — not author-driven)
 
 ```
-L0  FIRMWARE + BOOTLOADER     boot partition (GPT/ESP, UEFI-only)
+L0  FIRMWARE + BOOTLOADER     boot partition (GPT/ESP, UEFI; classic bootloader, or UKI when BOOTLOADER none)
 L1  ROOTFS                    distro-specific base userland on root partition
 L2  kernel install from FROM  FROM artifact (kernel OCI image) supplies vmlinuz + modules, installed onto L1
-L3  initramfs (implicit)      generated when ENTRYPOINT is systemd/openrc; skipped for binary-path ENTRYPOINT (unikernel)
+L3  initramfs (implicit)      generated when ENTRYPOINT is systemd/openrc; skipped for binary-path ENTRYPOINT (appliance)
 L4+ RUN / ADD / ENV / ...     user-space, Docker-equivalent caching semantics
 ```
 
 ## Directive groups
 
-- **Boot chain**: FIRMWARE, BOOTLOADER, ROOTFS. The kernel comes from `FROM` (polymorphic — see L0 introspection); the initramfs is generated implicitly from `ENTRYPOINT` and ROOTFS — there are no separate KERNEL or INITRD directives. Presence of FIRMWARE is what marks a VM build and makes FROM mean "kernel artifact".
+- **Boot chain**: FIRMWARE, BOOTLOADER, ROOTFS. The kernel comes from `FROM` (polymorphic — see L0 introspection); the initramfs is generated implicitly from `ENTRYPOINT` and ROOTFS — there are no separate KERNEL or INITRD directives. Presence of FIRMWARE is what marks a bootable build (its value picks bare metal vs VM) and makes FROM mean "kernel artifact".
 - **Metadata**: FROM, LABEL, ENV, ARG
 - **Build steps**: SHELL, USER, WORKDIR, RUN, ADD
 - **Runtime config**: ENTRYPOINT, EXPOSE, ENABLE/DISABLE, HOSTNAME, LOCALE, TIMEZONE
@@ -51,9 +51,9 @@ Build output is always a sparse image. There is no build-time disk-size declarat
 These directives diverge from Docker semantics — relying on Docker intuition will mislead:
 
 - **EXPOSE** emits actual nftables rules with **default-deny**. Not metadata. Only explicitly-exposed ports are reachable.
-- **ENTRYPOINT** is polymorphic: `systemd` / `openrc` selects an init system (VM, bootc) and triggers implicit L3 initramfs generation; a binary path (`/myapp` or exec form `["/usr/sbin/nginx", "-g", "daemon off;"]`) runs the executable directly as PID 1 (unikernel when FIRMWARE present, container otherwise — no initramfs); `none` skips PID 1 entirely (container target where the runtime supplies init). Bare-string keywords without a leading `/` are reserved for the init-system values.
-- **FROM** is polymorphic and structurally introspected. The builder reads `org.imagilux.umf.type` (or infers from manifest structure) on the resolved artifact and cross-checks it with the companion directives: with `FIRMWARE` present, FROM must resolve to a kernel artifact (`type=kernel`) and its vmlinuz + modules are installed at L2; without `FIRMWARE`, FROM is a regular container base (or `scratch`) and RUN executes in a container. Mismatches are rejected. Bootable artifacts (`type=vm` / `bootc`) are never valid as FROM — they are outputs, not starting points. There is no per-directive "mode" — every polymorphism lives on FROM.
-- **RUN** execution depends on companion-directive context: container build (no FIRMWARE) → container, VM build (FIRMWARE present) → micro-VM booted from the current layer state. Not a per-target switch — derived from FROM + FIRMWARE.
+- **ENTRYPOINT** is polymorphic: `systemd` / `openrc` selects an init system (bootable build — VM or bare metal) and triggers implicit L3 initramfs generation; a binary path (`/myapp` or exec form `["/usr/sbin/nginx", "-g", "daemon off;"]`) runs the executable directly as PID 1 (appliance when FIRMWARE present — `init=<path>`, no initramfs; container otherwise); `none` skips PID 1 entirely (container target where the runtime supplies init). Bare-string keywords without a leading `/` are reserved for the init-system values.
+- **FROM** is polymorphic and structurally introspected. The builder reads `org.imagilux.umf.type` (or infers from manifest structure) on the resolved artifact and cross-checks it with the companion directives: with `FIRMWARE` present, FROM must resolve to a kernel artifact (`type=kernel`) and its vmlinuz + modules are installed at L2; without `FIRMWARE`, FROM is a regular container base (or `scratch`) and RUN executes in a container. Mismatches are rejected. Bootable artifacts (`type=vm`) are never valid as FROM — they are outputs, not starting points. There is no per-directive "mode" — every polymorphism lives on FROM.
+- **RUN** execution depends on companion-directive context: container build (no FIRMWARE) → container, bootable build (FIRMWARE present) → micro-VM booted from the current layer state. Not a per-target switch — derived from FROM + FIRMWARE.
 
 ## Adopted Docker conventions (no surprises here)
 
@@ -67,7 +67,7 @@ These are intentionally Docker-shaped — reach for Docker intuition first.
 
 The `umf` CLI is daemonless and OCI-native end to end. Subcommands, grouped:
 
-- **Authoring / build**: `parse`, `build` — target inferred (`FIRMWARE` ⇒ VM disk image via `--disk-out`, else container OCI image via `--tag`; `--push`, `--secret`, `--metrics`).
+- **Authoring / build**: `parse`, `build` — target inferred (`FIRMWARE` ⇒ bootable disk image via `--disk-out`, else container OCI image via `--tag`; `--push`, `--secret`, `--metrics`).
 - **Run**: `run` — container via linked-in libcontainer (`-i`, `-e`, `--entrypoint`, CMD override); VM via `--vmm=qemu|ch --disk <img>`.
 - **Layout / distribution**: `images` (list / `--remove` / `--prune` — `rmi` was folded in here), `push`, `pull`, `save`, `load` (OCI Image Layout archives, skopeo/`docker save`-compatible).
 - **Introspection / ops**: `inspect`, `ps` (process registry under `$XDG_STATE_HOME/umf/processes/`), `doctor` (host-runtime check).
@@ -118,7 +118,7 @@ umf/
 │   ├── umf-vmm/                 # VMM control layer — VmRuntime trait + QEMU/QMP & Cloud Hypervisor/REST backends; powers umf run (VM) + per-RUN micro-VMs
 │   │   ├── Cargo.toml
 │   │   └── src/
-│   └── umf-builder/             # AST → artifacts — target lowering, FROM resolution, RUN backends, VM/bootc/unikernel disk emission
+│   └── umf-builder/             # AST → artifacts — target lowering, FROM resolution, RUN backends, bootable (VM / bare-metal / UKI) disk emission
 │       ├── Cargo.toml
 │       └── src/
 ├── Cargo.toml                   # workspace manifest + root binary package
