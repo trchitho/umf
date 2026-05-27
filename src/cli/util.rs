@@ -1,13 +1,109 @@
 //! Helpers shared across two or more `umf` subcommands: layout-dir
-//! resolution, registry-client construction, credential-override
-//! parsing, column truncation, and the byte formatters.
+//! resolution, recipe discovery, registry-client construction,
+//! credential-override parsing, column truncation, and the byte
+//! formatters.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use oci_client::Reference;
 use oci_client::client::{ClientConfig, ClientProtocol};
+use thiserror::Error;
 use umf_oci::registry::RegistryClient;
 use umf_oci::registry::auth::CredentialOverride;
+
+/// Recipe filenames searched inside a directory, in precedence order.
+/// Mirrors Podman/Buildah discovery — reusing the OCI-standard names
+/// (rather than a UMF-specific one) so existing docker/podman source
+/// trees build with no rename. A UMF recipe is a superset of these.
+const RECIPE_NAMES: &[&str] = &["Containerfile", "Dockerfile"];
+
+/// The outcome of [`resolve_recipe`]: the concrete recipe file to parse
+/// plus the build-context directory that relative `ADD` sources and the
+/// engine bundle root resolve against.
+#[derive(Debug)]
+pub(crate) struct ResolvedRecipe {
+    /// The recipe source file to read + parse.
+    pub(crate) recipe: PathBuf,
+    /// The build context directory.
+    pub(crate) context: PathBuf,
+}
+
+/// Why [`resolve_recipe`] could not locate a recipe. Each CLI handler
+/// maps this onto its own error enum (or prints it directly).
+#[derive(Debug, Error)]
+pub(crate) enum RecipeResolveError {
+    #[error("no recipe found in {dir} (looked for {names}); pass -f/--file to point at one")]
+    NoneInDir { dir: String, names: String },
+    #[error("path does not exist: {0}")]
+    NotFound(String),
+    #[error("--file {0} does not exist")]
+    FileMissing(String),
+    #[error("--file {0} is a directory, not a recipe file")]
+    FileIsDir(String),
+}
+
+/// Resolve the recipe path and build context from a positional path
+/// argument and an optional `-f/--file` override, applying Docker-style
+/// discovery (`Containerfile` → `Dockerfile` inside a directory).
+///
+/// - **`--file` given**: that's the recipe verbatim; the context is the
+///   positional when it's a directory, else the current directory
+///   (Docker treats the positional as the build context under `-f`).
+/// - **positional is a file**: it is the recipe; the context is its
+///   parent (an empty parent — a bare filename — normalizes to `.`).
+/// - **positional is a directory, or absent (defaults to `.`)**: the
+///   directory is searched for [`RECIPE_NAMES`]; the first hit is the
+///   recipe and the directory is the context.
+/// - **positional does not exist**: [`RecipeResolveError::NotFound`].
+pub(crate) fn resolve_recipe(
+    positional: Option<&Path>,
+    file: Option<&Path>,
+) -> Result<ResolvedRecipe, RecipeResolveError> {
+    if let Some(file) = file {
+        if !file.exists() {
+            return Err(RecipeResolveError::FileMissing(file.display().to_string()));
+        }
+        if file.is_dir() {
+            return Err(RecipeResolveError::FileIsDir(file.display().to_string()));
+        }
+        let context = match positional {
+            Some(p) if p.is_dir() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        return Ok(ResolvedRecipe {
+            recipe: file.to_path_buf(),
+            context,
+        });
+    }
+
+    let target = positional.unwrap_or_else(|| Path::new("."));
+    if target.is_dir() {
+        for name in RECIPE_NAMES {
+            let candidate = target.join(name);
+            if candidate.is_file() {
+                return Ok(ResolvedRecipe {
+                    recipe: candidate,
+                    context: target.to_path_buf(),
+                });
+            }
+        }
+        return Err(RecipeResolveError::NoneInDir {
+            dir: target.display().to_string(),
+            names: RECIPE_NAMES.join(", "),
+        });
+    }
+    if target.is_file() {
+        let context = match target.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
+            _ => PathBuf::from("."),
+        };
+        return Ok(ResolvedRecipe {
+            recipe: target.to_path_buf(),
+            context,
+        });
+    }
+    Err(RecipeResolveError::NotFound(target.display().to_string()))
+}
 
 /// Resolve the default OCI image-layout directory.
 ///
@@ -141,5 +237,113 @@ pub(crate) fn layout_human_bytes_u64(bytes: u64) -> String {
         format!("{:.2} Ki", b / KI)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, body: &str) {
+        std::fs::write(path, body).expect("write fixture");
+    }
+
+    #[test]
+    fn explicit_file_positional_is_the_recipe() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recipe = dir.path().join("my-recipe");
+        write(&recipe, "FROM scratch\n");
+
+        let resolved = resolve_recipe(Some(&recipe), None).expect("resolve");
+        assert_eq!(resolved.recipe, recipe);
+        assert_eq!(resolved.context, dir.path());
+    }
+
+    #[test]
+    fn directory_discovers_containerfile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(&dir.path().join("Containerfile"), "FROM scratch\n");
+
+        let resolved = resolve_recipe(Some(dir.path()), None).expect("resolve");
+        assert_eq!(resolved.recipe, dir.path().join("Containerfile"));
+        assert_eq!(resolved.context, dir.path());
+    }
+
+    #[test]
+    fn containerfile_wins_over_dockerfile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(&dir.path().join("Containerfile"), "FROM scratch\n");
+        write(&dir.path().join("Dockerfile"), "FROM scratch\n");
+
+        let resolved = resolve_recipe(Some(dir.path()), None).expect("resolve");
+        assert_eq!(resolved.recipe, dir.path().join("Containerfile"));
+    }
+
+    #[test]
+    fn directory_falls_back_to_dockerfile() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write(&dir.path().join("Dockerfile"), "FROM scratch\n");
+
+        let resolved = resolve_recipe(Some(dir.path()), None).expect("resolve");
+        assert_eq!(resolved.recipe, dir.path().join("Dockerfile"));
+    }
+
+    #[test]
+    fn empty_directory_errors_with_names_listed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = resolve_recipe(Some(dir.path()), None).expect_err("should fail");
+        let msg = err.to_string();
+        assert!(msg.contains("Containerfile"), "got: {msg}");
+        assert!(msg.contains("Dockerfile"), "got: {msg}");
+        assert!(msg.contains("-f/--file"), "got: {msg}");
+    }
+
+    #[test]
+    fn missing_positional_path_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist");
+        let err = resolve_recipe(Some(&missing), None).expect_err("should fail");
+        assert!(matches!(err, RecipeResolveError::NotFound(_)));
+    }
+
+    #[test]
+    fn file_override_takes_precedence_and_sets_context() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recipe = dir.path().join("prod.recipe");
+        write(&recipe, "FROM scratch\n");
+        // Even with a Containerfile present, -f wins; the positional dir
+        // becomes the context.
+        write(&dir.path().join("Containerfile"), "FROM scratch\n");
+
+        let resolved = resolve_recipe(Some(dir.path()), Some(&recipe)).expect("resolve");
+        assert_eq!(resolved.recipe, recipe);
+        assert_eq!(resolved.context, dir.path());
+    }
+
+    #[test]
+    fn file_override_without_positional_defaults_context_to_cwd() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recipe = dir.path().join("standalone");
+        write(&recipe, "FROM scratch\n");
+
+        let resolved = resolve_recipe(None, Some(&recipe)).expect("resolve");
+        assert_eq!(resolved.recipe, recipe);
+        assert_eq!(resolved.context, Path::new("."));
+    }
+
+    #[test]
+    fn file_override_missing_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("nope");
+        let err = resolve_recipe(None, Some(&missing)).expect_err("should fail");
+        assert!(matches!(err, RecipeResolveError::FileMissing(_)));
+    }
+
+    #[test]
+    fn file_override_pointing_at_directory_errors() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = resolve_recipe(None, Some(dir.path())).expect_err("should fail");
+        assert!(matches!(err, RecipeResolveError::FileIsDir(_)));
     }
 }

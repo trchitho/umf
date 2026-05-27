@@ -898,6 +898,114 @@ fn build_requires_tag() {
 }
 
 #[test]
+fn build_discovers_containerfile_in_directory() {
+    // Pointing `build` at a directory discovers `Containerfile`. Reaching
+    // the `--tag` error (rather than a read error) proves it found and
+    // parsed the recipe by name, not by extension.
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("Containerfile"), "FROM scratch\n").expect("write recipe");
+    umf()
+        .arg("build")
+        .arg(dir.path())
+        .assert()
+        .failure()
+        .stderr(contains("--tag"));
+}
+
+#[test]
+fn build_falls_back_to_dockerfile_in_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("Dockerfile"), "FROM scratch\n").expect("write recipe");
+    umf()
+        .arg("build")
+        .arg(dir.path())
+        .assert()
+        .failure()
+        .stderr(contains("--tag"));
+}
+
+#[test]
+fn build_with_no_path_discovers_in_cwd() {
+    // Bare `umf build` defaults the positional to the current directory.
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("Containerfile"), "FROM scratch\n").expect("write recipe");
+    umf()
+        .arg("build")
+        .current_dir(dir.path())
+        .assert()
+        .failure()
+        .stderr(contains("--tag"));
+}
+
+#[test]
+fn build_empty_directory_errors_with_discovery_hint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    umf()
+        .arg("build")
+        .arg(dir.path())
+        .assert()
+        .failure()
+        .stderr(contains("no recipe found"))
+        .stderr(contains("Containerfile"))
+        .stderr(contains("Dockerfile"))
+        .stderr(contains("-f/--file"));
+}
+
+#[test]
+fn build_file_override_points_at_any_name() {
+    // `-f` selects a recipe of any name; the positional is the context.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let recipe = dir.path().join("prod.recipe");
+    std::fs::write(&recipe, "FROM scratch\n").expect("write recipe");
+    umf()
+        .arg("build")
+        .arg("-f")
+        .arg(&recipe)
+        .arg(dir.path())
+        .assert()
+        .failure()
+        .stderr(contains("--tag"));
+}
+
+#[test]
+fn build_help_lists_file_flag() {
+    umf()
+        .args(["build", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("--file"));
+}
+
+#[test]
+fn parse_discovers_recipe_in_directory() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("Containerfile"), "FROM scratch\n").expect("write recipe");
+    umf()
+        .arg("parse")
+        .arg(dir.path())
+        .assert()
+        .success()
+        .stdout(contains("Containerfile"))
+        .stdout(contains("FROM"))
+        .stdout(contains("scratch"));
+}
+
+#[test]
+fn parse_file_override_accepts_extensionless_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let recipe = dir.path().join("recipe");
+    std::fs::write(&recipe, "FROM scratch\n").expect("write recipe");
+    umf()
+        .arg("parse")
+        .arg("-f")
+        .arg(&recipe)
+        .assert()
+        .success()
+        .stdout(contains("FROM"))
+        .stdout(contains("scratch"));
+}
+
+#[test]
 fn build_vm_requires_disk_out() {
     umf()
         .args(["build", fixture("vm_minimal.umf").to_str().unwrap()])

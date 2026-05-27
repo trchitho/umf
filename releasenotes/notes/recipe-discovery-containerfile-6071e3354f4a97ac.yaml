@@ -1,0 +1,20 @@
+---
+features:
+  - |
+    Recipes no longer need the ``.umf`` extension. Pointing ``umf build`` (or
+    ``parse`` / ``debug build`` / ``bench``) at a directory — or running it with
+    no path at all — discovers a recipe inside it, Docker-style: ``Containerfile``
+    first, then ``Dockerfile``. Reusing the OCI-standard names means existing
+    docker/podman source trees build unchanged. The directory containing the
+    recipe is the build context.
+  - |
+    New ``-f`` / ``--file`` flag on ``umf build`` / ``parse`` / ``debug build`` /
+    ``bench`` points at a recipe of any name, anywhere, bypassing discovery
+    (mirrors ``docker build -f``). When ``-f`` is used, the positional argument
+    names the build-context directory.
+upgrade:
+  - |
+    No action required, and nothing breaks: passing an explicit recipe **file**
+    as the positional argument (the previous behaviour, including ``.umf`` files)
+    continues to work exactly as before. The ``.umf`` extension is now a
+    convention rather than a requirement — any filename is accepted.

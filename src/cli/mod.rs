@@ -68,8 +68,14 @@ struct Cli {
 enum Command {
     /// Parse a UMF source file and print the AST.
     Parse {
-        /// Path to a `.umf` source file.
-        path: PathBuf,
+        /// Recipe file, or a directory holding a Containerfile/Dockerfile
+        /// (defaults to the current directory). The `.umf` extension is a
+        /// convention, not a requirement — any filename works.
+        path: Option<PathBuf>,
+        /// Explicit recipe path, bypassing directory discovery. Docker's
+        /// `-f`: point at a recipe of any name anywhere.
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<PathBuf>,
         /// Output format for the parsed AST.
         ///
         /// `table` (default): human-readable column summary, one row per
@@ -84,8 +90,16 @@ enum Command {
     /// presence of `FIRMWARE` selects the VM target (FROM resolves to a kernel
     /// artifact); absence selects the container target (FROM is a base image).
     Build {
-        /// Path to a `.umf` source file.
-        path: PathBuf,
+        /// Recipe file, or a directory holding a Containerfile/Dockerfile
+        /// (defaults to the current directory). The `.umf` extension is a
+        /// convention, not a requirement — any filename works. The
+        /// directory containing the recipe is the build context.
+        path: Option<PathBuf>,
+        /// Explicit recipe path, bypassing directory discovery. Docker's
+        /// `-f`: point at a recipe of any name; the positional then names
+        /// the build context directory.
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<PathBuf>,
         /// Container target: reference under which the built image is
         /// registered (e.g. `registry.example.com/repo:tag`). Required for
         /// container builds; VM builds ignore it in this release (an
@@ -370,8 +384,13 @@ enum Command {
     /// determinism flags (layer count + total bytes should be
     /// invariant across warm runs of a deterministic recipe).
     Bench {
-        /// Path to a `.umf` source file.
-        path: PathBuf,
+        /// Recipe file, or a directory holding a Containerfile/Dockerfile
+        /// (defaults to the current directory). The `.umf` extension is a
+        /// convention, not a requirement — any filename works.
+        path: Option<PathBuf>,
+        /// Explicit recipe path, bypassing directory discovery (Docker's `-f`).
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<PathBuf>,
         /// Number of warm-cache measurement runs. Default 5.
         #[arg(long, default_value_t = 5)]
         runs: usize,
@@ -424,10 +443,12 @@ enum Command {
         password_stdin: bool,
     },
     /// Report which host runtimes UMF needs and what's actually
-    /// installed. Pass a `.umf` file to scope the report to a specific
+    /// installed. Pass a recipe (or a directory holding a
+    /// Containerfile/Dockerfile) to scope the report to a specific
     /// build; without one, the full set of known runtimes is listed.
     Doctor {
-        /// Optional `.umf` source whose requirements should be checked.
+        /// Optional recipe (file or directory) whose requirements should
+        /// be checked. Any filename works — `.umf` is convention only.
         path: Option<PathBuf>,
     },
     /// List umf-managed processes — the builds and runs umf has launched,
@@ -532,8 +553,13 @@ pub(crate) enum ImagesFormat {
 enum DebugTarget {
     /// Step through a container build directive-by-directive.
     Build {
-        /// Path to a `.umf` source file.
-        path: PathBuf,
+        /// Recipe file, or a directory holding a Containerfile/Dockerfile
+        /// (defaults to the current directory). The `.umf` extension is a
+        /// convention, not a requirement — any filename works.
+        path: Option<PathBuf>,
+        /// Explicit recipe path, bypassing directory discovery (Docker's `-f`).
+        #[arg(short = 'f', long = "file", value_name = "PATH")]
+        file: Option<PathBuf>,
         /// Container target: tag the debugged image will land under.
         #[arg(long, default_value = "umf-debug/local:latest")]
         tag: String,
@@ -566,9 +592,12 @@ pub fn run() -> ExitCode {
     let layout_dir_override = layout_dir_global.as_deref();
 
     match cli.command {
-        Command::Parse { path, format } => parse::run_parse(&path, format),
+        Command::Parse { path, file, format } => {
+            parse::run_parse(path.as_deref(), file.as_deref(), format)
+        }
         Command::Build {
             path,
+            file,
             tag,
             platform,
             secret,
@@ -589,7 +618,8 @@ pub fn run() -> ExitCode {
             metrics,
             metrics_output,
         } => match build::run_build(build::BuildArgs {
-            path: &path,
+            path: path.as_deref(),
+            file: file.as_deref(),
             tag: tag.as_deref(),
             platform,
             secret_specs: &secret,
@@ -734,10 +764,12 @@ pub fn run() -> ExitCode {
         Command::Debug { what } => match what {
             DebugTarget::Build {
                 path,
+                file,
                 tag,
                 break_on,
             } => match debug::run_debug_build(debug::DebugBuildArgs {
-                path: &path,
+                path: path.as_deref(),
+                file: file.as_deref(),
                 tag: &tag,
                 layout_dir_override,
                 break_on: break_on.as_deref(),
@@ -751,13 +783,15 @@ pub fn run() -> ExitCode {
         },
         Command::Bench {
             path,
+            file,
             runs,
             warmup,
             cold_only,
             format,
             tag,
         } => match bench::run_bench(bench::BenchArgs {
-            path: &path,
+            path: path.as_deref(),
+            file: file.as_deref(),
             runs,
             warmup,
             cold_only,

@@ -25,6 +25,8 @@ use crate::cli::util::{self, CredentialError};
 /// Errors surfaced by `umf build`.
 #[derive(Debug, Error)]
 pub(crate) enum CliBuildError {
+    #[error(transparent)]
+    Recipe(#[from] util::RecipeResolveError),
     #[error("cannot read {path}: {err}")]
     ReadFile { path: String, err: std::io::Error },
     #[error("parse failed — see diagnostics above")]
@@ -73,7 +75,8 @@ impl From<CredentialError> for CliBuildError {
 /// Bundled `umf build` flags. Threaded through `run_build` to avoid a
 /// many-argument function signature.
 pub(crate) struct BuildArgs<'a> {
-    pub(crate) path: &'a Path,
+    pub(crate) path: Option<&'a Path>,
+    pub(crate) file: Option<&'a Path>,
     pub(crate) tag: Option<&'a str>,
     pub(crate) platform: Option<String>,
     pub(crate) secret_specs: &'a [String],
@@ -99,11 +102,16 @@ pub(crate) struct BuildArgs<'a> {
 /// Parse the source, run host preflight, then dispatch to the VM or
 /// container build path based on `FIRMWARE` presence.
 pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
-    let source = std::fs::read_to_string(args.path).map_err(|err| CliBuildError::ReadFile {
-        path: args.path.display().to_string(),
-        err,
-    })?;
-    let source_name = args.path.display().to_string();
+    // Resolve the recipe: explicit -f/--file, an explicit recipe file,
+    // or Containerfile/Dockerfile discovery inside a directory (default
+    // the current directory). See `util::resolve_recipe`.
+    let resolved = util::resolve_recipe(args.path, args.file)?;
+    let source =
+        std::fs::read_to_string(&resolved.recipe).map_err(|err| CliBuildError::ReadFile {
+            path: resolved.recipe.display().to_string(),
+            err,
+        })?;
+    let source_name = resolved.recipe.display().to_string();
     let ast = match umf_parser::parse(&source) {
         Ok(ast) => ast,
         Err(diagnostics) => {
@@ -148,8 +156,8 @@ pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
     // We register here — past parse + host preflight — so user errors
     // before any real work (missing file, parse failure) don't leave a
     // process record; a build that actually starts and then fails does.
-    let recipe = args
-        .path
+    let recipe = resolved
+        .recipe
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("?")
@@ -166,7 +174,7 @@ pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
     let result = if is_vm_build(&ast) {
         run_vm_build(&args, &ast, &layout, &layout_dir, &rt)
     } else {
-        run_container_build(&args, &ast, &layout, &layout_dir, &rt)
+        run_container_build(&args, &ast, &layout, &layout_dir, &resolved.context, &rt)
     };
     match result {
         Ok(()) => {
@@ -197,6 +205,7 @@ fn run_container_build(
     ast: &Ast,
     layout: &ImageLayout,
     layout_dir: &Path,
+    context_dir: &Path,
     rt: &tokio::runtime::Runtime,
 ) -> Result<(), CliBuildError> {
     let tag = args.tag.ok_or_else(|| {
@@ -216,12 +225,6 @@ fn run_container_build(
         .parse()
         .map_err(|e: oci_client::ParseError| CliBuildError::InvalidTag(e.to_string()))?;
 
-    let context_dir = args
-        .path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
-
     let secrets = args
         .secret_specs
         .iter()
@@ -240,13 +243,7 @@ fn run_container_build(
     // already-installed subscriber is its own follow-up).
     let metrics_builder = umf_builder::metrics::BuildMetrics::start();
 
-    let entry = rt.block_on(engine_build(
-        layout,
-        &context_dir,
-        ast,
-        tag,
-        &engine_options,
-    ))?;
+    let entry = rt.block_on(engine_build(layout, context_dir, ast, tag, &engine_options))?;
     info!(
         manifest = %entry.digest,
         size = entry.size,

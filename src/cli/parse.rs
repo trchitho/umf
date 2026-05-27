@@ -5,22 +5,33 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use crate::cli::ParseFormat;
+use crate::cli::util;
 
-/// Parse `path` and print the AST in the requested `format`. Renders
-/// ariadne diagnostics to stderr and returns `FAILURE` on parse error.
-pub(crate) fn run_parse(path: &Path, format: ParseFormat) -> ExitCode {
-    let source = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(io_err) => {
-            eprintln!("error: cannot read {}: {io_err}", path.display());
+/// Resolve the recipe (`path` positional + optional `-f/--file`), parse
+/// it, and print the AST in the requested `format`. Renders ariadne
+/// diagnostics to stderr and returns `FAILURE` on resolution or parse
+/// error.
+pub(crate) fn run_parse(path: Option<&Path>, file: Option<&Path>, format: ParseFormat) -> ExitCode {
+    let resolved = match util::resolve_recipe(path, file) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: {err}");
             return ExitCode::FAILURE;
         }
     };
-    let source_name = path.display().to_string();
+    let recipe = resolved.recipe.as_path();
+    let source = match std::fs::read_to_string(recipe) {
+        Ok(s) => s,
+        Err(io_err) => {
+            eprintln!("error: cannot read {}: {io_err}", recipe.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let source_name = recipe.display().to_string();
     match umf_parser::parse(&source) {
         Ok(ast) => match format {
             ParseFormat::Table => {
-                print!("{}", crate::render::render_ast(&ast, path));
+                print!("{}", crate::render::render_ast(&ast, recipe));
                 ExitCode::SUCCESS
             }
             ParseFormat::Json => match serde_json::to_string_pretty(&ast) {

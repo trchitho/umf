@@ -8,9 +8,12 @@ use std::path::Path;
 use thiserror::Error;
 
 use crate::cli::BenchFormat;
+use crate::cli::util;
 
 #[derive(Debug, Error)]
 pub(crate) enum CliBenchError {
+    #[error(transparent)]
+    Recipe(#[from] util::RecipeResolveError),
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error("could not locate the umf binary to drive the bench: {0}")]
@@ -25,7 +28,8 @@ pub(crate) enum CliBenchError {
 
 /// Bundled `umf bench` flags.
 pub(crate) struct BenchArgs<'a> {
-    pub(crate) path: &'a Path,
+    pub(crate) path: Option<&'a Path>,
+    pub(crate) file: Option<&'a Path>,
     pub(crate) runs: usize,
     pub(crate) warmup: usize,
     pub(crate) cold_only: bool,
@@ -38,6 +42,11 @@ pub(crate) struct BenchArgs<'a> {
 /// aggregated [`umf_builder::bench::BenchReport`].
 pub(crate) fn run_bench(args: BenchArgs<'_>) -> Result<(), CliBenchError> {
     let umf_bin = std::env::current_exe().map_err(CliBenchError::LocateBinary)?;
+
+    // Resolve the recipe once (discovery / -f), then drive every
+    // subprocess `umf build` with the concrete file path.
+    let resolved = util::resolve_recipe(args.path, args.file)?;
+    let recipe = resolved.recipe.as_path();
 
     // Per-bench working dir. When the caller passes --layout-dir, we
     // use it as the parent and create the per-run metrics + layout
@@ -64,7 +73,7 @@ pub(crate) fn run_bench(args: BenchArgs<'_>) -> Result<(), CliBenchError> {
     purge_layout(&layout_dir)?;
     let cold = run_one_bench_iteration(
         &umf_bin,
-        args.path,
+        recipe,
         &layout_dir,
         &metrics_dir,
         args.tag,
@@ -77,7 +86,7 @@ pub(crate) fn run_bench(args: BenchArgs<'_>) -> Result<(), CliBenchError> {
         let label = format!("warmup-{}", i + 1);
         let _ = run_one_bench_iteration(
             &umf_bin,
-            args.path,
+            recipe,
             &layout_dir,
             &metrics_dir,
             args.tag,
@@ -92,7 +101,7 @@ pub(crate) fn run_bench(args: BenchArgs<'_>) -> Result<(), CliBenchError> {
             let label = format!("warm-{}", i + 1);
             let m = run_one_bench_iteration(
                 &umf_bin,
-                args.path,
+                recipe,
                 &layout_dir,
                 &metrics_dir,
                 args.tag,
@@ -103,7 +112,7 @@ pub(crate) fn run_bench(args: BenchArgs<'_>) -> Result<(), CliBenchError> {
     }
 
     let report = umf_builder::bench::BenchReport::aggregate(
-        args.path.display().to_string(),
+        recipe.display().to_string(),
         args.warmup,
         Some(cold),
         warm_runs,

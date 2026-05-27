@@ -15,17 +15,26 @@ pub(crate) fn run_doctor(path: Option<&Path>) -> ExitCode {
     let detected = detect_all();
     print_doctor_report(&detected);
 
-    // When a source file is supplied, scope a per-build verdict.
+    // When a source is supplied, scope a per-build verdict. The path may
+    // be a recipe file or a directory holding a Containerfile/Dockerfile;
+    // a bare `umf doctor` (no path) stays the host-only report above.
     if let Some(path) = path {
         println!();
-        match std::fs::read_to_string(path) {
+        let recipe = match crate::cli::util::resolve_recipe(Some(path), None) {
+            Ok(r) => r.recipe,
             Err(err) => {
-                eprintln!("error: cannot read {}: {err}", path.display());
+                eprintln!("error: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        match std::fs::read_to_string(&recipe) {
+            Err(err) => {
+                eprintln!("error: cannot read {}: {err}", recipe.display());
                 return ExitCode::FAILURE;
             }
             Ok(source) => match umf_parser::parse(&source) {
                 Err(diagnostics) => {
-                    let source_name = path.display().to_string();
+                    let source_name = recipe.display().to_string();
                     let mut stderr = std::io::stderr().lock();
                     for diag in &diagnostics {
                         let _ = umf_parser::diagnostics::report(

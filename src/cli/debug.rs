@@ -2,13 +2,17 @@
 //! build debugger. Pauses before each step and offers a small REPL
 //! (continue / step / inspect / breakpoint / quit).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use thiserror::Error;
 use umf_oci::registry::ImageLayout;
 
+use crate::cli::util;
+
 #[derive(Debug, Error)]
 pub(crate) enum CliDebugError {
+    #[error(transparent)]
+    Recipe(#[from] util::RecipeResolveError),
     #[error("read recipe {path}: {err}")]
     ReadFile { path: String, err: std::io::Error },
     #[error("parse error in {0}")]
@@ -25,7 +29,8 @@ pub(crate) enum CliDebugError {
 
 /// Bundled `umf debug build` flags.
 pub(crate) struct DebugBuildArgs<'a> {
-    pub(crate) path: &'a Path,
+    pub(crate) path: Option<&'a Path>,
+    pub(crate) file: Option<&'a Path>,
     pub(crate) tag: &'a str,
     pub(crate) layout_dir_override: Option<&'a Path>,
     pub(crate) break_on: Option<&'a str>,
@@ -34,11 +39,13 @@ pub(crate) struct DebugBuildArgs<'a> {
 /// Parse the recipe, install the REPL hook, and drive the build —
 /// pausing before each directive per the hook's breakpoint state.
 pub(crate) fn run_debug_build(args: DebugBuildArgs<'_>) -> Result<(), CliDebugError> {
-    let source = std::fs::read_to_string(args.path).map_err(|err| CliDebugError::ReadFile {
-        path: args.path.display().to_string(),
-        err,
-    })?;
-    let source_name = args.path.display().to_string();
+    let resolved = util::resolve_recipe(args.path, args.file)?;
+    let source =
+        std::fs::read_to_string(&resolved.recipe).map_err(|err| CliDebugError::ReadFile {
+            path: resolved.recipe.display().to_string(),
+            err,
+        })?;
+    let source_name = resolved.recipe.display().to_string();
     let ast = match umf_parser::parse(&source) {
         Ok(ast) => ast,
         Err(diags) => {
@@ -62,11 +69,7 @@ pub(crate) fn run_debug_build(args: DebugBuildArgs<'_>) -> Result<(), CliDebugEr
     };
     let layout = ImageLayout::init(&layout_dir)?;
 
-    let context_dir = args
-        .path
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("."));
+    let context_dir = resolved.context.as_path();
 
     let initial_breakpoints = parse_break_on(args.break_on)?;
 
@@ -79,13 +82,13 @@ pub(crate) fn run_debug_build(args: DebugBuildArgs<'_>) -> Result<(), CliDebugEr
     let rt = tokio::runtime::Runtime::new()?;
     eprintln!(
         "umf debug build: {}\n  layout: {}\n  (commands: [c]ontinue / [s]tep / [i]nspect / [b]reakpoint / [q]uit)\n",
-        args.path.display(),
+        resolved.recipe.display(),
         layout_dir.display(),
     );
 
     let result = rt.block_on(umf_builder::engine_build::build(
         &layout,
-        &context_dir,
+        context_dir,
         &ast,
         args.tag,
         &engine_options,
