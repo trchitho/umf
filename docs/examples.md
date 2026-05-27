@@ -159,16 +159,16 @@ TIMEZONE Europe/Paris
 
 The same component artifacts compose into different targets by varying the boot chain and ENTRYPOINT.
 
-### Unikernel payload
+### Appliance — single binary as PID 1 (UKI)
 
-A binary-path ENTRYPOINT runs the executable directly as PID 1 — no init system, no userland, no initramfs. Pair with `ROOTFS none` for the minimal unikernel shape; `FROM` still references the kernel artifact.
+A binary-path ENTRYPOINT runs the executable directly as PID 1 via the kernel's `init=` — no init system, no initramfs. `BOOTLOADER none` makes it a UKI: UMF wraps the kernel + command line in a `systemd-stub` `.efi` the firmware boots directly. `FIRMWARE uefi` targets a VM here; use `FIRMWARE none` for bare metal. `FROM` still references the kernel artifact.
 
 ```dockerfile
 FROM registry.example.com/kernels/linux:7.0
-FIRMWARE uefi
-BOOTLOADER none
+FIRMWARE uefi          # VM (use `none` for bare metal)
+BOOTLOADER none        # UKI — no separate bootloader
 ROOTFS none
-ENTRYPOINT /myapp
+ENTRYPOINT /myapp      # runs as PID 1 via init=/myapp
 
 ADD myapp /myapp
 ```

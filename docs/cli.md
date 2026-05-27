@@ -82,7 +82,7 @@ umf build . --disk-out ./disk.raw --disk-size $((4 * 1024 * 1024 * 1024))
 
 `umf run [OPTIONS] <REFERENCE> [CMD]...`
 
-Run a previously-built image. The target type is detected from the `org.imagilux.umf.type` label. Container artifacts run via the linked-in `libcontainer` runtime. VM boot is available through `umf-vmm` against a disk image (transitional flags below); bootc / unikernel runners are follow-ups and are rejected with a diagnostic pointing at the relevant issue.
+Run a previously-built image. The target type is detected from the `org.imagilux.umf.type` label. Container artifacts run via the linked-in `libcontainer` runtime. Bootable artifacts boot through `umf-vmm` against a disk image (transitional flags below) — the same path serves every bootable shape (classic or UKI, init-system or single-binary PID 1). Bare-metal artifacts (`FIRMWARE none`) are written to hardware rather than run here.
 
 Container:
 

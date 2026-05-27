@@ -8,7 +8,7 @@ For the project pitch, design rationale, and target matrix, see [Overview](index
 
 ## Build Order
 
-The build pipeline processes directives in a strict dependency order. Each major phase produces one or more OCI layers. For VM, bootc, and unikernel targets, the kernel binaries come from the artifact referenced by `FROM` — there is no separate `KERNEL` directive.
+The build pipeline processes directives in a strict dependency order. Each major phase produces one or more OCI layers. For bootable targets (bare metal and VM), the kernel binaries come from the artifact referenced by `FROM` — there is no separate `KERNEL` directive.
 
 ```
 FIRMWARE (L0) → BOOTLOADER (L0) → ROOTFS (L1) → kernel install from FROM (L2) → initramfs (L3, init-system builds only) → RUN/ADD/... (L4+)
@@ -17,7 +17,7 @@ FIRMWARE (L0) → BOOTLOADER (L0) → ROOTFS (L1) → kernel install from FROM (
 - **L0** — Boot partition: FIRMWARE creates the partition layout (GPT/ESP), BOOTLOADER installs into it. Single layer.
 - **L1** — Root filesystem: distro-specific base rootfs unpacked onto the root partition.
 - **L2** — Kernel: the `FROM` artifact (a kernel OCI image) is pulled and its `boot/vmlinuz-*` and `lib/modules/*` payload is installed onto L1.
-- **L3** — Initramfs: generated implicitly from L2's modules and L1's filesystem context when `ENTRYPOINT` is an init system (`systemd` or `openrc`). Skipped when `ENTRYPOINT` is a binary path (unikernel shape) — the kernel jumps straight to the binary, no initramfs needed. There is no separate INITRD directive; the builder picks the generator (dracut, mkinitramfs, mkinitfs, …) based on `ENTRYPOINT` and ROOTFS.
+- **L3** — Initramfs: generated implicitly from L2's modules and L1's filesystem context when `ENTRYPOINT` is an init system (`systemd` or `openrc`). Skipped when `ENTRYPOINT` is a binary path (appliance shape) — the kernel jumps straight to the binary via `init=`, no initramfs needed. There is no separate INITRD directive; the builder picks the generator (dracut, mkinitramfs, mkinitfs, …) based on `ENTRYPOINT` and ROOTFS.
 - **L4+** — User-space layers: RUN, ADD, ENV, etc. Each directive that produces a filesystem diff becomes one content-addressed layer; subsequent builds reuse layers whose input hash (the directive text plus the input context) matches a previously-emitted blob.
 
 Container targets skip L0–L3 entirely: `FROM <image>` (or `FROM scratch`) supplies the starting filesystem, then user-space layers stack on top.
@@ -43,7 +43,7 @@ The rule is single-sourced from the FROM type plus the companion directive conte
 - **`FROM scratch`** — blank starting point. Valid only for container builds; combining `FROM scratch` with `FIRMWARE` is rejected (a VM target has no kernel source). User-space layers (RUN, ADD, ENV, …) stack on top to construct the artifact from nothing.
 - **`FROM` resolves to a container-shaped artifact** (no boot chain — `org.imagilux.umf.type=container` or label absent) — valid for container builds. RUN executes in a container. User-space directives layer on top. `FIRMWARE` is not permitted in this context.
 - **`FROM` resolves to a kernel artifact** (`org.imagilux.umf.type=kernel`) — valid only when `FIRMWARE` is also present. The kernel binaries (`boot/vmlinuz-*` and `lib/modules/*`) from the artifact are installed at L2; see [Build Order](#build-order). Without `FIRMWARE`, the builder rejects — a kernel artifact is not a usable base image for container work.
-- **`FROM` resolves to a VM/bootc artifact** — not a valid `FROM` by itself; bootable artifacts are outputs, not starting points. The builder rejects with a clear error.
+- **`FROM` resolves to a bootable artifact** (`org.imagilux.umf.type=vm`) — not a valid `FROM` by itself; bootable artifacts are outputs, not starting points. The builder rejects with a clear error.
 
 Kernel and rootfs publishing are themselves ordinary container builds. A kernel build `FROM`s either `scratch` (and fetches, compiles, and installs the kernel through RUN steps) or a pre-built kernel-build-env (and runs a build script over the supplied `.config`). Either way, it writes `boot/vmlinuz-<release>` and `lib/modules/<release>/` to its filesystem and labels itself `org.imagilux.umf.type=kernel`. The output is a regular OCI image — what makes it a "kernel artifact" is the label plus the file layout, not a special build mode. Downstream VM builds reference it via `FROM` exactly like any other OCI image. The same shape applies to rootfs and bootloader publishing.
 
@@ -51,7 +51,7 @@ This is what makes UMF recursive. A kernel build `FROM`s a container-shaped kern
 
 ## Multi-Stage Builds
 
-A single UMF source file can declare multiple build stages, each with its own `FROM` and its own directive sequence. Stages are named with `FROM <ref> AS <name>` and the final stage determines the build target (its `FROM` + `FIRMWARE` shape selects VM / bootc / unikernel / container). Earlier stages produce intermediate artifacts whose files can be copied into the final stage with `ADD --from=<name> <src> <dst>`.
+A single UMF source file can declare multiple build stages, each with its own `FROM` and its own directive sequence. Stages are named with `FROM <ref> AS <name>` and the final stage determines the build target (its `FROM` + `FIRMWARE` shape selects container or a bootable target — bare metal / VM). Earlier stages produce intermediate artifacts whose files can be copied into the final stage with `ADD --from=<name> <src> <dst>`.
 
 Each stage is an independent OCI image internally; only the final stage's filesystem ends up in the published artifact. Intermediate stages serve as throwaway compile / build environments — toolchains, source trees, and build caches stay out of the shipped image.
 
@@ -105,7 +105,7 @@ The secret is mounted as a tmpfs file inside the `RUN` step's container or VM, s
 
 | Property  | Value |
 |-----------|-------|
-| Status    | Required (defaults to `scratch` for container builds; must be explicit for VM, bootc, and unikernel) |
+| Status    | Required (defaults to `scratch` for container builds; must be explicit — a kernel artifact — for bootable builds: bare metal / VM) |
 | Values    | `image_name:release` \| `scratch` |
 | Default   | `scratch` (container builds only) |
 | Multiple  | One per stage (multi-stage builds use `FROM ... AS <name>`) |
@@ -193,13 +193,18 @@ ARG <name>=<default>
 
 | Property | Value |
 |----------|-------|
-| Status   | Required for VM target; not permitted otherwise |
-| Values   | `uefi` \| `uefi-secure` |
+| Status   | Required for bootable targets; not permitted for container builds |
+| Values   | `none` \| `uefi` \| `uefi-secure` |
 | Default  | `uefi` (when only the keyword is present, no value) |
 
-Presence of `FIRMWARE` is the marker for VM intent: when set, `FROM` must resolve to a kernel artifact and the rest of the boot chain (BOOTLOADER, ROOTFS) is unlocked. Absent, the build is a container target.
+Presence of `FIRMWARE` is the marker for a **bootable** build: when set, `FROM` must resolve to a kernel artifact and the rest of the boot chain (BOOTLOADER, ROOTFS) is unlocked. Absent, the build is a container target.
 
-`FIRMWARE` creates L0 (the boot partition) according to the chosen value. UMF is UEFI-only; BIOS / MBR is not supported.
+The **value** selects the environment:
+
+- `none` — **bare metal**. The target hardware's own UEFI firmware boots the artifact; UMF ships no firmware. Deployed by writing the image to a physical disk.
+- `uefi` / `uefi-secure` — **VM**. The hypervisor supplies the firmware (e.g. OVMF). `uefi-secure` additionally intends Secure Boot.
+
+`FIRMWARE` creates L0 (the boot partition) — GPT/ESP, FAT32. UMF is UEFI-only; BIOS / MBR is not supported. The on-disk layout is identical for `none` and `uefi`; the value records intent (and drives whether `umf run` wires up a VMM firmware).
 
 Partition layout:
 
@@ -218,16 +223,20 @@ FIRMWARE uefi
 
 | Property | Value |
 |----------|-------|
-| Status   | Optional |
+| Status   | Optional (bootable builds) |
 | Values   | `grub` \| `systemd-boot` \| `none` |
 | Default  | `systemd-boot` |
 
-Installs the chosen bootloader onto the L0 boot partition.
+Selects how the kernel is loaded:
+
+- `systemd-boot` / `grub` — **classic**: the chosen bootloader is installed on the L0 boot partition and loads the kernel + initramfs via a loader entry.
+- `none` — **UKI** (Unified Kernel Image): no bootloader. The kernel, initramfs, and command line are wrapped in a single `systemd-stub` `.efi` placed at the ESP fallback path, which the firmware boots directly. UMF assembles the UKI at build time (via `ukify`), using the kernel from `FROM`, the initramfs (when the ENTRYPOINT is an init system), and the computed command line (`root=…`, plus `init=<binary>` for a binary ENTRYPOINT). Classic-vs-UKI is decided by this value alone — the `FROM` kernel artifact is unchanged either way.
 
 #### Example
 
 ```dockerfile
-BOOTLOADER systemd-boot
+BOOTLOADER systemd-boot   # classic
+BOOTLOADER none           # UKI — firmware boots the kernel .efi directly
 ```
 
 ### ROOTFS
@@ -301,7 +310,7 @@ WORKDIR <path>
 
 Executes a command inside the build environment. Each RUN produces a new layer (filesystem diff).
 
-The execution environment depends on the build target: VM / bootc / unikernel builds run the command in a micro-VM booted from the current layer state, container builds run it in a sealed container assembled from the same layers. The DSL surface is identical either way — only the underlying runner differs.
+The execution environment depends on the build target: bootable builds (bare metal / VM) run the command in a micro-VM booted from the current layer state, container builds run it in a sealed container assembled from the same layers. The DSL surface is identical either way — only the underlying runner differs.
 
 Supports both shell form and exec form, plus `--mount=type=secret` for sensitive build inputs (see [Build Secrets](#build-secrets)).
 
@@ -339,15 +348,15 @@ ADD --from=<stage> <source> <destination>
 
 | Property | Value |
 |----------|-------|
-| Status   | Required in VM and unikernel builds; optional in container (inherits from FROM otherwise) |
+| Status   | Required in bootable builds; optional in container (inherits from FROM otherwise) |
 | Values   | `systemd` \| `openrc` \| `<path>` \| `["<path>", "<arg>", …]` \| `none` |
 | Default  | Inherited from FROM in container builds; must be explicit in bootable builds |
 
 Defines PID 1 for the artifact. The value is interpreted polymorphically:
 
-- `systemd` — full systemd init. Typical for VM and bootc targets; the builder generates a systemd-shaped initramfs at L3 automatically.
+- `systemd` — full systemd init. Typical for bootable targets; the builder generates a systemd-shaped initramfs at L3 automatically.
 - `openrc` — OpenRC init (Alpine and similar). The builder generates an openrc-shaped initramfs at L3 automatically.
-- `<path>` (shell form) or `["<path>", "<arg>", …]` (exec form) — direct binary execution as PID 1. In bootable builds (FIRMWARE present), this is the unikernel shape: the kernel boots and jumps straight to the binary; no initramfs is generated. In container builds, the value is written to the image config's `ENTRYPOINT` field and runs under the consuming runtime's process model.
+- `<path>` (shell form) or `["<path>", "<arg>", …]` (exec form) — direct binary execution as PID 1. In bootable builds (FIRMWARE present), this is the **appliance** shape: the kernel boots straight into the binary via `init=<path>`, no init system and no initramfs (it remains a normal Linux kernel running a single process — not a library-OS unikernel). In container builds, the value is written to the image config's `ENTRYPOINT` field and runs under the consuming runtime's process model.
 - `none` — no init declared. Container target only; the consuming runtime supplies PID 1.
 
 The leading `/` (or the JSON-array exec form) disambiguates binary paths from the `systemd` / `openrc` / `none` keywords — bare strings without a leading `/` are reserved for the keyword values.
@@ -360,7 +369,7 @@ VM with systemd:
 ENTRYPOINT systemd
 ```
 
-Unikernel (binary boots as PID 1):
+Appliance — binary boots as PID 1 (no init system):
 
 ```dockerfile
 ENTRYPOINT /myapp

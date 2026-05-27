@@ -1,10 +1,10 @@
 # UMF — Universal Machine Format
 
-UMF is a declarative DSL that uses OCI image mechanics to produce **bootable** artifacts — from full VM disk images to unikernel payloads — through a Dockerfile-familiar syntax. It reuses the container/layer model (ephemeral execution environments, filesystem diffs, content-addressable layers) and extends it with directives for firmware, bootloaders, and init systems, treating `FROM` polymorphically as the kernel source in bootable builds. The target — VM, bootc, unikernel, or plain OCI container — is **inferred** from the directives, never declared.
+UMF is a declarative DSL that uses OCI image mechanics to produce **bootable** artifacts — bare-metal and VM disk images, classic or UKI, with an init system or a single binary as PID 1 — through a Dockerfile-familiar syntax. It reuses the container/layer model (ephemeral execution environments, filesystem diffs, content-addressable layers) and extends it with directives for firmware, bootloaders, and init systems, treating `FROM` polymorphically as the kernel source in bootable builds. The target — a plain OCI container or a bootable artifact — is **inferred** from the directives, never declared.
 
 ## Core principles
 
-- **One DSL, multiple targets**: the same directive set produces VM images, bootc images, unikernel payloads, and standard OCI container images.
+- **One DSL, multiple targets**: the same directive set produces standard OCI container images and bootable disk images (bare-metal or VM; classic-bootloader or UKI; init-system or single-binary PID 1).
 - **OCI-native distribution**: all artifacts — including intermediate components like pre-built kernels — are OCI images stored in standard registries.
 - **Sovereignty-first**: every artifact can be built from source with zero network dependencies. Registries and caches accelerate but are never required.
 - **Composable supply chain**: individual components (kernels, bootloaders, rootfs) are independently versioned OCI artifacts the builder resolves through a uniform pull-or-build pipeline.

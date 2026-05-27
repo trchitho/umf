@@ -32,7 +32,7 @@ The target is inferred from the recipe — presence of `FIRMWARE` is the switch 
 
 **Container target** (no `FIRMWARE`): `FROM <image>` / `scratch` supplies the starting filesystem; RUN / ADD / ENV / … stack user-space layers on top. Everything runs in-process through `umf-engine`.
 
-**VM / bootc / unikernel target** (`FIRMWARE` present): the boot-driven build order applies —
+**Bootable target** (`FIRMWARE` present — `none` = bare metal, `uefi` = VM): the boot-driven build order applies —
 
 ```text
 L0  FIRMWARE + BOOTLOADER     GPT/ESP boot partition (UEFI-only)
@@ -40,7 +40,7 @@ L1  ROOTFS                    distro base userland on the root partition
 L2  kernel install from FROM  FROM resolves to a kernel artifact; its
                               boot/vmlinuz-* + lib/modules/* land on L1
 L3  initramfs (implicit)      generated when ENTRYPOINT is systemd/openrc;
-                              skipped for a binary-path ENTRYPOINT (unikernel)
+                              skipped for a binary-path ENTRYPOINT (init=, appliance)
 L4+ RUN / ADD / ENV / …       user-space; RUN runs in a micro-VM booted from
                               the current layer state
 ```
@@ -76,7 +76,7 @@ registry  →  local layout cache  →  build from source
 
 `umf-oci` owns this: a v2 registry client (pull / push), an on-disk **image-layout cache** (default `$XDG_CACHE_HOME/umf/oci-layout`, overridable with `--layout-dir`), and OCI Image Layout archive import/export (`umf save` / `load`, round-tripping with skopeo and `docker save`). When the cache already holds a digest, the resolver short-circuits the pull — which is what lets a pre-warmed, air-gapped node build with no network at all (see [Examples → Air-gapped operation](examples.md#air-gapped-operation)).
 
-Artifacts self-describe via the `org.imagilux.umf.type` label (`container` / `kernel` / `rootfs` / `bootloader` / `vm` / `bootc`); the builder reads it during **L0 introspection** to validate `FROM` against the companion directives (see [L0 Introspection](specification.md#l0-introspection)).
+Artifacts self-describe via the `org.imagilux.umf.type` label (`container` / `kernel` / `rootfs` / `bootloader` / `vm`); the builder reads it during **L0 introspection** to validate `FROM` against the companion directives (see [L0 Introspection](specification.md#l0-introspection)).
 
 ## Daemonless, with a process registry
 
