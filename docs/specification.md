@@ -49,6 +49,22 @@ Kernel and rootfs publishing are themselves ordinary container builds. A kernel 
 
 This is what makes UMF recursive. A kernel build `FROM`s a container-shaped kernel-build-env. That env was itself built `FROM debian:bookworm`, also container-shaped. Walking the chain requires no special cases — the same introspection rule applies at every level.
 
+## Boot-manifest labels
+
+A **bootable OS image** — one built `FROM` a `type=kernel` artifact — carries a small set of `org.imagilux.umf.*` labels (alongside `type`) that make it *self-describing for projection*. The projection step (`umf compile`) reads them to assemble a bootable disk from the image **alone** — no recipe, no out-of-band parameters. They are emitted by the builder, not authored directly.
+
+| Label | Meaning | Values |
+|-------|---------|--------|
+| `org.imagilux.umf.entrypoint` | PID-1 mode | `systemd` / `openrc` (init system + generated initramfs) · `appliance` (binary as PID 1 via `init=`, no initramfs) · `none` |
+| `org.imagilux.umf.kernel.release` | Embedded kernel release | e.g. `7.0.0`; modules at `/usr/lib/modules/<release>/` |
+| `org.imagilux.umf.kernel.vmlinuz` | Path to the kernel image within the rootfs | e.g. `/boot/vmlinuz-7.0.0` |
+| `org.imagilux.umf.kernel.cmdline` | Extra kernel cmdline appended at projection | the appliance `init=<path> [-- args]` fragment; empty for init systems |
+| `org.imagilux.umf.initramfs` | Path to the generated initramfs within the rootfs | absent ⇒ appliance (no initramfs) |
+| `org.imagilux.umf.rootfs.fs` | Root-partition filesystem the projector formats | `squashfs` · `erofs` · `ext4` |
+| `org.imagilux.umf.bootloader` | Kernel packaging the projector applies | `systemd-boot` / `grub` (classic) · `none` (UKI) — *reserved* |
+
+The `root=` / `rootfstype=` / console portions of the kernel command line are derived by the projector from the partition layout and `rootfs.fs`; only `kernel.cmdline` is carried on the image. Because the disk is derived entirely from these labels plus the image's ordinary layers, the same OCI image is both a `podman`-runnable container **and** a projectable bootable artifact — "bootable" is additive metadata, not a distinct artifact kind.
+
 ## Multi-Stage Builds
 
 A single UMF source file can declare multiple build stages, each with its own `FROM` and its own directive sequence. Stages are named with `FROM <ref> AS <name>` and the final stage determines the build target (its `FROM` + `FIRMWARE` shape selects container or a bootable target — bare metal / VM). Earlier stages produce intermediate artifacts whose files can be copied into the final stage with `ADD --from=<name> <src> <dst>`.

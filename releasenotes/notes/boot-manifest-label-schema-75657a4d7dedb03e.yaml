@@ -1,0 +1,10 @@
+---
+other:
+  - |
+    Reserved the **boot-manifest label schema** under the ``org.imagilux.umf.*``
+    namespace: ``entrypoint``, ``kernel.release``, ``kernel.vmlinuz``,
+    ``kernel.cmdline``, ``initramfs``, ``rootfs.fs``, and ``bootloader``. These
+    make a bootable OS image self-describing so the forthcoming ``umf compile``
+    step can project a bootable disk from the image alone. No behaviour change
+    yet — the keys are defined and documented ahead of the builder that emits
+    them and the projector that reads them.
