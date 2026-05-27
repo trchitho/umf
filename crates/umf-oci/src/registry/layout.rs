@@ -452,10 +452,22 @@ pub fn sha256_digest(data: &[u8]) -> String {
 }
 
 /// Split a spec-form digest `algo:hex` into its parts.
+///
+/// The `hex` half is required to be non-empty and **purely hexadecimal**.
+/// Both [`ImageLayout::blob_path`] and [`ImageLayout::erofs_cache_path`]
+/// join `hex` straight into a filesystem path, and digests arrive from
+/// untrusted image manifests/configs — so a `hex` containing `/`, `.`,
+/// `\`, or a second `:` would let a malicious `diff_id` (e.g.
+/// `sha256:../../etc/x` or `sha256:/abs/path`) escape the layout via
+/// `PathBuf::join`. Restricting `hex` to `[0-9a-fA-F]` makes traversal
+/// and absolute paths un-representable; the charset gate is the security
+/// boundary, so it lives here at the single chokepoint.
 pub(crate) fn split_digest(digest: &str) -> Result<(&str, &str), RegistryError> {
     digest
         .split_once(':')
-        .filter(|(algo, hex)| !algo.is_empty() && !hex.is_empty())
+        .filter(|(algo, hex)| {
+            !algo.is_empty() && !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        })
         .ok_or_else(|| RegistryError::MalformedDigest(digest.to_string()))
 }
 
@@ -634,6 +646,44 @@ mod tests {
                 RegistryError::MalformedDigest(_)
             ));
         }
+    }
+
+    /// A non-hex `hex` half (path separators, `..`, absolute path) must be
+    /// rejected before it can be joined into a filesystem path — otherwise
+    /// a malicious image's digest / diff_id escapes the layout (see #150).
+    #[test]
+    fn digest_paths_reject_traversal_hex() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let payloads = [
+            "sha256:../../etc/passwd",
+            "sha256:/etc/cron.d/pwn",
+            "sha256:..",
+            "sha256:abc/def",
+            "sha256:a.b",
+        ];
+        for bad in payloads {
+            assert!(
+                matches!(
+                    layout.blob_path(bad).expect_err("blob_path must reject"),
+                    RegistryError::MalformedDigest(_)
+                ),
+                "blob_path accepted traversal digest {bad:?}"
+            );
+            assert!(
+                matches!(
+                    layout
+                        .erofs_cache_path(bad)
+                        .expect_err("erofs_cache_path must reject"),
+                    RegistryError::MalformedDigest(_)
+                ),
+                "erofs_cache_path accepted traversal diff_id {bad:?}"
+            );
+        }
+        // A well-formed sha256 still resolves to a path inside the layout.
+        let good = format!("sha256:{}", "ab".repeat(32));
+        assert!(layout.erofs_cache_path(&good).is_ok());
+        assert!(layout.blob_path(&good).is_ok());
     }
 
     #[test]
