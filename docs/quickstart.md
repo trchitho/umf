@@ -27,14 +27,14 @@ Detected runtimes on this host:
   container runtime: linked-in (umf-engine + libcontainer) — always available; powers both `umf build` and `umf run` without any external container CLI
 ```
 
-Pass a recipe to scope the check to one build: `umf doctor ./hello.umf`.
+Pass a recipe — or a directory holding a `Containerfile`/`Dockerfile` — to scope the check to one build: `umf doctor .`.
 
 ## Build a container
 
 Write a recipe — UMF reuses Dockerfile-familiar syntax. No `FIRMWARE` directive means this is a [container target](compatibility.md#container):
 
 ```dockerfile
-# hello.umf
+# Containerfile
 FROM scratch
 ROOTFS alpine:3.21
 RUN apk add --no-cache nginx
@@ -44,8 +44,10 @@ ENTRYPOINT ["/usr/sbin/nginx", "-g", "daemon off;"]
 ```
 
 ```bash
-umf build --tag local/hello:1.0 ./hello.umf
+umf build --tag local/hello:1.0 .
 ```
+
+`umf build .` discovers a `Containerfile` (then `Dockerfile`) in the given directory, Docker-style, and uses that directory as the build context. Pass an explicit recipe file of any name, or point `-f`/`--file` at one anywhere — the `.umf` extension is a convention, not a requirement.
 
 The build runs entirely **in-process** — `libcontainer` + overlayfs, no `docker build`, no host container daemon. RUN steps execute in a sealed container assembled from the layers; each directive that writes to the filesystem becomes one content-addressed layer, and re-runs reuse cached layers whose input hash is unchanged.
 
@@ -70,9 +72,9 @@ umf ps                      # every build/run umf has launched (umf is daemonles
 ## Share it
 
 ```bash
-umf build --tag registry.example.com/hello:1.0 --push ./hello.umf   # build + push
-umf push registry.example.com/hello:1.0                             # push an existing ref
-umf pull debian:bookworm                                            # pre-warm a FROM base
+umf build --tag registry.example.com/hello:1.0 --push .   # build + push
+umf push registry.example.com/hello:1.0                   # push an existing ref
+umf pull debian:bookworm                                  # pre-warm a FROM base
 ```
 
 Credentials resolve in order: `--username` + `--password-stdin`, then `UMF_REGISTRY_USERNAME` / `UMF_REGISTRY_PASSWORD`, then `~/.docker/config.json`. Add `--insecure-registry` for a plain-HTTP local `registry:2`.
@@ -82,7 +84,7 @@ Credentials resolve in order: `--username` + `--password-stdin`, then `UMF_REGIS
 Add `FIRMWARE` and point `FROM` at a kernel artifact to switch to the [VM target](compatibility.md#vm). The VM target emits a sparse raw disk image:
 
 ```bash
-umf build ./vm.umf --disk-out ./disk.raw          # sparse raw disk image
+umf build . --disk-out ./disk.raw                 # sparse raw disk image
 umf run --vmm=qemu --disk ./disk.raw -p 8080:80   # boot it under QEMU
 ```
 

@@ -15,7 +15,7 @@ A kernel is the output of an ordinary container build that writes the compiled `
 The standard shape sits on top of a published `kernel-build-env` that supplies the toolchain:
 
 ```dockerfile
-# kernel-linux-7.0.umf
+# Containerfile
 FROM imagilux/kernel-build-env:1.0
 ADD ./config/default /.config
 RUN /usr/local/bin/build-linux 7.0
@@ -44,7 +44,7 @@ Downstream VM builds reference the result via `FROM registry.example.com/kernels
 The build env that the kernel build `FROM`s is itself a UMF artifact — no hidden builder magic, no implicit toolchain injection. It's a container target (filesystem + tools, no boot chain), built and published like any other component:
 
 ```dockerfile
-# kernel-build-env-1.0.umf
+# Containerfile
 FROM debian:bookworm
 
 RUN apt-get update && \
@@ -70,7 +70,7 @@ Variants are just different artifacts: swap `gcc` for `clang lld llvm`, retag as
 The same pattern produces a reusable rootfs — typically an org's hardened or pre-provisioned baseline. Layer your customisation on top of a vanilla distribution rootfs, then publish under your org's namespace.
 
 ```dockerfile
-# myorg-base-1.0.umf
+# Containerfile
 FROM scratch
 ROOTFS debian:bookworm
 
@@ -104,7 +104,7 @@ ROOTFS myorg-base:1.0
 Bootloaders follow the same shape: a UMF build whose output is the bootloader binary + assets, published under your registry. Downstream builds reference it via `BOOTLOADER <name>`. Use this when you need a signed or pinned bootloader (Secure Boot, fleet-locked GRUB config) instead of the upstream-tracking default.
 
 ```dockerfile
-# myorg-grub-2.12.umf
+# Containerfile
 FROM scratch
 ROOTFS debian:bookworm
 
@@ -221,7 +221,7 @@ From this point onward, any build whose `FROM` resolves to one of the pre-loaded
 
 ```bash
 # Build a derivative image; nothing reaches the network.
-umf build -t local/derivative:1.0 ./my-recipe.umf
+umf build -t local/derivative:1.0 .
 ```
 
 To verify the layout contents at any time:

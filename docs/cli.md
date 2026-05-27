@@ -15,22 +15,32 @@ Available on every subcommand:
 | `--trace-output <stderr\|stdout\|PATH>` | Where traces go. Default `stderr`. |
 | `--trace-level <trace\|debug\|info\|warn\|error>` | Level filter; sugar over `RUST_LOG` (which wins when set). |
 
+## Recipe input
+
+`build`, `parse`, `debug build`, and `bench` resolve the recipe Docker-style (`doctor` does too, for scoping):
+
+| Form | Behaviour |
+|------|-----------|
+| `umf build <dir>` / `umf build` (no path) | Discover `Containerfile`, then `Dockerfile`, inside the directory (default `.`); that directory is the build context. |
+| `umf build <file>` | Use that file as the recipe — any name; the `.umf` extension is a convention, not a requirement. Context is the file's directory. |
+| `umf build -f <file> [dir]` | `-f` / `--file` points at a recipe of any name anywhere, bypassing discovery; the positional then names the build-context directory (mirrors `docker build -f`). |
+
 ## Authoring
 
 ### `umf parse`
 
-`umf parse [--format table|json|debug] <PATH>`
+`umf parse [--format table|json|debug] [-f <PATH>] [PATH]`
 
-Parse a `.umf` file and print the AST without building. `table` (default) is a per-directive summary; `json` includes spans, for tooling/IDEs; `debug` is the raw Rust representation.
+Parse a recipe and print the AST without building (recipe resolution as in [Recipe input](#recipe-input)). `table` (default) is a per-directive summary; `json` includes spans, for tooling/IDEs; `debug` is the raw Rust representation.
 
 ```bash
-umf parse ./app.umf
-umf parse --format json ./app.umf | jq '.directives[].kind'
+umf parse .
+umf parse --format json . | jq '.directives[].kind'
 ```
 
 ### `umf build`
 
-`umf build [OPTIONS] <PATH>`
+`umf build [OPTIONS] [-f <PATH>] [PATH]`
 
 Build a recipe. The target is **inferred**: `FIRMWARE` present → VM target (sparse disk image); absent → container target (OCI image).
 
@@ -38,6 +48,7 @@ Container target:
 
 | Flag | Purpose |
 |------|---------|
+| `-f` / `--file <PATH>` | Recipe of any name, anywhere — bypasses `Containerfile`/`Dockerfile` discovery; the positional then names the context dir. See [Recipe input](#recipe-input). |
 | `--tag <REF>` | Reference the image is registered under. Required for container builds. |
 | `--push` | Push to the registry implied by `--tag` after building. |
 | `--insecure-registry` | Allow plain-HTTP push (local `registry:2`). |
@@ -58,10 +69,11 @@ VM target:
 | `--staging-keep <PATH>` | Persist the unpacked staging tree after the build (debugging). |
 
 ```bash
-umf build --tag local/app:1.0 ./app.umf
-umf build --tag reg.example.com/app:1.0 --push ./app.umf
-umf build --secret id=signkey,src=./key.pem --tag local/app:1.0 ./app.umf
-umf build ./vm.umf --disk-out ./disk.raw --disk-size $((4 * 1024 * 1024 * 1024))
+umf build --tag local/app:1.0 .
+umf build --tag reg.example.com/app:1.0 --push .
+umf build --secret id=signkey,src=./key.pem --tag local/app:1.0 .
+umf build -f recipes/web.umf --tag local/app:1.0 .   # explicit recipe of any name + context dir
+umf build . --disk-out ./disk.raw --disk-size $((4 * 1024 * 1024 * 1024))
 ```
 
 ## Running
@@ -168,17 +180,17 @@ Report which host runtimes UMF needs and what's installed. With a recipe, scope 
 
 ### `umf debug build`
 
-`umf debug build <recipe>`
+`umf debug build [-f <PATH>] [PATH]`
 
 Step through a container build directive-by-directive. The build pauses before each RUN / ADD / metadata directive and offers a small REPL — continue / step / inspect / breakpoint / quit — so you can walk a recipe and see what each directive does without rebuilding from scratch.
 
 ### `umf bench`
 
-`umf bench [--runs N] [--warmup N] [--cold-only] [--format text|json] [--tag REF] <PATH>`
+`umf bench [--runs N] [--warmup N] [--cold-only] [--format text|json] [--tag REF] [-f <PATH>] [PATH]`
 
 Benchmark a recipe: one cold-cache build plus N warm-cache runs (default 5), reporting median / p99 / min / max wall-clock alongside cache-determinism flags (layer count + total bytes should be invariant across warm runs of a deterministic recipe). The registry is never contacted. `--format json` emits a structured `BenchReport` for CI regression tracking.
 
 ```bash
-umf bench ./app.umf --runs 10
-umf bench ./app.umf --cold-only --format json
+umf bench . --runs 10
+umf bench . --cold-only --format json
 ```
