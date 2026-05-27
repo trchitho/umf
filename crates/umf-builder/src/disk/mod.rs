@@ -41,6 +41,7 @@ use umf_oci::staging::{BuildStaging, StagingError};
 
 mod partition;
 mod run;
+mod uki;
 mod validate;
 
 use partition::{compute_disk_plan, populate_esp, write_gpt, write_rootfs_partition};
@@ -103,9 +104,11 @@ pub enum DiskBuildError {
     )]
     VmRequiresKernelFromRef,
 
-    /// FIRMWARE directive is required for the VM target — its presence is
-    /// what marks VM intent.
-    #[error("FIRMWARE is required for the VM target (only `uefi` and `uefi-secure` accepted)")]
+    /// FIRMWARE directive is required for a bootable build — its presence is
+    /// what marks bootable intent (VM or bare metal).
+    #[error(
+        "FIRMWARE is required for a bootable build (`none` = bare metal, `uefi`/`uefi-secure` = VM)"
+    )]
     MissingFirmware,
 
     /// `FIRMWARE uefi-secure` was declared but Secure Boot key delivery is
@@ -117,6 +120,19 @@ pub enum DiskBuildError {
     /// `none` ship; `grub` lands later.
     #[error("BOOTLOADER {0} is not implemented in this release")]
     UnsupportedBootloader(&'static str),
+
+    /// `BOOTLOADER none` packages the kernel as a UKI, which requires
+    /// `ukify` (systemd-ukify) on `PATH`. Unlike erofs there is no fallback:
+    /// a UKI is the only way to boot with no bootloader.
+    #[error(
+        "BOOTLOADER none builds a UKI, which requires `ukify` (systemd-ukify) on PATH — \
+         install it, or use `BOOTLOADER systemd-boot`"
+    )]
+    UkifyUnavailable,
+
+    /// `ukify` was invoked but failed to assemble the UKI.
+    #[error("UKI assembly (ukify) failed: {0}")]
+    UkifyFailed(String),
 
     /// A directive that isn't yet wired into the VM target was encountered.
     /// ADD / SHELL / USER / WORKDIR are deferred to follow-ups; this error
@@ -1107,8 +1123,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initramfs_skipped_when_entrypoint_is_binary_path() {
-        // Unikernel-shaped build: ENTRYPOINT is a binary path, no initramfs.
+    async fn binary_entrypoint_bootloader_none_builds_a_uki() {
+        // BOOTLOADER none + a binary ENTRYPOINT → a UKI on the ESP fallback
+        // path (no loader entry, no loose kernel), with `init=/myapp` baked
+        // into the embedded cmdline and no initramfs (appliance shape).
+        // Requires ukify, so skip when it's unavailable.
+        if !uki::ukify_available() {
+            eprintln!("skipping UKI build test: ukify (systemd-ukify) not installed");
+            return;
+        }
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
         let ast = parse(
@@ -1134,8 +1157,6 @@ mod tests {
         assert!(out.initrd_report.is_none());
         assert!(out.bootloader_source.is_none());
 
-        // The boot entry must point the kernel straight at the binary as
-        // PID 1 (`init=/myapp`) with no initramfs line.
         let esp_file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1144,16 +1165,25 @@ mod tests {
         let view = PartitionView::new(esp_file, out.esp_start_bytes, out.esp_size_bytes);
         let fs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
         let root = fs.root_dir();
-        let loader_dir = root.open_dir("loader").expect("loader");
-        let entries_dir = loader_dir.open_dir("entries").expect("entries");
-        let mut entry = entries_dir.open_file("umf.conf").expect("umf.conf");
-        let mut entry_bytes = Vec::new();
-        entry.read_to_end(&mut entry_bytes).expect("read entry");
-        let entry_str = std::str::from_utf8(&entry_bytes).expect("utf-8");
-        assert!(entry_str.contains("init=/myapp"), "entry: {entry_str}");
+
+        // The UKI is at the firmware fallback path; there is no loader/ tree.
         assert!(
-            !entry_str.contains("initrd "),
-            "unikernel boot entry must carry no initrd line: {entry_str}"
+            root.open_dir("loader").is_err(),
+            "UKI build must not write a loader/ tree"
+        );
+        let boot = root
+            .open_dir("EFI")
+            .expect("EFI")
+            .open_dir("BOOT")
+            .expect("BOOT");
+        let mut uki = boot.open_file("BOOTX64.EFI").expect("UKI at fallback path");
+        let mut uki_bytes = Vec::new();
+        uki.read_to_end(&mut uki_bytes).expect("read uki");
+        assert_eq!(&uki_bytes[..2], b"MZ", "UKI must be a PE/EFI binary");
+        let needle = b"init=/myapp";
+        assert!(
+            uki_bytes.windows(needle.len()).any(|w| w == needle),
+            "UKI must embed `init=/myapp` in its cmdline"
         );
     }
 
@@ -1161,6 +1191,11 @@ mod tests {
     async fn firmware_none_builds_a_bare_metal_disk() {
         // `FIRMWARE none` (bare metal) routes to the same bootable disk
         // build as `uefi`; the only difference is the recorded firmware kind.
+        // Uses BOOTLOADER none (UKI), so it needs ukify — skip without it.
+        if !uki::ukify_available() {
+            eprintln!("skipping bare-metal disk test: ukify (systemd-ukify) not installed");
+            return;
+        }
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
         let ast = parse(

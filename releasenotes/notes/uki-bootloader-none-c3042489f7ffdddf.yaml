@@ -1,0 +1,23 @@
+---
+features:
+  - |
+    `BOOTLOADER none` now builds a **UKI** (Unified Kernel Image) instead of
+    an unbootable disk. With no bootloader, the firmware can't supply a
+    kernel command line or initramfs, so UMF wraps the kernel, the
+    (optional) generated initramfs, and the computed command line
+    (`root=…`, plus `init=<binary>` for a binary ENTRYPOINT) into a single
+    `systemd-stub` `.efi` via `ukify`, placed at the ESP fallback path
+    (`/EFI/BOOT/BOOTX64.EFI`) for the firmware to boot directly — no
+    `loader/` tree, no loose kernel. This works for both VM (`FIRMWARE
+    uefi`, booted by OVMF) and bare metal (`FIRMWARE none`). `BOOTLOADER
+    systemd-boot`/`grub` (classic) is unchanged. The kernel artifact stays a
+    plain `vmlinuz`; UKI assembly happens in the consuming build, so the
+    classic-vs-UKI choice is purely the `BOOTLOADER` value.
+upgrade:
+  - |
+    `BOOTLOADER none` builds now require `ukify` (the `systemd-ukify`
+    package) on `PATH` — there is no fallback, since a UKI is the only way
+    to boot with no bootloader. A clear error is raised if it's missing.
+    Classic `BOOTLOADER systemd-boot`/`grub` builds are unaffected and need
+    no new tooling. (Previously `BOOTLOADER none` produced a disk that
+    wouldn't actually boot.)

@@ -215,56 +215,90 @@ pub(super) fn populate_esp(
 
     let fs = FileSystem::new(view, FsOptions::new())?;
 
+    // The kernel command line is shared by both packaging paths: it's the
+    // `options` line of the classic loader entry, and the `.cmdline` section
+    // baked into the UKI.
+    let cmdline = boot_cmdline(extra_cmdline);
+
     {
         let root = fs.root_dir();
+        let efi = root.create_dir("EFI")?;
+        let boot = efi.create_dir("BOOT")?;
+        let fallback = architecture.uefi_fallback_filename();
 
-        if let Some(artifact) = bootloader {
-            let efi = root.create_dir("EFI")?;
-            let boot = efi.create_dir("BOOT")?;
-            let mut bootx = boot.create_file(architecture.uefi_fallback_filename())?;
-            bootx.write_all(&artifact.bytes)?;
-            bootx.flush()?;
+        match bootloader {
+            // ── UKI (BOOTLOADER none): no bootloader. Wrap the kernel +
+            //    initramfs + cmdline in a single systemd-stub `.efi` the
+            //    firmware boots directly from the ESP fallback path. ──
+            None => {
+                let uki = super::uki::build_uki(
+                    &kernel.vmlinuz,
+                    initrd.map(|(b, _)| b),
+                    &cmdline,
+                    &kernel.release,
+                )?;
+                let mut bootx = boot.create_file(fallback)?;
+                bootx.write_all(&uki)?;
+                bootx.flush()?;
+                // No loader/ tree and no loose vmlinuz/initrd — the UKI is
+                // self-contained.
+            }
+
+            // ── Classic (BOOTLOADER systemd-boot/grub): install the
+            //    bootloader on the ESP; it loads a loose kernel + initrd via
+            //    a loader entry. ──
+            Some(artifact) => {
+                let mut bootx = boot.create_file(fallback)?;
+                bootx.write_all(&artifact.bytes)?;
+                bootx.flush()?;
+
+                let loader_dir = root.create_dir("loader")?;
+                let mut loader_conf = loader_dir.create_file("loader.conf")?;
+                loader_conf.write_all(DEFAULT_LOADER_CONF.as_bytes())?;
+                loader_conf.flush()?;
+
+                let vmlinuz_name = kernel
+                    .vmlinuz
+                    .file_name()
+                    .ok_or_else(|| io::Error::other("kernel vmlinuz path has no filename"))?
+                    .to_string_lossy()
+                    .into_owned();
+
+                let mut src = std::fs::File::open(&kernel.vmlinuz)?;
+                let mut dst = root.create_file(&vmlinuz_name)?;
+                std::io::copy(&mut src, &mut dst)?;
+                dst.flush()?;
+
+                let initrd_line = if let Some((initrd_bytes, initrd_name)) = initrd {
+                    let mut initrd_dst = root.create_file(initrd_name)?;
+                    initrd_dst.write_all(initrd_bytes)?;
+                    initrd_dst.flush()?;
+                    format!("initrd /{initrd_name}\n")
+                } else {
+                    String::new()
+                };
+
+                let entries_dir = loader_dir.create_dir("entries")?;
+                let mut entry = entries_dir.create_file(LOADER_ENTRY_NAME)?;
+                let entry_body = format!(
+                    "title UMF\nversion {release}\nlinux /{vmlinuz}\n{initrd_line}options {cmdline}\n",
+                    release = kernel.release,
+                    vmlinuz = vmlinuz_name,
+                );
+                entry.write_all(entry_body.as_bytes())?;
+                entry.flush()?;
+            }
         }
-
-        let loader_dir = root.create_dir("loader")?;
-        let mut loader_conf = loader_dir.create_file("loader.conf")?;
-        loader_conf.write_all(DEFAULT_LOADER_CONF.as_bytes())?;
-        loader_conf.flush()?;
-
-        let vmlinuz_name = kernel
-            .vmlinuz
-            .file_name()
-            .ok_or_else(|| io::Error::other("kernel vmlinuz path has no filename"))?
-            .to_string_lossy()
-            .into_owned();
-
-        let mut src = std::fs::File::open(&kernel.vmlinuz)?;
-        let mut dst = root.create_file(&vmlinuz_name)?;
-        std::io::copy(&mut src, &mut dst)?;
-        dst.flush()?;
-
-        let initrd_line = if let Some((initrd_bytes, initrd_name)) = initrd {
-            let mut initrd_dst = root.create_file(initrd_name)?;
-            initrd_dst.write_all(initrd_bytes)?;
-            initrd_dst.flush()?;
-            format!("initrd /{initrd_name}\n")
-        } else {
-            String::new()
-        };
-
-        let entries_dir = loader_dir.create_dir("entries")?;
-        let mut entry = entries_dir.create_file(LOADER_ENTRY_NAME)?;
-        let entry_body = format!(
-            "title UMF\nversion {release}\nlinux /{vmlinuz}\n{initrd_line}options \
-             root=/dev/vda2 rootfstype=squashfs ro console=ttyS0,115200n8{extra_cmdline}\n",
-            release = kernel.release,
-            vmlinuz = vmlinuz_name,
-        );
-        entry.write_all(entry_body.as_bytes())?;
-        entry.flush()?;
     }
     fs.unmount()?;
     Ok(())
+}
+
+/// The kernel command line shared by the classic loader entry and the UKI.
+/// `extra_cmdline` carries the ` init=<binary> [-- args]` fragment for a
+/// binary ENTRYPOINT (empty for init-system builds).
+fn boot_cmdline(extra_cmdline: &str) -> String {
+    format!("root=/dev/vda2 rootfstype=squashfs ro console=ttyS0,115200n8{extra_cmdline}")
 }
 
 /// `loader/loader.conf` — pick the UMF entry by default with a short
