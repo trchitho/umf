@@ -196,10 +196,10 @@ pub(super) fn populate_esp(
     initrd: Option<(&[u8], &str)>,
     architecture: Architecture,
     // Extra kernel-cmdline tokens appended verbatim to the boot entry's
-    // `options` line. Empty for init-system (VM) builds; for a unikernel
+    // `options` line. Empty for init-system builds; for an appliance
     // (binary ENTRYPOINT) it carries ` init=<binary> [-- args]` so the
     // kernel execs the binary as PID 1. Caller-built; see
-    // `super::unikernel_init_cmdline`.
+    // `super::appliance_init_cmdline`.
     extra_cmdline: &str,
 ) -> Result<(), DiskBuildError> {
     let file = OpenOptions::new().read(true).write(true).open(disk_path)?;

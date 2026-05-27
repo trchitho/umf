@@ -362,14 +362,14 @@ pub struct DiskBuildOutput {
 
 // ── Public entry ────────────────────────────────────────────────────────────
 
-/// Build the extra kernel-cmdline fragment for a unikernel build — a
+/// Build the extra kernel-cmdline fragment for an appliance build — a
 /// binary `ENTRYPOINT` runs directly as PID 1, so the kernel needs
 /// `init=<binary>` (with any args after `--`, which the kernel passes to
 /// init). Returns `None` for init-system (`systemd`/`openrc`) and `none`
 /// ENTRYPOINTs, where the default init / generated initramfs handles PID 1.
 /// The leading space lets the caller append it to the `options` line
 /// unconditionally (`None` → empty → cmdline unchanged).
-fn unikernel_init_cmdline(init: &EntrypointInit) -> Option<String> {
+fn appliance_init_cmdline(init: &EntrypointInit) -> Option<String> {
     let argv: Vec<String> = match init {
         // Shell form preserves the command as one string; split on
         // whitespace to recover argv (the binary path + its args).
@@ -538,10 +538,10 @@ pub async fn build_vm(
     let esp_start = part_layout.esp_first_lba * LOGICAL_BLOCK_SIZE;
     let esp_size = part_layout.esp_size_lba * LOGICAL_BLOCK_SIZE;
 
-    // Unikernel shape: a binary ENTRYPOINT becomes the kernel's `init=`,
+    // Appliance shape: a binary ENTRYPOINT becomes the kernel's `init=`,
     // so it runs as PID 1 directly (no init system, no initramfs). Empty
     // for init-system builds, leaving the cmdline unchanged.
-    let extra_cmdline = unikernel_init_cmdline(&entrypoint_init).unwrap_or_default();
+    let extra_cmdline = appliance_init_cmdline(&entrypoint_init).unwrap_or_default();
 
     populate_esp(
         disk_path,
@@ -1222,7 +1222,7 @@ mod tests {
         assert!(disk.is_file(), "bare-metal disk image should be written");
     }
 
-    // ── unikernel_init_cmdline (pure helper) ────────────────────────────
+    // ── appliance_init_cmdline (pure helper) ────────────────────────────
     fn sp(s: &str) -> umf_core::ast::Spanned<String> {
         umf_core::ast::Spanned::new(s.to_string(), umf_core::ast::Span::new(0, 0))
     }
@@ -1230,11 +1230,11 @@ mod tests {
     #[test]
     fn unikernel_cmdline_path_form() {
         assert_eq!(
-            unikernel_init_cmdline(&EntrypointInit::Path(sp("/myapp"))),
+            appliance_init_cmdline(&EntrypointInit::Path(sp("/myapp"))),
             Some(" init=/myapp".to_string())
         );
         assert_eq!(
-            unikernel_init_cmdline(&EntrypointInit::Path(sp("/myapp --flag value"))),
+            appliance_init_cmdline(&EntrypointInit::Path(sp("/myapp --flag value"))),
             Some(" init=/myapp -- --flag value".to_string())
         );
     }
@@ -1243,15 +1243,15 @@ mod tests {
     fn unikernel_cmdline_exec_form_quotes_whitespace_args() {
         let argv = vec![sp("/usr/sbin/nginx"), sp("-g"), sp("daemon off;")];
         assert_eq!(
-            unikernel_init_cmdline(&EntrypointInit::Exec(argv)),
+            appliance_init_cmdline(&EntrypointInit::Exec(argv)),
             Some(" init=/usr/sbin/nginx -- -g \"daemon off;\"".to_string())
         );
     }
 
     #[test]
     fn unikernel_cmdline_none_for_init_systems_and_none() {
-        assert_eq!(unikernel_init_cmdline(&EntrypointInit::Systemd), None);
-        assert_eq!(unikernel_init_cmdline(&EntrypointInit::OpenRc), None);
-        assert_eq!(unikernel_init_cmdline(&EntrypointInit::None), None);
+        assert_eq!(appliance_init_cmdline(&EntrypointInit::Systemd), None);
+        assert_eq!(appliance_init_cmdline(&EntrypointInit::OpenRc), None);
+        assert_eq!(appliance_init_cmdline(&EntrypointInit::None), None);
     }
 }

@@ -1,0 +1,11 @@
+---
+upgrade:
+  - |
+    The ``bootc`` and ``unikernel`` artifact types are retired. Both were
+    folded into the unified bootable model: a binary ``ENTRYPOINT`` now boots
+    as PID 1 in an ordinary bootable build (the *appliance* shape, with an
+    ``init=`` cmdline), and bootc's role is subsumed by the bare-metal / VM
+    disk artifacts produced from the same DSL. An OCI image still carrying
+    ``org.imagilux.umf.type=bootc`` or ``=unikernel`` now introspects as an
+    unknown kind rather than a dedicated target, and ``umf run`` reports it
+    with the generic "not a runnable target" diagnostic.

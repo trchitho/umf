@@ -302,14 +302,6 @@ fn dispatch_runnable(reference: &str, kind: &umf_core::l0::L0Kind) -> Result<(),
             reference: reference.to_string(),
             kind: "VM".into(),
         }),
-        L0Kind::Bootc => Err(CliRunError::NotRunnableTarget {
-            reference: reference.to_string(),
-            kind: "bootc".into(),
-        }),
-        L0Kind::Unikernel => Err(CliRunError::NotRunnableTarget {
-            reference: reference.to_string(),
-            kind: "unikernel".into(),
-        }),
         L0Kind::Payload(p) => {
             let kind_str = match p {
                 Payload::Kernel => "kernel",

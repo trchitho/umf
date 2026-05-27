@@ -267,13 +267,15 @@ mod tests {
     }
 
     #[test]
-    fn introspect_label_vm_and_bootc_and_unikernel() {
+    fn introspect_label_vm_and_retired_targets() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("init");
+        // `bootc` / `unikernel` were retired as targets — introspection now
+        // surfaces such labels as `Unknown`, not a recognised kind.
         for (label_value, expected) in [
             ("vm", L0Kind::Vm),
-            ("bootc", L0Kind::Bootc),
-            ("unikernel", L0Kind::Unikernel),
+            ("bootc", L0Kind::Unknown("bootc".to_string())),
+            ("unikernel", L0Kind::Unknown("unikernel".to_string())),
         ] {
             let r = stage_image(
                 &layout,

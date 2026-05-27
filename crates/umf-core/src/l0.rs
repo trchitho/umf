@@ -39,14 +39,6 @@ pub enum L0Kind {
     /// bootable artifacts are outputs, not starting points.
     Vm,
 
-    /// `bootc` — bootc-shaped OCI image. **Not a valid `FROM`** — bootable
-    /// artifacts are outputs, not starting points.
-    Bootc,
-
-    /// `unikernel` — exec-only artifact. **Not a valid `FROM`** — bootable
-    /// artifacts are outputs, not starting points.
-    Unikernel,
-
     /// `kernel-build-env` — container-shaped build environment carrying
     /// gcc / make / kernel headers.
     ///
@@ -115,8 +107,8 @@ impl L0Kind {
         match value {
             "container" => Self::Container,
             "vm" => Self::Vm,
-            "bootc" => Self::Bootc,
-            "unikernel" => Self::Unikernel,
+            // `bootc` and `unikernel` were retired as targets; any such label on
+            // a legacy artifact falls through to `Unknown` below.
             "kernel-build-env" => Self::KernelBuildEnv,
             "kernel" => Self::Payload(Payload::Kernel),
             "rootfs" => Self::Payload(Payload::Rootfs),
@@ -161,8 +153,6 @@ impl fmt::Display for L0Kind {
             Self::Scratch => f.write_str("scratch"),
             Self::Container => f.write_str("container"),
             Self::Vm => f.write_str("vm"),
-            Self::Bootc => f.write_str("bootc"),
-            Self::Unikernel => f.write_str("unikernel"),
             Self::KernelBuildEnv => f.write_str("kernel-build-env"),
             Self::Payload(p) => p.fmt(f),
             Self::Unknown(s) => f.write_str(s),
@@ -190,8 +180,6 @@ mod tests {
     fn from_label_recognises_all_documented_values() {
         assert_eq!(L0Kind::from_label("container"), L0Kind::Container);
         assert_eq!(L0Kind::from_label("vm"), L0Kind::Vm);
-        assert_eq!(L0Kind::from_label("bootc"), L0Kind::Bootc);
-        assert_eq!(L0Kind::from_label("unikernel"), L0Kind::Unikernel);
         assert_eq!(
             L0Kind::from_label("kernel-build-env"),
             L0Kind::KernelBuildEnv
@@ -220,6 +208,15 @@ mod tests {
             L0Kind::from_label("future-shape"),
             L0Kind::Unknown("future-shape".to_string()),
         );
+        // Retired target labels are no longer recognised — preserved verbatim.
+        assert_eq!(
+            L0Kind::from_label("bootc"),
+            L0Kind::Unknown("bootc".to_string()),
+        );
+        assert_eq!(
+            L0Kind::from_label("unikernel"),
+            L0Kind::Unknown("unikernel".to_string()),
+        );
         // Case-sensitive — capital `Container` is NOT mapped to the variant.
         assert_eq!(
             L0Kind::from_label("Container"),
@@ -244,8 +241,6 @@ mod tests {
             L0Kind::Scratch,
             L0Kind::Container,
             L0Kind::Vm,
-            L0Kind::Bootc,
-            L0Kind::Unikernel,
             L0Kind::KernelBuildEnv,
             L0Kind::Payload(Payload::Rootfs),
             L0Kind::Payload(Payload::Bootloader),
@@ -263,8 +258,6 @@ mod tests {
             L0Kind::Scratch,
             L0Kind::Container,
             L0Kind::Vm,
-            L0Kind::Bootc,
-            L0Kind::Unikernel,
             L0Kind::KernelBuildEnv,
             L0Kind::Payload(Payload::Rootfs),
             L0Kind::Payload(Payload::Bootloader),
@@ -288,8 +281,6 @@ mod tests {
         }
         for kind in [
             L0Kind::Vm,
-            L0Kind::Bootc,
-            L0Kind::Unikernel,
             L0Kind::Payload(Payload::Kernel),
             L0Kind::Payload(Payload::Rootfs),
             L0Kind::Payload(Payload::Bootloader),
@@ -308,8 +299,6 @@ mod tests {
         for kind in [
             L0Kind::Container,
             L0Kind::Vm,
-            L0Kind::Bootc,
-            L0Kind::Unikernel,
             L0Kind::KernelBuildEnv,
             L0Kind::Payload(Payload::Kernel),
             L0Kind::Payload(Payload::Rootfs),
@@ -335,8 +324,6 @@ mod tests {
             L0Kind::Scratch,
             L0Kind::Container,
             L0Kind::Vm,
-            L0Kind::Bootc,
-            L0Kind::Unikernel,
             L0Kind::KernelBuildEnv,
             L0Kind::Unknown("xyz".into()),
         ]
