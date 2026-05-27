@@ -323,6 +323,48 @@ impl ImageLayout {
         }
         Ok((removed, bytes_freed))
     }
+
+    /// GC the erofs lower-layer cache (issue #95 follow-up): delete every
+    /// `cache/erofs/<hex>.erofs` whose diff_id (`sha256:<hex>`) is no
+    /// longer reachable from any manifest in the index. Returns
+    /// `(files_removed, bytes_freed)`.
+    ///
+    /// Companion to [`Self::prune_blobs`] — that one GCs `blobs/sha256/`
+    /// by blob digest; this one GCs the erofs sidecar by layer diff_id.
+    /// Best-effort I/O: a file that won't delete is skipped.
+    pub fn prune_erofs_cache(&self) -> Result<(usize, u64), RegistryError> {
+        use std::collections::HashSet;
+
+        let index = self.read_index()?;
+        let mut reachable: HashSet<String> = HashSet::new();
+        for entry in &index.manifests {
+            self.collect_reachable_diff_ids(&entry.digest, &mut reachable)?;
+        }
+
+        let erofs_dir = self.root.join(CACHE_DIR).join(EROFS_CACHE_DIR);
+        if !erofs_dir.is_dir() {
+            return Ok((0, 0));
+        }
+        let mut removed = 0_usize;
+        let mut bytes_freed = 0_u64;
+        for entry in fs::read_dir(&erofs_dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(hex) = name.to_str().and_then(|n| n.strip_suffix(".erofs")) else {
+                continue;
+            };
+            let diff_id = format!("{SHA256_ALGO}:{hex}");
+            if reachable.contains(&diff_id) {
+                continue;
+            }
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            if fs::remove_file(entry.path()).is_ok() {
+                removed += 1;
+                bytes_freed += size;
+            }
+        }
+        Ok((removed, bytes_freed))
+    }
 }
 
 impl ImageLayout {
@@ -356,6 +398,45 @@ impl ImageLayout {
             oci_client::manifest::OciManifest::ImageIndex(index) => {
                 for child in &index.manifests {
                     self.collect_reachable(&child.digest, out)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Walk a manifest (or index) and collect the **diff_ids** of every
+    /// reachable image's layers, read from each image config's
+    /// `rootfs.diff_ids`. Drives [`Self::prune_erofs_cache`], whose cache
+    /// is keyed on diff_id (not blob digest). Missing/garbled blobs are
+    /// treated as leaves.
+    fn collect_reachable_diff_ids(
+        &self,
+        digest: &str,
+        out: &mut std::collections::HashSet<String>,
+    ) -> Result<(), RegistryError> {
+        let Ok(bytes) = self.read_blob(digest) else {
+            return Ok(());
+        };
+        let Ok(parsed) = serde_json::from_slice::<oci_client::manifest::OciManifest>(&bytes) else {
+            return Ok(());
+        };
+        match parsed {
+            oci_client::manifest::OciManifest::Image(m) => {
+                if let Ok(cfg_bytes) = self.read_blob(&m.config.digest)
+                    && let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&cfg_bytes)
+                    && let Some(ids) = cfg
+                        .get("rootfs")
+                        .and_then(|r| r.get("diff_ids"))
+                        .and_then(|d| d.as_array())
+                {
+                    for id in ids.iter().filter_map(serde_json::Value::as_str) {
+                        out.insert(id.to_string());
+                    }
+                }
+            }
+            oci_client::manifest::OciManifest::ImageIndex(index) => {
+                for child in &index.manifests {
+                    self.collect_reachable_diff_ids(&child.digest, out)?;
                 }
             }
         }
@@ -553,5 +634,54 @@ mod tests {
                 RegistryError::MalformedDigest(_)
             ));
         }
+    }
+
+    #[test]
+    fn prune_erofs_cache_removes_orphans_keeps_referenced() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+
+        // A config whose rootfs.diff_ids references one layer.
+        let referenced = format!("{SHA256_ALGO}:{}", "11".repeat(32));
+        let cfg = serde_json::json!({
+            "architecture": "amd64", "os": "linux", "config": {},
+            "rootfs": { "type": "layers", "diff_ids": [referenced] }
+        });
+        let cfg_bytes = serde_json::to_vec(&cfg).expect("cfg json");
+        let cfg_digest = layout.write_blob(&cfg_bytes).expect("write cfg");
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": { "mediaType": "application/vnd.oci.image.config.v1+json",
+                        "digest": cfg_digest, "size": cfg_bytes.len() },
+            "layers": []
+        });
+        let m_bytes = serde_json::to_vec(&manifest).expect("manifest json");
+        let m_digest = layout.write_blob(&m_bytes).expect("write manifest");
+        layout
+            .upsert_ref(
+                "example.invalid/erofs-gc:1",
+                ImageIndexEntry {
+                    media_type: "application/vnd.oci.image.manifest.v1+json".to_string(),
+                    digest: m_digest,
+                    size: m_bytes.len() as i64,
+                    platform: None,
+                    annotations: None,
+                },
+            )
+            .expect("upsert ref");
+
+        // One erofs file for the referenced diff_id, one orphan.
+        let referenced_erofs = layout.erofs_cache_path(&referenced).expect("ref path");
+        fs::write(&referenced_erofs, b"erofs-referenced").expect("write ref erofs");
+        let orphan = format!("{SHA256_ALGO}:{}", "22".repeat(32));
+        let orphan_erofs = layout.erofs_cache_path(&orphan).expect("orphan path");
+        fs::write(&orphan_erofs, b"erofs-orphan").expect("write orphan erofs");
+
+        let (removed, bytes) = layout.prune_erofs_cache().expect("prune erofs");
+        assert_eq!(removed, 1, "only the orphan should be removed");
+        assert_eq!(bytes, b"erofs-orphan".len() as u64);
+        assert!(referenced_erofs.exists(), "referenced erofs must survive");
+        assert!(!orphan_erofs.exists(), "orphan erofs must be gone");
     }
 }

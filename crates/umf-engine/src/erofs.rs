@@ -17,9 +17,12 @@
 //!
 //! ## Privilege
 //!
-//! Mounting erofs needs `CAP_SYS_ADMIN`; [`mount_available`] gates on
-//! root + erofs being registered in the kernel. Builds run rootful, so
-//! this holds; rootless callers fall back to the unpack path upstream.
+//! Kernel erofs mounts need `CAP_SYS_ADMIN`. For non-root callers we
+//! shell out to `erofsfuse` (a userspace driver, no root required) when
+//! it's on `PATH` — mirroring the kernel/`fuse-overlayfs` split in
+//! [`crate::overlay`]. [`mount_available`] reports whether *either*
+//! backend is usable; when neither is, callers fall back to the
+//! directory-unpack path upstream.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -31,23 +34,54 @@ use tracing::debug;
 
 use crate::error::EngineError;
 
-/// Whether this host can mount erofs: running as root and the erofs
-/// filesystem is registered in the kernel (module loaded or built in).
-/// Probed once and memoized.
+/// How an erofs image is mounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErofsBackend {
+    /// Kernel `mount -t erofs -o ro,loop`. Fast, but needs `CAP_SYS_ADMIN`
+    /// + a registered erofs filesystem.
+    Kernel,
+    /// `erofsfuse` userspace daemon. Works without root if the binary is
+    /// on `PATH`.
+    Fuse,
+}
+
+/// Pick the erofs mount backend for this process, memoized: kernel mount
+/// when running as root with erofs registered, else `erofsfuse` if it's
+/// on `PATH`, else `None` (no erofs mounting — caller falls back to the
+/// directory-unpack path).
+fn selected_backend() -> Option<ErofsBackend> {
+    static BACKEND: OnceLock<Option<ErofsBackend>> = OnceLock::new();
+    *BACKEND.get_or_init(|| {
+        if nix::unistd::Uid::current().is_root() && kernel_erofs_registered() {
+            Some(ErofsBackend::Kernel)
+        } else if binary_on_path("erofsfuse") {
+            Some(ErofsBackend::Fuse)
+        } else {
+            None
+        }
+    })
+}
+
+/// `/proc/filesystems` lists registered filesystems one per line, the fs
+/// name in the last column (a leading `nodev` marker for pseudo
+/// filesystems; erofs is block/loop-backed → no marker).
+fn kernel_erofs_registered() -> bool {
+    std::fs::read_to_string("/proc/filesystems")
+        .map(|s| s.split_whitespace().any(|tok| tok == "erofs"))
+        .unwrap_or(false)
+}
+
+/// Whether `name` resolves to a file on `PATH`.
+fn binary_on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+}
+
+/// Whether this host can mount erofs at all — via the kernel (root) or
+/// `erofsfuse` (rootless). Probed once and memoized.
 #[must_use]
 pub fn mount_available() -> bool {
-    static AVAILABLE: OnceLock<bool> = OnceLock::new();
-    *AVAILABLE.get_or_init(|| {
-        if !nix::unistd::Uid::current().is_root() {
-            return false;
-        }
-        // `/proc/filesystems` lists registered filesystems, one per line,
-        // with the fs name in the last column (a leading `nodev` marker
-        // for pseudo filesystems). erofs is block/loop-backed → no marker.
-        std::fs::read_to_string("/proc/filesystems")
-            .map(|s| s.split_whitespace().any(|tok| tok == "erofs"))
-            .unwrap_or(false)
-    })
+    selected_backend().is_some()
 }
 
 /// A set of erofs layer images mounted read-only, newest layer first.
@@ -62,6 +96,9 @@ pub struct MountedErofsLayers {
     _tempdir: TempDir,
     /// Absolute mountpoint paths, in the order requested (newest first).
     mountpoints: Vec<PathBuf>,
+    /// Which backend mounted these — drives the matching teardown
+    /// (`umount` for kernel, `fusermount -u` for erofsfuse).
+    backend: ErofsBackend,
 }
 
 impl MountedErofsLayers {
@@ -72,54 +109,37 @@ impl MountedErofsLayers {
     /// list. The returned [`Self::mountpoints`] preserve that order.
     ///
     /// # Errors
-    /// [`EngineError::Runtime`] if a `mount` invocation fails. On any
-    /// failure, layers mounted so far are unmounted before returning, so
-    /// a partial mount never leaks.
+    /// [`EngineError::Runtime`] if the host can't mount erofs (neither a
+    /// root kernel mount nor `erofsfuse` is available) or a mount
+    /// invocation fails. On any failure, layers mounted so far are
+    /// unmounted before returning, so a partial mount never leaks.
     pub fn mount(erofs_paths: &[PathBuf]) -> Result<Self, EngineError> {
+        let backend = selected_backend().ok_or_else(|| {
+            EngineError::runtime(
+                "no erofs mount backend: need root + a registered erofs kernel module, \
+                 or `erofsfuse` on PATH",
+                None,
+            )
+        })?;
+
         let tempdir = TempDir::new()?;
         let mut mountpoints: Vec<PathBuf> = Vec::with_capacity(erofs_paths.len());
 
         for (i, erofs) in erofs_paths.iter().enumerate() {
             let mp = tempdir.path().join(format!("layer{i}"));
             std::fs::create_dir_all(&mp)?;
-            let out = Command::new("mount")
-                .arg("-t")
-                .arg("erofs")
-                .arg("-o")
-                .arg("ro,loop")
-                .arg(erofs)
-                .arg(&mp)
-                .output()
-                .map_err(|e| {
-                    EngineError::runtime(format!("spawning mount(8): {e}"), Some(Box::new(e)))
-                });
-            let out = match out {
-                Ok(o) => o,
-                Err(e) => {
-                    unmount_all(&mountpoints);
-                    return Err(e);
-                }
-            };
-            if !out.status.success() {
-                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                unmount_all(&mountpoints);
-                return Err(EngineError::runtime(
-                    format!(
-                        "mount -t erofs {} {} failed (status={}): {stderr}",
-                        erofs.display(),
-                        mp.display(),
-                        out.status,
-                    ),
-                    None,
-                ));
+            if let Err(e) = mount_one(backend, erofs, &mp) {
+                unmount_all(&mountpoints, backend);
+                return Err(e);
             }
             mountpoints.push(mp);
         }
 
-        debug!(layers = mountpoints.len(), "erofs lowers mounted");
+        debug!(layers = mountpoints.len(), backend = ?backend, "erofs lowers mounted");
         Ok(Self {
             _tempdir: tempdir,
             mountpoints,
+            backend,
         })
     }
 
@@ -133,25 +153,90 @@ impl MountedErofsLayers {
 
 impl Drop for MountedErofsLayers {
     fn drop(&mut self) {
-        unmount_all(&self.mountpoints);
+        unmount_all(&self.mountpoints, self.backend);
     }
 }
 
-/// Unmount each mountpoint best-effort (reverse order). Tries `umount(8)`
-/// first — it releases the auto-allocated loop device — then falls back
-/// to a lazy `umount2(MNT_DETACH)`. Errors are ignored: a leftover mount
-/// is the kernel's problem once the last reference closes.
-fn unmount_all(mountpoints: &[PathBuf]) {
+/// Mount one erofs image read-only at `mp` via `backend`.
+///
+/// - Kernel: `mount -t erofs -o ro,loop` (mount(8) auto-allocates the
+///   loop device and clears it on umount).
+/// - Fuse: `erofsfuse <img> <mp>` (read-only by nature; no root needed).
+fn mount_one(backend: ErofsBackend, erofs: &Path, mp: &Path) -> Result<(), EngineError> {
+    let mut cmd = match backend {
+        ErofsBackend::Kernel => {
+            let mut c = Command::new("mount");
+            c.arg("-t")
+                .arg("erofs")
+                .arg("-o")
+                .arg("ro,loop")
+                .arg(erofs)
+                .arg(mp);
+            c
+        }
+        ErofsBackend::Fuse => {
+            let mut c = Command::new("erofsfuse");
+            c.arg(erofs).arg(mp);
+            c
+        }
+    };
+    let out = cmd.output().map_err(|e| {
+        EngineError::runtime(
+            format!("spawning erofs mount ({backend:?}): {e}"),
+            Some(Box::new(e)),
+        )
+    })?;
+    if !out.status.success() {
+        return Err(EngineError::runtime(
+            format!(
+                "erofs mount of {} at {} failed ({backend:?}, status={}): {}",
+                erofs.display(),
+                mp.display(),
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim(),
+            ),
+            None,
+        ));
+    }
+    Ok(())
+}
+
+/// Unmount each mountpoint best-effort (reverse order). Kernel mounts go
+/// through `umount(8)` (which releases the loop device); erofsfuse mounts
+/// through `fusermount -u`. Either way, a lazy `umount2(MNT_DETACH)` is
+/// the last-resort fallback. Errors are ignored — a leftover mount is the
+/// kernel's problem once the last reference closes.
+fn unmount_all(mountpoints: &[PathBuf], backend: ErofsBackend) {
     for mp in mountpoints.iter().rev() {
-        let umounted = Command::new("umount")
-            .arg(mp)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
-        if !umounted {
+        let ok = match backend {
+            ErofsBackend::Kernel => Command::new("umount")
+                .arg(mp)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false),
+            ErofsBackend::Fuse => fusermount_unmount(mp),
+        };
+        if !ok {
             let _ = umount2(mp, MntFlags::MNT_DETACH);
         }
     }
+}
+
+/// `fusermount3 -u` (modern) falling back to `fusermount -u`. Returns
+/// whether one of them succeeded.
+fn fusermount_unmount(mp: &Path) -> bool {
+    for bin in ["fusermount3", "fusermount"] {
+        if Command::new(bin)
+            .arg("-u")
+            .arg(mp)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

@@ -176,12 +176,22 @@ fn images_prune_only(layout: &ImageLayout) -> Result<(), CliLayoutError> {
 
 fn report_prune(layout: &ImageLayout) -> Result<(), CliLayoutError> {
     let (n, bytes) = layout.prune_blobs()?;
-    if n == 0 {
+    // Also GC the erofs lower-layer sidecar cache (keyed on diff_id).
+    let (en, ebytes) = layout.prune_erofs_cache()?;
+    if n == 0 && en == 0 {
         println!("(no unreachable blobs)");
-    } else {
+        return Ok(());
+    }
+    if n > 0 {
         println!(
             "Pruned {n} blob(s), {} freed",
             util::layout_human_bytes_u64(bytes),
+        );
+    }
+    if en > 0 {
+        println!(
+            "Pruned {en} erofs cache file(s), {} freed",
+            util::layout_human_bytes_u64(ebytes),
         );
     }
     Ok(())

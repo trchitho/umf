@@ -1,0 +1,31 @@
+---
+features:
+  - |
+    `umf run` now uses the erofs lower-layer cache too (issue #95
+    follow-up): a container is booted by mounting the cached erofs base
+    layers read-only under a writable overlay, instead of unpacking the
+    image into a directory tree first — so repeated runs of the same
+    image start faster and create far fewer inodes. Honours
+    `UMF_LAYER_CACHE` like `umf build`; falls back to the unpack path when
+    erofs (or an overlay backend) isn't available, and `--keep-bundle`
+    forces the unpack path so the kept bundle has an inspectable rootfs.
+  - |
+    erofs layers can now be mounted **without root** via `erofsfuse`. When
+    not running as root (and a registered erofs kernel module isn't
+    usable), umf shells out to `erofsfuse` if it's on `PATH`, mirroring
+    the kernel/`fuse-overlayfs` split already used for overlays. Hosts
+    with neither a root kernel mount nor `erofsfuse` fall back to the
+    directory-unpack path.
+  - |
+    `umf images --prune` now also garbage-collects the erofs lower-layer
+    cache: any `cache/erofs/<diff_id>.erofs` whose layer is no longer
+    reachable from any manifest is deleted, and the freed file count +
+    bytes are reported alongside the blob prune. Completes the erofs cache
+    lifecycle (create → use → GC).
+upgrade:
+  - |
+    No action required. erofs use in `umf run` is automatic when the host
+    supports it (set `UMF_LAYER_CACHE=unpack` to opt out); rootless erofs
+    additionally needs `erofsfuse` installed. Existing layouts are
+    unaffected — the erofs cache is rebuilt on demand and pruned with
+    `umf images --prune`.

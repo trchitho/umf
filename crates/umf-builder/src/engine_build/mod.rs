@@ -80,28 +80,6 @@ use units::materialise_pending_units;
 // surface after splitting definitions into submodules.
 pub use secrets::{SecretInput, SecretSource};
 
-/// Pick the base-layer materialisation strategy from `UMF_LAYER_CACHE`
-/// (`auto` | `erofs` | `unpack`), mirroring the `UMF_OVERLAY_BACKEND`
-/// convention. `auto` (default) and `erofs` request the erofs lower
-/// cache — the bundle still falls back to unpack when the host can't
-/// encode/mount erofs. `unpack` forces today's merge behaviour (and is
-/// how the bench harness measures the overlayfs baseline). An
-/// unrecognised value warns and falls through to `auto`.
-fn layer_strategy_from_env() -> LayerStrategy {
-    match std::env::var("UMF_LAYER_CACHE").as_deref().map(str::trim) {
-        Ok("unpack") => LayerStrategy::Merge,
-        Ok("erofs" | "auto") | Err(_) => LayerStrategy::Erofs,
-        Ok("") => LayerStrategy::Erofs,
-        Ok(other) => {
-            tracing::warn!(
-                value = other,
-                "ignoring unknown UMF_LAYER_CACHE value; using auto (erofs when available)"
-            );
-            LayerStrategy::Erofs
-        }
-    }
-}
-
 // ── Public API ──────────────────────────────────────────────────────────────
 
 /// Options the caller can override.
@@ -465,7 +443,7 @@ async fn build_one_stage(
         rootless: false,
         host_uid: 0,
         host_gid: 0,
-        layer_strategy: layer_strategy_from_env(),
+        layer_strategy: LayerStrategy::from_env(),
     };
     let mut bundle = Bundle::from_image(layout, &canonical_from, &bundle_opts)?;
 

@@ -65,6 +65,29 @@ pub enum LayerStrategy {
     Erofs,
 }
 
+impl LayerStrategy {
+    /// Pick the strategy from the `UMF_LAYER_CACHE` environment variable
+    /// (`auto` | `erofs` | `unpack`), the single source of truth shared
+    /// by `umf build` and `umf run`. `auto` (default) and `erofs` request
+    /// [`Self::Erofs`] — `from_image` still falls back to [`Self::Merge`]
+    /// when the host can't encode/mount erofs. `unpack` forces
+    /// [`Self::Merge`]. An unrecognised value warns and uses `auto`.
+    #[must_use]
+    pub fn from_env() -> Self {
+        match std::env::var("UMF_LAYER_CACHE").as_deref().map(str::trim) {
+            Ok("unpack") => Self::Merge,
+            Ok("erofs" | "auto" | "") | Err(_) => Self::Erofs,
+            Ok(other) => {
+                tracing::warn!(
+                    value = other,
+                    "ignoring unknown UMF_LAYER_CACHE value; using auto (erofs when available)"
+                );
+                Self::Erofs
+            }
+        }
+    }
+}
+
 /// Per-bundle options the caller can override.
 #[derive(Debug, Clone)]
 pub struct BundleOptions {
@@ -352,6 +375,16 @@ impl Bundle {
     #[must_use]
     pub fn base_lowers(&self) -> Vec<&Path> {
         self.base_lowers.iter().map(PathBuf::as_path).collect()
+    }
+
+    /// Whether the base image was materialised as mounted erofs layers
+    /// ([`LayerStrategy::Erofs`]) rather than a merged `rootfs` directory.
+    /// When `true`, `base_lowers()` are **read-only** mounts — a consumer
+    /// that needs a writable root (e.g. `umf run`) must wrap them in an
+    /// overlay with its own upper rather than writing to them directly.
+    #[must_use]
+    pub fn uses_erofs_lowers(&self) -> bool {
+        self._erofs.is_some()
     }
 
     /// The current runtime spec (in-memory, may not match `config.json`

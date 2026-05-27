@@ -79,7 +79,11 @@ fn encode(layout: &ImageLayout, gz: &[u8], diff_id: &str) -> std::path::PathBuf 
 
 #[test]
 fn stacked_erofs_lowers_apply_whiteouts_and_opaque_dirs() {
-    if !mount_available() || !encoder_available() {
+    // This test also mounts an *overlay* over the erofs lowers, which
+    // rootless needs fuse-overlayfs — so unlike the plain erofs mount
+    // test (which runs rootless via erofsfuse), gate this one on root +
+    // kernel erofs, where `mount -t overlay` is unconditionally available.
+    if !nix::unistd::Uid::current().is_root() || !mount_available() || !encoder_available() {
         eprintln!(
             "skipping erofs overlay test: needs root + erofs kernel module + mkfs.erofs \
              (run via `sudo <test-bin>`)"

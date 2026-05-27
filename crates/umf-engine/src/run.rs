@@ -33,17 +33,18 @@
 //! Env merges: image env first, caller overrides applied on top (later
 //! wins on duplicate `KEY=`).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use libcontainer::container::builder::ContainerBuilder;
 use libcontainer::syscall::syscall::SyscallType;
 use oci_spec::runtime::{LinuxBuilder, LinuxNamespaceBuilder, LinuxNamespaceType, MountBuilder};
-use tracing::debug;
+use tracing::{debug, warn};
 use umf_oci::registry::ImageLayout;
 
-use crate::bundle::{Bundle, BundleOptions};
+use crate::bundle::{Bundle, BundleOptions, LayerStrategy};
 use crate::env::merge_env;
 use crate::error::EngineError;
+use crate::overlay::Overlay;
 use crate::runtime::BindMount;
 
 /// Caller overrides for [`run_image`].
@@ -130,7 +131,39 @@ pub fn run_image(
     ref_name: &str,
     options: &RunOptions,
 ) -> Result<RunResult, EngineError> {
-    let mut bundle = Bundle::from_image(layout, ref_name, &BundleOptions::default())?;
+    // `--keep-bundle` wants an inspectable on-disk rootfs, so force the
+    // merge-unpack strategy there; otherwise honour UMF_LAYER_CACHE (erofs
+    // by default when the host supports it).
+    let strategy = if options.keep_bundle {
+        LayerStrategy::Merge
+    } else {
+        LayerStrategy::from_env()
+    };
+    let mut bundle = Bundle::from_image(
+        layout,
+        ref_name,
+        &BundleOptions {
+            layer_strategy: strategy,
+            ..BundleOptions::default()
+        },
+    )?;
+
+    // erofs base lowers are read-only — present a writable overlay as the
+    // container root (run writes are ephemeral). On any failure (e.g. no
+    // overlay backend), fall back to a merge-unpacked bundle so `umf run`
+    // never regresses. The overlay guard is held for the whole run.
+    let _overlay = if bundle.uses_erofs_lowers() {
+        match mount_run_overlay(&mut bundle) {
+            Ok(ov) => Some(ov),
+            Err(e) => {
+                warn!(error = %e, "erofs run overlay unavailable; falling back to unpack");
+                bundle = Bundle::from_image(layout, ref_name, &BundleOptions::default())?;
+                None
+            }
+        }
+    } else {
+        None
+    };
 
     apply_options_to_bundle(&mut bundle, options)?;
     bundle.write_spec()?;
@@ -190,6 +223,23 @@ pub fn run_image(
         exit_code: Some(exit_code),
         bundle_path,
     })
+}
+
+/// Mount a writable overlay over the bundle's (read-only erofs) base
+/// lowers and repoint the spec's `root.path` at the merged view. Returns
+/// the [`Overlay`] guard — keep it alive for the duration of the run; its
+/// upper-dir holds the container's ephemeral writes and is discarded on
+/// drop.
+fn mount_run_overlay(bundle: &mut Bundle) -> Result<Overlay, EngineError> {
+    let base: Vec<PathBuf> = bundle
+        .base_lowers()
+        .iter()
+        .map(|p| p.to_path_buf())
+        .collect();
+    let refs: Vec<&Path> = base.iter().map(PathBuf::as_path).collect();
+    let overlay = Overlay::mount(&refs)?;
+    bundle.set_root_path(overlay.merged())?;
+    Ok(overlay)
 }
 
 /// Apply `options` to the bundle's in-memory spec.
