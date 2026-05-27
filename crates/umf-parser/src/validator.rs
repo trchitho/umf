@@ -2,8 +2,7 @@
 //!
 //! Catches the structural mistakes a syntactically-clean AST can still
 //! contain — duplicate single-instance directives, stage-name collisions,
-//! FIRMWARE without a kernel source on `FROM`, BOOTLOADER without FIRMWARE,
-//! unikernel constraints from the compatibility matrix.
+//! FIRMWARE without a kernel source on `FROM`, BOOTLOADER without FIRMWARE.
 //!
 //! What's **deliberately not** done here:
 //!
@@ -20,7 +19,7 @@
 
 use std::collections::HashMap;
 
-use umf_core::ast::{Ast, BootloaderKind, Directive, FromSource, RootfsSource, Span, Stage};
+use umf_core::ast::{Ast, BootloaderKind, Directive, FromSource, Span, Stage};
 
 use crate::diagnostics::{Annotation, Diagnostic};
 
@@ -63,7 +62,6 @@ fn validate_stage(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
     check_no_duplicate_singletons(stage, diagnostics);
     check_firmware_implies_kernel_from(stage, diagnostics);
     check_bootloader_requires_firmware(stage, diagnostics);
-    check_unikernel_constraints(stage, diagnostics);
 }
 
 /// Reject more than one of any directive that's structurally singular.
@@ -156,44 +154,6 @@ fn check_bootloader_requires_firmware(stage: &Stage, diagnostics: &mut Vec<Diagn
                 .with_hint(
                     "add `FIRMWARE uefi` to enable the boot chain, or drop the BOOTLOADER directive",
                 ),
-            );
-        }
-    }
-}
-
-/// Unikernel target = `FIRMWARE` present + binary-form `ENTRYPOINT` (path or
-/// exec). The unikernel has no userland, so `ROOTFS` must be `none` (or
-/// absent).
-fn check_unikernel_constraints(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
-    let firmware_present = stage
-        .directives
-        .iter()
-        .any(|d| matches!(d, Directive::Firmware(_)));
-    if !firmware_present {
-        return;
-    }
-    let entry_span = stage.directives.iter().find_map(|d| match d {
-        Directive::Entrypoint(e) if e.init.is_binary() => Some(e.span),
-        _ => None,
-    });
-    let Some(entry_span) = entry_span else {
-        return;
-    };
-
-    for directive in &stage.directives {
-        if let Directive::Rootfs(r) = directive
-            && !matches!(r.source, RootfsSource::None)
-        {
-            diagnostics.push(
-                Diagnostic::error(
-                    "ROOTFS is not valid for the unikernel target",
-                    Annotation::new(r.span, "the unikernel target has no userland"),
-                )
-                .with_note(Annotation::new(
-                    entry_span,
-                    "binary-form ENTRYPOINT with FIRMWARE selects the unikernel target",
-                ))
-                .with_hint("set `ROOTFS none` or remove the ROOTFS directive"),
             );
         }
     }
@@ -292,7 +252,7 @@ ENTRYPOINT systemd
     }
 
     #[test]
-    fn minimal_unikernel_validates_clean() {
+    fn minimal_appliance_validates_clean() {
         ok("\
 FROM imagilux/kernel-linux:7.0
 FIRMWARE uefi
@@ -356,18 +316,18 @@ ADD myapp /myapp
     }
 
     #[test]
-    fn unikernel_with_rootfs_errors() {
-        err_contains(
+    fn appliance_with_rootfs_validates_clean() {
+        // An appliance (binary ENTRYPOINT) runs as PID 1 on top of a rootfs;
+        // ROOTFS is Optional for every bootable build, not forbidden (#160).
+        ok(
             "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nROOTFS debian:bookworm\nENTRYPOINT /myapp\n",
-            "ROOTFS is not valid for the unikernel target",
         );
     }
 
     #[test]
-    fn unikernel_exec_form_with_rootfs_errors() {
-        err_contains(
+    fn appliance_exec_form_with_rootfs_validates_clean() {
+        ok(
             "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nROOTFS debian:bookworm\nENTRYPOINT [\"/myapp\", \"--flag\"]\n",
-            "ROOTFS is not valid for the unikernel target",
         );
     }
 

@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    Bootable builds with a binary ``ENTRYPOINT`` (the appliance shape) no
+    longer reject a ``ROOTFS`` directive. The parser previously enforced a
+    "unikernel has no userland" rule and errored on any non-``none`` ``ROOTFS``
+    paired with a binary ``ENTRYPOINT`` and ``FIRMWARE``. But an appliance is a
+    normal Linux kernel running a single process as PID 1 *on top of* a rootfs,
+    and the specification makes ``ROOTFS`` optional for every build — so the
+    constraint contradicted the spec and blocked a valid recipe. It has been
+    removed; a ``ROOTFS`` is now accepted (and optional) for appliance builds.

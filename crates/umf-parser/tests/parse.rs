@@ -114,7 +114,7 @@ TIMEZONE Europe/Paris
 }
 
 #[test]
-fn unikernel_pattern_shell_form() {
+fn appliance_pattern_shell_form() {
     let src = "\
 FROM imagilux/kernel-linux:7.0
 FIRMWARE uefi
