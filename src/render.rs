@@ -82,6 +82,7 @@ fn render_directive(directive: &Directive, out: &mut String) {
         }
         Directive::Firmware(d) => {
             let v = match d.kind {
+                FirmwareKind::None => "none",
                 FirmwareKind::Uefi => "uefi",
                 FirmwareKind::UefiSecure => "uefi-secure",
             };

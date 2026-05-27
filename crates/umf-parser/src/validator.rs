@@ -97,10 +97,10 @@ fn check_no_duplicate_singletons(stage: &Stage, diagnostics: &mut Vec<Diagnostic
     }
 }
 
-/// `FIRMWARE` marks VM intent — `FROM` must resolve to a kernel artifact, so
-/// `FROM scratch` is rejected. The kernel-artifact label check itself runs in
-/// the builder (L0 introspection over the resolved manifest); we just catch
-/// the structurally-obvious cases here.
+/// `FIRMWARE` marks a bootable build (VM or bare metal) — `FROM` must resolve
+/// to a kernel artifact, so `FROM scratch` is rejected. The kernel-artifact
+/// label check itself runs in the builder (L0 introspection over the resolved
+/// manifest); we just catch the structurally-obvious cases here.
 fn check_firmware_implies_kernel_from(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
     let firmware_span = stage.directives.iter().find_map(|d| match d {
         Directive::Firmware(f) => Some(f.span),
@@ -113,13 +113,16 @@ fn check_firmware_implies_kernel_from(stage: &Stage, diagnostics: &mut Vec<Diagn
     if matches!(stage.from.source, FromSource::Scratch) {
         diagnostics.push(
             Diagnostic::error(
-                "VM build requires FROM to resolve to a kernel artifact",
+                "bootable build requires FROM to resolve to a kernel artifact",
                 Annotation::new(
                     stage.from.span,
                     "`FROM scratch` is rejected when FIRMWARE is set",
                 ),
             )
-            .with_note(Annotation::new(firmware_span, "FIRMWARE here selects VM intent"))
+            .with_note(Annotation::new(
+                firmware_span,
+                "FIRMWARE here selects a bootable target (VM / bare metal)",
+            ))
             .with_hint(
                 "set FROM to a published kernel artifact (e.g. `FROM imagilux/kernel-linux:7.0`) or remove FIRMWARE",
             ),
@@ -330,7 +333,7 @@ ADD myapp /myapp
     fn firmware_on_scratch_errors() {
         err_contains(
             "FROM scratch\nFIRMWARE uefi\n",
-            "VM build requires FROM to resolve to a kernel artifact",
+            "bootable build requires FROM to resolve to a kernel artifact",
         );
     }
 

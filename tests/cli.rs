@@ -803,8 +803,8 @@ fn parse_unknown_directive_fails() {
 
 #[test]
 fn parse_firmware_on_scratch_fails_with_diagnostic() {
-    // VM intent (FIRMWARE) requires FROM to resolve to a kernel artifact.
-    // `FROM scratch + FIRMWARE` is rejected at parse time by the validator.
+    // FIRMWARE marks a bootable build, which requires FROM to resolve to a
+    // kernel artifact. `FROM scratch + FIRMWARE` is rejected at parse time.
     umf()
         .args([
             "parse",
@@ -813,7 +813,7 @@ fn parse_firmware_on_scratch_fails_with_diagnostic() {
         .assert()
         .failure()
         .stderr(contains(
-            "VM build requires FROM to resolve to a kernel artifact",
+            "bootable build requires FROM to resolve to a kernel artifact",
         ));
 }
 

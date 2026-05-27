@@ -328,15 +328,19 @@ impl<'a> Parser<'a> {
     fn parse_firmware(&mut self, start: usize) -> Option<Directive> {
         let (text, span) = self.expect_ident_arg("FIRMWARE")?;
         let kind = match text.as_str() {
+            "none" => FirmwareKind::None,
             "uefi" => FirmwareKind::Uefi,
             "uefi-secure" => FirmwareKind::UefiSecure,
             other => {
                 self.errors.push(
                     Diagnostic::error(
                         format!("unknown FIRMWARE value `{other}`"),
-                        Annotation::new(span, "FIRMWARE accepts `uefi` or `uefi-secure`"),
+                        Annotation::new(span, "FIRMWARE accepts `none`, `uefi`, or `uefi-secure`"),
                     )
-                    .with_hint("UMF is UEFI-only — BIOS / MBR is not supported"),
+                    .with_hint(
+                        "UMF is UEFI-only — BIOS / MBR is not supported. \
+                         `none` = bare metal (hardware firmware); `uefi`/`uefi-secure` = VM",
+                    ),
                 );
                 return None;
             }

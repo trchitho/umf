@@ -94,11 +94,11 @@ pub enum DiskBuildError {
     )]
     MultiStageNotSupported(usize),
 
-    /// VM builds require `FROM` to resolve to a kernel artifact —
-    /// `FROM scratch` is rejected when `FIRMWARE` is present (no kernel
-    /// source).
+    /// Bootable builds (VM / bare metal) require `FROM` to resolve to a
+    /// kernel artifact — `FROM scratch` is rejected when `FIRMWARE` is
+    /// present (no kernel source).
     #[error(
-        "VM build requires FROM to resolve to a kernel artifact \
+        "bootable build requires FROM to resolve to a kernel artifact \
          (got `FROM scratch` with FIRMWARE set — no kernel source)"
     )]
     VmRequiresKernelFromRef,
@@ -1155,6 +1155,36 @@ mod tests {
             !entry_str.contains("initrd "),
             "unikernel boot entry must carry no initrd line: {entry_str}"
         );
+    }
+
+    #[tokio::test]
+    async fn firmware_none_builds_a_bare_metal_disk() {
+        // `FIRMWARE none` (bare metal) routes to the same bootable disk
+        // build as `uefi`; the only difference is the recorded firmware kind.
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let ast = parse(
+            "FROM imagilux/kernel-linux:7.0\n\
+             FIRMWARE none\n\
+             BOOTLOADER none\n\
+             ROOTFS none\n\
+             ENTRYPOINT /myapp\n",
+        )
+        .expect("parse");
+        let disk = dir.path().join("disk.img");
+
+        let out = build_vm(
+            &ast,
+            &layout,
+            None,
+            &disk,
+            &options_with_overrides(dir.path(), "7.0"),
+        )
+        .await
+        .expect("build_vm (bare metal)");
+
+        assert_eq!(out.firmware, FirmwareKind::None);
+        assert!(disk.is_file(), "bare-metal disk image should be written");
     }
 
     // ── unikernel_init_cmdline (pure helper) ────────────────────────────

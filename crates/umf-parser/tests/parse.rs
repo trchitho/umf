@@ -718,3 +718,24 @@ fn timezone_utc_is_accepted() {
     let src = "FROM scratch\nTIMEZONE UTC\n";
     parse(src).expect("`UTC` timezone should parse");
 }
+
+#[test]
+fn firmware_none_parses_for_bare_metal() {
+    // `FIRMWARE none` marks a bootable bare-metal build (hardware firmware).
+    let src = "FROM imagilux/kernel-linux:7.0\nFIRMWARE none\nBOOTLOADER none\nENTRYPOINT /app\n";
+    let ast = parse(src).expect("FIRMWARE none should parse");
+    let fw = ast.stages[0].directives.iter().find_map(|d| match d {
+        Directive::Firmware(f) => Some(f.kind),
+        _ => None,
+    });
+    assert_eq!(fw, Some(FirmwareKind::None));
+}
+
+#[test]
+fn firmware_unknown_value_is_rejected() {
+    let src = "FROM imagilux/kernel-linux:7.0\nFIRMWARE bios\nENTRYPOINT systemd\n";
+    assert!(
+        parse(src).is_err(),
+        "`FIRMWARE bios` must be rejected (UEFI-only)"
+    );
+}

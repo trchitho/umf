@@ -1,0 +1,16 @@
+---
+features:
+  - |
+    New `FIRMWARE none` directive value targets **bare metal**: the target
+    hardware's own UEFI firmware boots the artifact, so UMF ships none. It
+    marks a bootable build exactly like `uefi` (the *presence* of `FIRMWARE`
+    is what selects a bootable target and makes `FROM` a kernel artifact);
+    the value records intent. `uefi`/`uefi-secure` continue to mean a VM
+    (the hypervisor supplies firmware, e.g. OVMF). The on-disk image is
+    identical for `none` and `uefi` — a bare-metal artifact is just written
+    to a physical disk rather than booted under a VMM.
+upgrade:
+  - |
+    No action required. Existing `FIRMWARE uefi` / `uefi-secure` builds are
+    unchanged; `FIRMWARE none` is purely additive. Unknown `FIRMWARE`
+    values are still rejected (UMF is UEFI-only).

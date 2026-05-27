@@ -143,9 +143,14 @@ pub struct Firmware {
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FirmwareKind {
-    /// `FIRMWARE uefi` — UEFI without Secure Boot.
+    /// `FIRMWARE none` — bare metal. The target hardware's own UEFI firmware
+    /// boots the artifact; UMF ships no firmware. Marks a bootable build the
+    /// same as `uefi` (presence is what counts); the value records intent
+    /// (no VMM firmware is wired at run time — the image is written to a disk).
+    None,
+    /// `FIRMWARE uefi` — VM. The hypervisor supplies UEFI firmware (e.g. OVMF).
     Uefi,
-    /// `FIRMWARE uefi-secure` — UEFI with Secure Boot.
+    /// `FIRMWARE uefi-secure` — UEFI with Secure Boot (VM).
     UefiSecure,
 }
 
