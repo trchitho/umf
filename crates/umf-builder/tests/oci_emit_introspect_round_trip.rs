@@ -77,18 +77,18 @@ fn user_labels_are_overridden_by_umf_labels() {
 }
 
 #[test]
-fn vm_umf_type_is_round_tripped() {
+fn bootable_umf_type_is_round_tripped() {
     let layout_dir = tempdir().expect("tempdir");
     let layout = ImageLayout::init(layout_dir.path()).expect("init");
 
     let cfg = ImageConfig {
-        umf_type: L0Kind::Vm,
+        umf_type: L0Kind::Bootable,
         ..ImageConfig::default()
     };
-    emit_image(&layout, &[], &cfg, "example.invalid/vm:1").expect("emit");
+    emit_image(&layout, &[], &cfg, "example.invalid/bootable:1").expect("emit");
 
-    let profile = introspect(&layout, "example.invalid/vm:1").expect("introspect");
-    assert_eq!(profile.kind, L0Kind::Vm);
+    let profile = introspect(&layout, "example.invalid/bootable:1").expect("introspect");
+    assert_eq!(profile.kind, L0Kind::Bootable);
 }
 
 #[test]

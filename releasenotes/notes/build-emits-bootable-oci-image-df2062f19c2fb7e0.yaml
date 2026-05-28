@@ -1,0 +1,24 @@
+---
+upgrade:
+  - |
+    ``umf build`` is now uniformly OCI-native: a bootable build emits a plain
+    layered OCI image (``org.imagilux.umf.type=bootable``) under ``--tag``, the
+    same as a container build — there is no longer a separate disk-output path.
+    The ``--disk-out``, ``--disk-size``, ``--esp-size``, ``--bootloader-path``
+    and ``--bootloader-ref`` flags have been removed from ``build``; disk
+    geometry and bootloader selection are projection concerns that move to the
+    forthcoming ``umf compile`` command. A disk is never an OCI artifact — it is
+    projected on demand from the image and kept only in the local cache.
+features:
+  - |
+    A bootable build now produces a self-describing image: the whole assembled
+    rootfs (base userland + embedded kernel +, for init-system ENTRYPOINTs, the
+    generated initramfs) ships as a single layer, annotated with a boot manifest
+    of ``org.imagilux.umf.*`` labels (entrypoint mode, kernel release + vmlinuz
+    path, kernel cmdline, initramfs path, rootfs filesystem, bootloader kind).
+    ``umf compile`` can shape a disk from the image alone — no recipe, no second
+    resolution.
+  - |
+    ``umf build --push`` now works for bootable builds. Because a bootable image
+    is an ordinary layered OCI image, it pushes to and pulls from any standard
+    registry like any other image, and is a valid ``FROM`` to extend.

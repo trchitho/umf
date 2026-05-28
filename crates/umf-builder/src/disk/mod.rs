@@ -1,38 +1,41 @@
-//! VM target — assemble a bootable build's staging tree and project it to a
-//! disk image.
+//! Bootable-OS target — assemble a bootable build's staging tree and emit it as
+//! a plain layered OCI image.
 //!
-//! [`build_vm`] resolves the boot chain (FROM kernel, ROOTFS, BOOTLOADER),
-//! builds the L1+L2 staging tree (rootfs unpack, kernel install, RUN steps in
-//! micro-VMs, runtime config), generates the initramfs when `ENTRYPOINT`
-//! selects an init system, and then hands the result to the `umf-compile`
-//! projector — which lays down the protective MBR + GPT + ESP (FAT32) + ROOTFS
-//! (squashfs), installing either a classic bootloader + loader entry or a UKI.
-//! The disk-shaping lives in `umf-compile` so `umf compile` and boreal can
-//! share it; this module owns only the recipe-driven assembly.
+//! [`build_vm`] resolves the boot chain (FROM kernel, ROOTFS), builds the L1+L2
+//! staging tree (rootfs unpack, kernel install, RUN steps in micro-VMs, runtime
+//! config), generates the initramfs when `ENTRYPOINT` selects an init system,
+//! then emits a single-layer OCI image carrying the boot-manifest labels
+//! (`org.imagilux.umf.*`) that fully describe the projection. The image is
+//! `type=bootable`: no disk is produced here — `umf compile` projects one on
+//! demand (GPT / ESP / UKI / squashfs), and the disk is never an artifact.
 //!
 //! The AST shape [`build_vm`] expects: a single stage whose `FROM` resolves to
 //! a kernel artifact (`org.imagilux.umf.type=kernel`) — that label is what
 //! marks the build bootable. FROM is the kernel source — there is no `KERNEL`
-//! directive. The initramfs
-//! is generated implicitly for init-system ENTRYPOINTs; a binary-path
-//! ENTRYPOINT (appliance) skips it.
+//! directive. The initramfs is generated implicitly for init-system
+//! ENTRYPOINTs; a binary-path ENTRYPOINT (appliance) skips it.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use oci_client::manifest::ImageIndexEntry;
 use thiserror::Error;
 use tracing::{debug, info};
 use umf_core::architecture::Architecture;
 use umf_core::ast::{Ast, BootloaderKind, EntrypointInit, FromSource};
+use umf_core::l0::L0Kind;
+use umf_core::label;
 
 use crate::initrd::{InitrdError, InitrdReport, generate_initramfs};
 use crate::kernel::{KernelLayout, KernelLayoutError, detect_kernel_layout};
 use crate::resolver::{
     BootloaderResolveError, FromKernelProvenance, FromKernelResolveError, RootfsProvenance,
-    RootfsResolveError, resolve_bootloader, resolve_from_kernel, resolve_rootfs,
+    RootfsResolveError, resolve_from_kernel, resolve_rootfs,
 };
 use crate::runtime_config::{RuntimeConfigError, RuntimeConfigReport, apply_runtime_config};
 use crate::vm_runner::RunStepResult;
+use umf_oci::image::{ContainerConfig, ImageConfig, LayerSource, emit_image};
 use umf_oci::registry::{ImageLayout, RegistryClient};
 use umf_oci::staging::{BuildStaging, StagingError};
 
@@ -45,24 +48,6 @@ use validate::{
 };
 
 // ── Constants ───────────────────────────────────────────────────────────────
-
-/// Logical block size used for the produced disk. The whole pipeline assumes
-/// 512-byte sectors; OVMF + every common hypervisor handles this fine and
-/// there is no benefit on a VM build to using 4 K logical sectors at L0.
-pub const LOGICAL_BLOCK_SIZE: u64 = 512;
-
-/// Default size of the EFI System Partition. The spec mandates 500 MiB.
-/// Override via [`DiskBuildOptions::esp_size_bytes`].
-pub const DEFAULT_ESP_SIZE_BYTES: u64 = 500 * 1024 * 1024;
-
-/// Default overall disk image size: 2 GiB. Covers the ESP (500 MiB), a
-/// ROOTFS partition (~1.5 GiB, ample for an Alpine minirootfs plus kernel
-/// plus modules), and GPT overhead. Override via
-/// [`DiskBuildOptions::disk_size_bytes`].
-///
-/// Sparse — only blocks actually written consume backing storage, so the
-/// on-disk footprint is closer to a few tens of MiB for a typical build.
-pub const DEFAULT_DISK_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Mount tag the host advertises for the 9p staging-dir share to VM RUN
 /// guests. Mirrored in the run-flavour initramfs's mount command.
@@ -170,11 +155,11 @@ pub enum DiskBuildError {
     #[error("RUN requires `qemu_path` in DiskBuildOptions (the CLI sets this from `umf doctor`)")]
     RunWithoutQemu,
 
-    /// Disk projection (GPT / ESP / UKI / squashfs) failed.
-    #[error("disk projection: {0}")]
-    Compile(#[from] umf_compile::CompileError),
+    /// OCI image emission (layer blobs, config, manifest, index) failed.
+    #[error("oci image emission: {0}")]
+    Oci(#[from] umf_oci::registry::RegistryError),
 
-    /// I/O error from the disk-file layer.
+    /// I/O error from the staging / image layer.
     #[error("I/O: {0}")]
     Io(#[from] io::Error),
 }
@@ -183,25 +168,11 @@ pub enum DiskBuildError {
 
 /// Configuration for [`build_vm`].
 ///
-/// Defaults: 2 GiB total disk, 500 MiB ESP (matching the spec), no overrides.
-/// Pass `&DiskBuildOptions::default()` for the conventional VM build.
+/// All fields default to "no override"; pass `&DiskBuildOptions::default()` for
+/// the conventional bootable build (every component resolved from the registry).
+/// Disk geometry is no longer here — a disk is a `umf compile` projection.
 #[derive(Debug, Clone)]
 pub struct DiskBuildOptions {
-    /// Total size of the produced disk image, in bytes. Default
-    /// [`DEFAULT_DISK_SIZE_BYTES`].
-    pub disk_size_bytes: u64,
-    /// Size of the EFI System Partition, in bytes. Default
-    /// [`DEFAULT_ESP_SIZE_BYTES`] (500 MiB, per spec).
-    pub esp_size_bytes: u64,
-    /// Explicit path to a `systemd-bootx64.efi` (or equivalent) binary on the
-    /// host. When set, this short-circuits the resolver — useful for tests
-    /// and for sovereign builds where the operator already curates the
-    /// bootloader binary outside any registry.
-    pub bootloader_path_override: Option<PathBuf>,
-    /// Registry reference to try when resolving the bootloader, e.g.
-    /// `"ghcr.io/imagilux/systemd-boot:latest"`. `None` skips the registry
-    /// step of the chain.
-    pub bootloader_registry_ref: Option<String>,
     /// Explicit path to a rootfs tarball (gzipped or plain) on the host.
     /// Short-circuits the ROOTFS resolver chain — primarily a test seam.
     pub rootfs_path_override: Option<PathBuf>,
@@ -240,10 +211,6 @@ pub struct DiskBuildOptions {
 impl Default for DiskBuildOptions {
     fn default() -> Self {
         Self {
-            disk_size_bytes: DEFAULT_DISK_SIZE_BYTES,
-            esp_size_bytes: DEFAULT_ESP_SIZE_BYTES,
-            bootloader_path_override: None,
-            bootloader_registry_ref: None,
             rootfs_path_override: None,
             rootfs_registry_ref: None,
             from_kernel_path_override: None,
@@ -256,38 +223,34 @@ impl Default for DiskBuildOptions {
     }
 }
 
-/// Description of a successfully built VM disk image.
+/// Description of a successfully built bootable-OS image.
+///
+/// `build` emits a plain layered OCI image (`type=bootable`) carrying the
+/// rootfs, the embedded kernel, the generated initramfs, and the boot-manifest
+/// labels. There is no disk here — a disk is a *projection*, produced on demand
+/// by `umf compile` and never an OCI artifact.
 #[derive(Debug, Clone)]
-pub struct DiskBuildOutput {
-    /// Filesystem path the disk was written to.
-    pub disk_path: PathBuf,
-    /// Total logical size of the disk in bytes (`disk_size_bytes` from the
-    /// options). The on-disk footprint is sparser — only blocks actually
-    /// written consume backing storage.
-    pub disk_size_bytes: u64,
-    /// First byte of the ESP within the disk file.
-    pub esp_start_bytes: u64,
-    /// Length of the ESP in bytes.
-    pub esp_size_bytes: u64,
+pub struct BootableBuildOutput {
+    /// The emitted image's `index.json` entry (digest + ref-name annotation) —
+    /// immediately consumable by `push` or external tooling.
+    pub image: ImageIndexEntry,
     /// Selected bootloader kind (echo of the BOOTLOADER directive, or the
-    /// directive's default when absent).
+    /// directive's default when absent) — recorded in the boot manifest; the
+    /// projector resolves and installs the binary at compile time.
     pub bootloader: BootloaderKind,
-    /// Where the bootloader binary came from (`None` when
-    /// `BOOTLOADER none`).
-    pub bootloader_source: Option<crate::resolver::BootloaderSource>,
     /// Where the rootfs tarball came from (`None` when ROOTFS was absent
     /// or `ROOTFS none`).
     pub rootfs_source: Option<RootfsProvenance>,
     /// Where the FROM kernel artifact came from. Always present on a
-    /// successful VM build — the kernel is mandatory.
+    /// successful bootable build — the kernel is mandatory.
     pub kernel_source: FromKernelProvenance,
     /// Kernel layout in staging — release identifier + on-disk paths for
-    /// `vmlinuz` and the modules tree. Always present on a successful VM
-    /// build (consumers: initramfs generator, ESP populator).
+    /// `vmlinuz` and the modules tree (consumers: initramfs generator, the
+    /// boot manifest).
     pub kernel_layout: KernelLayout,
-    /// Summary of the generated initramfs. `None` when ENTRYPOINT is a
-    /// binary path (unikernel) or `none`; populated when ENTRYPOINT selects
-    /// an init system (`systemd` / `openrc`).
+    /// Summary of the generated initramfs. `None` for an appliance (binary
+    /// ENTRYPOINT) or `none`; populated when ENTRYPOINT selects an init
+    /// system (`systemd` / `openrc`).
     pub initrd_report: Option<InitrdReport>,
     /// Summary of the runtime-config directives that wrote into staging
     /// (HOSTNAME / LOCALE / TIMEZONE / EXPOSE / ENABLE / DISABLE). `None`
@@ -296,11 +259,6 @@ pub struct DiskBuildOutput {
     /// One report per `RUN` directive in the AST, in source order. Empty
     /// when no RUN steps were executed.
     pub run_step_reports: Vec<RunStepResult>,
-    /// First byte of the ROOTFS partition within the disk file (`None`
-    /// when no L1+ staging needed a partition).
-    pub rootfs_start_bytes: Option<u64>,
-    /// Length of the ROOTFS partition in bytes.
-    pub rootfs_size_bytes: Option<u64>,
     /// Filesystem path the unpacked rootfs staging tree was persisted at,
     /// when [`DiskBuildOptions::staging_keep_path`] was set. `None` means
     /// the staging was dropped at the end of the build (default behaviour).
@@ -358,18 +316,18 @@ fn appliance_init_cmdline(init: &EntrypointInit) -> Option<String> {
 /// On success the disk file at `disk_path` is overwritten with a new sparse
 /// image of the configured size; a [`DiskBuildOutput`] describes the layout.
 #[tracing::instrument(
-        level = "info",
-        name = "umf.build.vm",
+    level = "info",
+    name = "umf.build.bootable",
     skip(ast, layout, registry, options),
-    fields(disk = %disk_path.display())
+    fields(reference = %tag)
 )]
 pub async fn build_vm(
     ast: &Ast,
     layout: &ImageLayout,
     registry: Option<&RegistryClient>,
-    disk_path: &Path,
+    tag: &str,
     options: &DiskBuildOptions,
-) -> Result<DiskBuildOutput, DiskBuildError> {
+) -> Result<BootableBuildOutput, DiskBuildError> {
     let stage = validate_ast_for_vm(ast)?;
     let bootloader = pick_bootloader(stage);
     let rootfs_directive = pick_rootfs(stage);
@@ -378,49 +336,23 @@ pub async fn build_vm(
         .unwrap_or(EntrypointInit::Systemd);
     check_unwired_directives(stage)?;
 
-    // Reject an undersized disk up front, before any (expensive) resolution or
-    // staging — the projector validates again, but failing fast is cheaper.
-    umf_compile::validate_geometry(&umf_compile::DiskGeometry {
-        disk_size_bytes: options.disk_size_bytes,
-        esp_size_bytes: options.esp_size_bytes,
-    })?;
-
-    // FROM is the kernel artifact for VM builds; `validate_ast_for_vm` has
-    // already rejected the `FROM scratch` case.
+    // FROM is the kernel artifact for bootable builds; `validate_ast_for_vm`
+    // has already rejected the `FROM scratch` case.
     let from_kernel_ref = match &stage.from.source {
         FromSource::Reference(s) => s.value.as_str().to_string(),
         FromSource::Scratch => unreachable!("validate_ast_for_vm rejects FROM scratch"),
     };
 
     info!(
-        disk = %disk_path.display(),
+        reference = %tag,
         from_kernel = %from_kernel_ref,
-        disk_size = options.disk_size_bytes,
-        esp_size = options.esp_size_bytes,
         bootloader = ?bootloader,
-        "building bootable disk image",
+        "building bootable-OS image",
     );
 
-    // Reject unsupported kinds before touching the resolver — saves a
-    // network round-trip on `BOOTLOADER grub` while it's not implemented.
-    if matches!(bootloader, BootloaderKind::Grub) {
-        return Err(DiskBuildError::UnsupportedBootloader("grub"));
-    }
-
-    let resolved_bootloader = match &bootloader {
-        BootloaderKind::None => None,
-        kind => Some(
-            resolve_bootloader(
-                kind.clone(),
-                options.architecture,
-                registry,
-                layout,
-                options.bootloader_path_override.as_deref(),
-                options.bootloader_registry_ref.as_deref(),
-            )
-            .await?,
-        ),
-    };
+    // The BOOTLOADER kind is recorded in the boot manifest (below); resolving
+    // and installing the bootloader binary onto the ESP is the projector's job
+    // (`umf compile`), not the builder's — `build` stays pure-OCI.
 
     // Resolve FROM as a kernel artifact (label-checked at introspection time).
     let from_kernel = resolve_from_kernel(
@@ -468,16 +400,23 @@ pub async fn build_vm(
     let run_step_reports = run_all_run_directives(stage, &staging, &kernel_layout, options).await?;
 
     // Initramfs generation: triggered when ENTRYPOINT selects an init system
-    // (systemd / openrc). Binary-path or `none` ENTRYPOINTs skip it.
-    let (initrd_report, initrd_bytes) = if entrypoint_init.is_init_system() {
+    // (systemd / openrc). Binary-path or `none` ENTRYPOINTs skip it. The
+    // generated image is written into the staging tree (`/boot`) so it ships in
+    // the OCI layer; `umf compile` copies it onto the ESP at projection time.
+    let initrd_report = if entrypoint_init.is_init_system() {
         let (bytes, report) = generate_initramfs(&staging, &kernel_layout)?;
-        (Some(report), Some(bytes))
+        let dst = staging.path().join("boot").join(&report.filename);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&dst, &bytes)?;
+        Some(report)
     } else {
         debug!(
             ?entrypoint_init,
             "initramfs: skipped (ENTRYPOINT is not an init system)"
         );
-        (None, None)
+        None
     };
 
     // Appliance shape: a binary ENTRYPOINT becomes the kernel's `init=`, so it
@@ -485,50 +424,100 @@ pub async fn build_vm(
     // init-system builds, leaving the cmdline unchanged.
     let extra_cmdline = appliance_init_cmdline(&entrypoint_init).unwrap_or_default();
 
-    // Project the assembled staging tree + kernel into the bootable disk. The
-    // disk-shaping (GPT / ESP / UKI / squashfs) lives in `umf-compile`, which
-    // `umf compile` and boreal share; the builder hands it the resolved inputs.
-    let projection = umf_compile::project_disk(
-        disk_path,
-        &umf_compile::DiskInputs {
-            geometry: umf_compile::DiskGeometry {
-                disk_size_bytes: options.disk_size_bytes,
-                esp_size_bytes: options.esp_size_bytes,
-            },
-            rootfs_dir: staging.path(),
-            vmlinuz: &kernel_layout.vmlinuz,
-            kernel_release: &kernel_layout.release,
-            bootloader_efi: resolved_bootloader.as_ref().map(|a| a.bytes.as_slice()),
-            initrd: initrd_bytes
-                .as_deref()
-                .zip(initrd_report.as_ref().map(|r| r.filename.as_str())),
-            architecture: options.architecture,
-            extra_cmdline: &extra_cmdline,
+    // Boot manifest: `org.imagilux.umf.*` labels that fully describe the
+    // projection, so `umf compile` can shape a disk from the image alone — no
+    // recipe, no second resolution. The disk itself is never an artifact.
+    let mut labels = BTreeMap::new();
+    labels.insert(
+        label::ENTRYPOINT.to_string(),
+        entrypoint_label(&entrypoint_init),
+    );
+    labels.insert(
+        label::KERNEL_RELEASE.to_string(),
+        kernel_layout.release.clone(),
+    );
+    labels.insert(
+        label::KERNEL_VMLINUZ.to_string(),
+        rootfs_path(&kernel_layout.vmlinuz, staging.path()),
+    );
+    let cmdline = extra_cmdline.trim();
+    if !cmdline.is_empty() {
+        labels.insert(label::KERNEL_CMDLINE.to_string(), cmdline.to_string());
+    }
+    if let Some(report) = &initrd_report {
+        labels.insert(
+            label::INITRAMFS.to_string(),
+            format!("/boot/{}", report.filename),
+        );
+    }
+    labels.insert(label::ROOTFS_FS.to_string(), "squashfs".to_string());
+    labels.insert(label::BOOTLOADER.to_string(), bootloader_label(&bootloader));
+
+    // Emit the bootable-OS image: the whole staging tree (rootfs + embedded
+    // kernel + initramfs) as one layer, carrying the boot manifest. `type=
+    // bootable` — projectable to a disk by `umf compile`, and a valid `FROM`.
+    let layer = LayerSource::from_directory(staging.path())?;
+    let config = ImageConfig {
+        architecture: options.architecture.oci_arch_string().to_string(),
+        os: "linux".to_string(),
+        umf_type: L0Kind::Bootable,
+        container: ContainerConfig {
+            labels,
+            ..ContainerConfig::default()
         },
-    )?;
+        ..ImageConfig::default()
+    };
+    let image = emit_image(layout, &[layer], &config, tag)?;
+    info!(reference = %tag, digest = %image.digest, "built bootable-OS image");
 
     let staging_path = match &options.staging_keep_path {
         Some(target) => Some(persist_staging(staging, target)?),
         None => None,
     };
 
-    Ok(DiskBuildOutput {
-        disk_path: disk_path.to_path_buf(),
-        disk_size_bytes: projection.disk_size_bytes,
-        esp_start_bytes: projection.esp_start_bytes,
-        esp_size_bytes: projection.esp_size_bytes,
+    Ok(BootableBuildOutput {
+        image,
         bootloader,
-        bootloader_source: resolved_bootloader.map(|a| a.source),
         rootfs_source,
         kernel_source,
         kernel_layout,
         initrd_report,
         runtime_config: runtime_config_report,
         run_step_reports,
-        rootfs_start_bytes: projection.rootfs_start_bytes,
-        rootfs_size_bytes: projection.rootfs_size_bytes,
         staging_path,
     })
+}
+
+/// In-image absolute path of `abs`, computed relative to the rootfs `root`
+/// (staging `/tmp/x/boot/vmlinuz-7.0` under root `/tmp/x` → `/boot/vmlinuz-7.0`).
+/// Recorded in the boot manifest so the projector locates the kernel without a
+/// second filesystem walk.
+fn rootfs_path(abs: &Path, root: &Path) -> String {
+    let rel = abs.strip_prefix(root).unwrap_or(abs);
+    format!("/{}", rel.display())
+}
+
+/// Boot-manifest `entrypoint` value: the init-system name, `appliance` for a
+/// binary ENTRYPOINT (runs as PID 1), or `none`.
+fn entrypoint_label(init: &EntrypointInit) -> String {
+    match init {
+        EntrypointInit::Systemd => "systemd",
+        EntrypointInit::OpenRc => "openrc",
+        EntrypointInit::Path(_) | EntrypointInit::Exec(_) => "appliance",
+        EntrypointInit::None => "none",
+    }
+    .to_string()
+}
+
+/// Boot-manifest `bootloader` value: the kind the projector installs onto the
+/// ESP (`systemd-boot`, `grub`, or `none` for a direct UKI boot).
+fn bootloader_label(kind: &BootloaderKind) -> String {
+    match kind {
+        BootloaderKind::SystemdBoot => "systemd-boot",
+        BootloaderKind::Grub => "grub",
+        BootloaderKind::None => "none",
+    }
+    .to_string()
 }
 
 /// Persist a staging tree at the path the caller supplied: detach the
@@ -568,27 +557,14 @@ const fn libc_exdev_compat() -> i32 {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-    use fatfs::{FileSystem, FsOptions};
+    use crate::introspect::introspect;
     use std::fs;
-    use std::fs::OpenOptions;
-    use std::io::{Read, Seek, SeekFrom};
     use tempfile::tempdir;
-    use umf_compile::partition::PartitionView;
     use umf_parser::parse;
 
-    fn fake_efi_bytes() -> Vec<u8> {
-        // Minimum prefix: PE/COFF "MZ" magic. Real systemd-boot binaries are
-        // ~100 KiB; we only need a plausible header for the layout tests.
-        let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
-        bytes.extend_from_slice(&[0u8; 252]);
-        bytes
-    }
-
-    fn write_fake_efi_to(path: &Path) -> std::io::Result<()> {
-        fs::write(path, fake_efi_bytes())
-    }
-
-    /// Build a kernel-shaped tarball for the disk-level tests.
+    /// Kernel-shaped tarball: `boot/vmlinuz-<release>` (content
+    /// `fake-kernel-image`) + a module under `lib/modules/<release>/`. The
+    /// bootable build's FROM kernel source.
     fn synthetic_kernel_tarball(release: &str) -> Vec<u8> {
         let mut bytes = Vec::new();
         {
@@ -622,55 +598,52 @@ mod tests {
         bytes
     }
 
+    /// Minimal rootfs tarball — a couple of files so ROOTFS layering is
+    /// observable in the assembled staging tree.
+    fn synthetic_rootfs_tarball() -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut bytes);
+            b.mode(tar::HeaderMode::Deterministic);
+            for (path, payload) in [
+                ("etc/os-release", &b"NAME=\"Alpine Linux\"\n"[..]),
+                ("bin/busybox", &b"#fake-busybox-ELF"[..]),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(payload.len() as u64);
+                h.set_mode(0o755);
+                h.set_cksum();
+                b.append_data(&mut h, path, payload).unwrap();
+            }
+            b.finish().unwrap();
+        }
+        bytes
+    }
+
     fn options_with_overrides(dir: &Path, release: &str) -> DiskBuildOptions {
-        let efi = dir.join("fake.efi");
-        write_fake_efi_to(&efi).expect("seed efi");
         let kernel = dir.join("fake-kernel.tar");
-        std::fs::write(&kernel, synthetic_kernel_tarball(release)).expect("seed kernel");
+        fs::write(&kernel, synthetic_kernel_tarball(release)).expect("seed kernel");
         DiskBuildOptions {
-            bootloader_path_override: Some(efi),
             from_kernel_path_override: Some(kernel),
             ..DiskBuildOptions::default()
         }
     }
 
-    /// Source used by the "minimal VM" tests below. ENTRYPOINT is a binary
-    /// path so initramfs generation is skipped (no rootfs to feed it).
+    /// Source used by the "minimal" tests below. ENTRYPOINT is a binary path
+    /// (appliance), so initramfs generation is skipped (no rootfs to feed it).
     const VM_SOURCE: &str =
         "FROM imagilux/kernel-linux:7.0\nBOOTLOADER systemd-boot\nENTRYPOINT /myapp\n";
-
-    #[tokio::test]
-    async fn rejects_grub_bootloader() {
-        let dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse("FROM imagilux/kernel-linux:7.0\nBOOTLOADER grub\n").expect("parse");
-        let disk = dir.path().join("disk.img");
-        let err = build_vm(
-            &ast,
-            &layout,
-            None,
-            &disk,
-            &options_with_overrides(dir.path(), "7.0"),
-        )
-        .await
-        .unwrap_err();
-        match err {
-            DiskBuildError::UnsupportedBootloader(k) => assert_eq!(k, "grub"),
-            other => panic!("expected UnsupportedBootloader, got {other:?}"),
-        }
-    }
 
     #[tokio::test]
     async fn rejects_unwired_directive() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
         let ast = parse("FROM imagilux/kernel-linux:7.0\nADD ./foo /bar\n").expect("parse");
-        let disk = dir.path().join("disk.img");
         let err = build_vm(
             &ast,
             &layout,
             None,
-            &disk,
+            "example.invalid/bootable:unwired",
             &options_with_overrides(dir.path(), "7.0"),
         )
         .await
@@ -684,78 +657,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_disk_too_small() {
-        let dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse("FROM imagilux/kernel-linux:7.0\n").expect("parse");
-        let disk = dir.path().join("disk.img");
-        let efi = dir.path().join("fake.efi");
-        write_fake_efi_to(&efi).expect("seed");
-        let kernel = dir.path().join("fake-kernel.tar");
-        std::fs::write(&kernel, synthetic_kernel_tarball("7.0")).expect("seed");
-        let opts = DiskBuildOptions {
-            disk_size_bytes: 64 * 1024,
-            esp_size_bytes: 512 * 1024,
-            bootloader_path_override: Some(efi),
-            from_kernel_path_override: Some(kernel),
-            ..DiskBuildOptions::default()
-        };
-        let err = build_vm(&ast, &layout, None, &disk, &opts)
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            DiskBuildError::Compile(umf_compile::CompileError::DiskTooSmall { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn builds_minimal_bootable_disk() {
+    async fn builds_minimal_bootable_image() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
         let ast = parse(VM_SOURCE).expect("parse");
-        let disk = dir.path().join("disk.img");
+        let tag = "example.invalid/bootable:minimal";
 
-        let out = build_vm(
-            &ast,
-            &layout,
-            None,
-            &disk,
-            &options_with_overrides(dir.path(), "7.0"),
-        )
-        .await
-        .expect("build_vm");
+        let staging_keep = dir.path().join("kept");
+        let opts = DiskBuildOptions {
+            staging_keep_path: Some(staging_keep),
+            ..options_with_overrides(dir.path(), "7.0")
+        };
 
-        let bytes = fs::read(&disk).expect("read disk");
-        assert_eq!(bytes.len(), DEFAULT_DISK_SIZE_BYTES as usize);
-        let gpt_signature =
-            &bytes[(LOGICAL_BLOCK_SIZE as usize)..(LOGICAL_BLOCK_SIZE as usize + 8)];
-        assert_eq!(gpt_signature, b"EFI PART");
+        let out = build_vm(&ast, &layout, None, tag, &opts)
+            .await
+            .expect("build_vm");
 
-        let esp_offset = out.esp_start_bytes as usize;
-        let fat32_label = &bytes[esp_offset + 0x52..esp_offset + 0x5A];
-        assert_eq!(fat32_label, b"FAT32   ");
+        // The emitted artifact is a plain OCI image — there is no disk.
+        assert!(!out.image.digest.is_empty());
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&disk)
-            .expect("reopen");
-        let view = PartitionView::new(file, out.esp_start_bytes, out.esp_size_bytes);
-        let fs = FileSystem::new(view, FsOptions::new()).expect("mount");
-        let root = fs.root_dir();
-        let efi = root.open_dir("EFI").expect("EFI dir");
-        let boot = efi.open_dir("BOOT").expect("BOOT dir");
-        let mut bootx = boot.open_file("BOOTX64.EFI").expect("BOOTX64.EFI");
-        let mut buf = Vec::new();
-        bootx.read_to_end(&mut buf).expect("read");
-        assert_eq!(&buf[..2], b"MZ");
+        // It is `type=bootable` and carries the boot manifest.
+        let profile = introspect(&layout, tag).expect("introspect");
+        assert_eq!(profile.kind, L0Kind::Bootable);
+        assert_eq!(
+            profile.labels.get(label::ENTRYPOINT).map(String::as_str),
+            Some("appliance"),
+            "a binary ENTRYPOINT is the appliance shape"
+        );
+        assert_eq!(
+            profile
+                .labels
+                .get(label::KERNEL_RELEASE)
+                .map(String::as_str),
+            Some("7.0")
+        );
+        assert_eq!(
+            profile
+                .labels
+                .get(label::KERNEL_VMLINUZ)
+                .map(String::as_str),
+            Some("/boot/vmlinuz-7.0")
+        );
+        assert_eq!(
+            profile.labels.get(label::BOOTLOADER).map(String::as_str),
+            Some("systemd-boot")
+        );
 
-        // The FROM kernel artifact's vmlinuz landed on the ESP.
-        let mut vmlinuz = root.open_file("vmlinuz-7.0").expect("vmlinuz-7.0 on ESP");
-        let mut vbuf = Vec::new();
-        vmlinuz.read_to_end(&mut vbuf).expect("read vmlinuz");
-        assert_eq!(vbuf, b"fake-kernel-image");
+        // The embedded kernel landed in the image rootfs.
+        let kept = out.staging_path.expect("staging persisted");
+        assert_eq!(
+            fs::read(kept.join("boot/vmlinuz-7.0")).expect("vmlinuz in rootfs"),
+            b"fake-kernel-image"
+        );
     }
 
     #[tokio::test]
@@ -770,45 +723,29 @@ mod tests {
              ENTRYPOINT systemd\n",
         )
         .expect("parse");
-        let disk = dir.path().join("disk.img");
 
-        let mut rootfs_bytes = Vec::new();
-        {
-            let mut b = tar::Builder::new(&mut rootfs_bytes);
-            b.mode(tar::HeaderMode::Deterministic);
-            for (path, payload) in [
-                ("etc/os-release", &b"NAME=\"Alpine Linux\"\n"[..]),
-                ("bin/busybox", &b"#fake-busybox-ELF"[..]),
-            ] {
-                let mut h = tar::Header::new_gnu();
-                h.set_size(payload.len() as u64);
-                h.set_mode(0o755);
-                h.set_cksum();
-                b.append_data(&mut h, path, payload).unwrap();
-            }
-            b.finish().unwrap();
-        }
         let rootfs_tarball = dir.path().join("rootfs.tar");
-        std::fs::write(&rootfs_tarball, &rootfs_bytes).expect("seed");
-
+        fs::write(&rootfs_tarball, synthetic_rootfs_tarball()).expect("seed rootfs");
         let kernel_tarball = dir.path().join("kernel.tar");
-        std::fs::write(&kernel_tarball, synthetic_kernel_tarball(release)).expect("seed");
-
-        let efi = dir.path().join("fake.efi");
-        write_fake_efi_to(&efi).expect("seed efi");
+        fs::write(&kernel_tarball, synthetic_kernel_tarball(release)).expect("seed kernel");
 
         let staging_keep = dir.path().join("kept");
         let opts = DiskBuildOptions {
-            bootloader_path_override: Some(efi),
             rootfs_path_override: Some(rootfs_tarball.clone()),
             from_kernel_path_override: Some(kernel_tarball),
-            staging_keep_path: Some(staging_keep.clone()),
+            staging_keep_path: Some(staging_keep),
             ..DiskBuildOptions::default()
         };
 
-        let out = build_vm(&ast, &layout, None, &disk, &opts)
-            .await
-            .expect("build_vm");
+        let out = build_vm(
+            &ast,
+            &layout,
+            None,
+            "example.invalid/bootable:staging",
+            &opts,
+        )
+        .await
+        .expect("build_vm");
 
         match out.rootfs_source {
             Some(crate::resolver::RootfsProvenance::Override(p)) => {
@@ -822,6 +759,8 @@ mod tests {
         }
         assert_eq!(out.kernel_layout.release, release);
 
+        // ROOTFS (L1) + FROM kernel (L2) unioned into one staging tree — the
+        // single layer the bootable image ships.
         let kept = out.staging_path.expect("staging persisted");
         assert!(kept.join("etc/os-release").is_file());
         assert!(kept.join(format!("boot/vmlinuz-{release}")).is_file());
@@ -832,98 +771,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rootfs_partition_emitted_with_squashfs_magic() {
-        let dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse(
-            "FROM imagilux/kernel-linux:7.0\n\
-             BOOTLOADER systemd-boot\n\
-             ROOTFS alpine:3.21.0\n\
-             ENTRYPOINT systemd\n",
-        )
-        .expect("parse");
-        let disk = dir.path().join("disk.img");
-
-        let mut rootfs_bytes = Vec::new();
-        {
-            let mut b = tar::Builder::new(&mut rootfs_bytes);
-            b.mode(tar::HeaderMode::Deterministic);
-            for (path, payload) in [
-                ("etc/os-release", &b"NAME=\"Alpine Linux\"\n"[..]),
-                ("bin/busybox", &b"#fake-busybox-ELF"[..]),
-            ] {
-                let mut h = tar::Header::new_gnu();
-                h.set_size(payload.len() as u64);
-                h.set_mode(0o755);
-                h.set_cksum();
-                b.append_data(&mut h, path, payload).unwrap();
-            }
-            b.finish().unwrap();
-        }
-        let rootfs_tarball = dir.path().join("rootfs.tar");
-        std::fs::write(&rootfs_tarball, &rootfs_bytes).unwrap();
-
-        let kernel_tarball = dir.path().join("kernel.tar");
-        std::fs::write(&kernel_tarball, synthetic_kernel_tarball("7.0")).unwrap();
-
-        let efi = dir.path().join("fake.efi");
-        write_fake_efi_to(&efi).unwrap();
-
-        let opts = DiskBuildOptions {
-            bootloader_path_override: Some(efi),
-            rootfs_path_override: Some(rootfs_tarball),
-            from_kernel_path_override: Some(kernel_tarball),
-            ..DiskBuildOptions::default()
-        };
-
-        let out = build_vm(&ast, &layout, None, &disk, &opts)
-            .await
-            .expect("build_vm");
-
-        let rootfs_start = out.rootfs_start_bytes.expect("rootfs partition exists");
-        let rootfs_size = out.rootfs_size_bytes.expect("rootfs size exists");
-        assert!(rootfs_size > 0);
-        assert!(rootfs_start > out.esp_start_bytes + out.esp_size_bytes - LOGICAL_BLOCK_SIZE);
-
-        let mut disk_file = std::fs::File::open(&disk).expect("open disk");
-        disk_file.seek(SeekFrom::Start(rootfs_start)).expect("seek");
-        let mut magic = [0u8; 4];
-        disk_file.read_exact(&mut magic).expect("read magic");
-        assert_eq!(&magic, &[0x68, 0x73, 0x71, 0x73], "missing squashfs magic");
-
-        // The ESP carries /vmlinuz-7.0 + /loader/entries/umf.conf.
-        let esp_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&disk)
-            .expect("reopen esp");
-        let view = PartitionView::new(esp_file, out.esp_start_bytes, out.esp_size_bytes);
-        let fs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
-        let root = fs.root_dir();
-        let mut vmlinuz = root.open_file("vmlinuz-7.0").expect("vmlinuz");
-        let mut bytes = Vec::new();
-        vmlinuz.read_to_end(&mut bytes).expect("read");
-        assert_eq!(bytes, b"fake-kernel-image");
-
-        let loader_dir = root.open_dir("loader").expect("loader");
-        let entries_dir = loader_dir.open_dir("entries").expect("entries");
-        let mut entry = entries_dir.open_file("umf.conf").expect("umf.conf");
-        let mut entry_bytes = Vec::new();
-        entry.read_to_end(&mut entry_bytes).expect("read entry");
-        let entry_str = std::str::from_utf8(&entry_bytes).expect("utf-8");
-        assert!(
-            entry_str.contains("linux /vmlinuz-7.0"),
-            "entry: {entry_str}"
-        );
-        assert!(entry_str.contains("rootfstype=squashfs"));
-    }
-
-    #[tokio::test]
-    async fn initramfs_generated_when_entrypoint_is_init_system() {
+    async fn initramfs_in_rootfs_when_entrypoint_is_init_system() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
         let release = "7.0";
-        // ENTRYPOINT systemd → initramfs generation runs.
+        // ENTRYPOINT systemd → initramfs generation runs; the image ships it in
+        // /boot and records its path in the boot manifest.
         let ast = parse(
             "FROM imagilux/kernel-linux:7.0\n\
              BOOTLOADER systemd-boot\n\
@@ -931,27 +784,12 @@ mod tests {
              ENTRYPOINT systemd\n",
         )
         .expect("parse");
-        let disk = dir.path().join("disk.img");
 
-        let mut rootfs_bytes = Vec::new();
-        {
-            let mut b = tar::Builder::new(&mut rootfs_bytes);
-            b.mode(tar::HeaderMode::Deterministic);
-            for (path, payload) in [
-                ("etc/os-release", &b"NAME=\"Alpine Linux\"\n"[..]),
-                ("bin/busybox", &b"#fake-busybox-ELF"[..]),
-            ] {
-                let mut h = tar::Header::new_gnu();
-                h.set_size(payload.len() as u64);
-                h.set_mode(0o755);
-                h.set_cksum();
-                b.append_data(&mut h, path, payload).unwrap();
-            }
-            b.finish().unwrap();
-        }
         let rootfs_tarball = dir.path().join("rootfs.tar");
-        std::fs::write(&rootfs_tarball, &rootfs_bytes).unwrap();
+        fs::write(&rootfs_tarball, synthetic_rootfs_tarball()).expect("seed rootfs");
 
+        // Kernel tarball with a squashfs module so the initramfs generator has
+        // at least one module to bundle.
         let mut kernel_bytes = Vec::new();
         {
             let mut b = tar::Builder::new(&mut kernel_bytes);
@@ -972,19 +810,18 @@ mod tests {
             b.finish().unwrap();
         }
         let kernel_tarball = dir.path().join("kernel.tar");
-        std::fs::write(&kernel_tarball, &kernel_bytes).unwrap();
+        fs::write(&kernel_tarball, &kernel_bytes).expect("seed kernel");
 
-        let efi = dir.path().join("fake.efi");
-        write_fake_efi_to(&efi).unwrap();
-
+        let tag = "example.invalid/bootable:initramfs";
+        let staging_keep = dir.path().join("kept");
         let opts = DiskBuildOptions {
-            bootloader_path_override: Some(efi),
             rootfs_path_override: Some(rootfs_tarball),
             from_kernel_path_override: Some(kernel_tarball),
+            staging_keep_path: Some(staging_keep),
             ..DiskBuildOptions::default()
         };
 
-        let out = build_vm(&ast, &layout, None, &disk, &opts)
+        let out = build_vm(&ast, &layout, None, tag, &opts)
             .await
             .expect("build_vm");
 
@@ -992,123 +829,23 @@ mod tests {
         assert_eq!(report.filename, format!("initramfs-{release}.img"));
         assert!(report.modules_count >= 1, "report: {report:?}");
 
-        let esp_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&disk)
-            .expect("reopen esp");
-        let view = PartitionView::new(esp_file, out.esp_start_bytes, out.esp_size_bytes);
-        let fs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
-        let root = fs.root_dir();
+        // The initramfs ships in the image rootfs at /boot/<filename>…
+        let kept = out.staging_path.expect("staging persisted");
+        let initrd =
+            fs::read(kept.join("boot").join(&report.filename)).expect("initramfs in rootfs");
+        assert_eq!(&initrd[..2], &[0x1f, 0x8b], "initramfs not gzip");
 
-        let mut initrd_file = root.open_file(&report.filename).expect("initramfs on ESP");
-        let mut initrd_bytes = Vec::new();
-        initrd_file.read_to_end(&mut initrd_bytes).expect("read");
-        assert_eq!(&initrd_bytes[..2], &[0x1f, 0x8b], "initramfs not gzip");
-
-        let loader_dir = root.open_dir("loader").expect("loader");
-        let entries_dir = loader_dir.open_dir("entries").expect("entries");
-        let mut entry = entries_dir.open_file("umf.conf").expect("umf.conf");
-        let mut entry_bytes = Vec::new();
-        entry.read_to_end(&mut entry_bytes).expect("read entry");
-        let entry_str = std::str::from_utf8(&entry_bytes).expect("utf-8");
-        assert!(entry_str.contains(&format!("initrd /{}", report.filename)));
-    }
-
-    #[tokio::test]
-    async fn binary_entrypoint_bootloader_none_builds_a_uki() {
-        // BOOTLOADER none + a binary ENTRYPOINT → a UKI on the ESP fallback
-        // path (no loader entry, no loose kernel), with `init=/myapp` baked
-        // into the embedded cmdline and no initramfs (appliance shape).
-        // Requires ukify, so skip when it's unavailable.
-        if !umf_compile::uki::ukify_available() {
-            eprintln!("skipping UKI build test: ukify (systemd-ukify) not installed");
-            return;
-        }
-        let dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse(
-            "FROM imagilux/kernel-linux:7.0\n\
-             BOOTLOADER none\n\
-             ROOTFS none\n\
-             ENTRYPOINT /myapp\n",
-        )
-        .expect("parse");
-        let disk = dir.path().join("disk.img");
-
-        let out = build_vm(
-            &ast,
-            &layout,
-            None,
-            &disk,
-            &options_with_overrides(dir.path(), "7.0"),
-        )
-        .await
-        .expect("build_vm");
-
-        assert!(out.initrd_report.is_none());
-        assert!(out.bootloader_source.is_none());
-
-        let esp_file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&disk)
-            .expect("reopen esp");
-        let view = PartitionView::new(esp_file, out.esp_start_bytes, out.esp_size_bytes);
-        let fs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
-        let root = fs.root_dir();
-
-        // The UKI is at the firmware fallback path; there is no loader/ tree.
-        assert!(
-            root.open_dir("loader").is_err(),
-            "UKI build must not write a loader/ tree"
+        // …and the boot manifest points at it.
+        let profile = introspect(&layout, tag).expect("introspect");
+        let want_initramfs = format!("/boot/{}", report.filename);
+        assert_eq!(
+            profile.labels.get(label::INITRAMFS).map(String::as_str),
+            Some(want_initramfs.as_str())
         );
-        let boot = root
-            .open_dir("EFI")
-            .expect("EFI")
-            .open_dir("BOOT")
-            .expect("BOOT");
-        let mut uki = boot.open_file("BOOTX64.EFI").expect("UKI at fallback path");
-        let mut uki_bytes = Vec::new();
-        uki.read_to_end(&mut uki_bytes).expect("read uki");
-        assert_eq!(&uki_bytes[..2], b"MZ", "UKI must be a PE/EFI binary");
-        let needle = b"init=/myapp";
-        assert!(
-            uki_bytes.windows(needle.len()).any(|w| w == needle),
-            "UKI must embed `init=/myapp` in its cmdline"
+        assert_eq!(
+            profile.labels.get(label::ENTRYPOINT).map(String::as_str),
+            Some("systemd")
         );
-    }
-
-    #[tokio::test]
-    async fn appliance_uki_disk_builds() {
-        // BOOTLOADER none packages the kernel as a UKI; a binary ENTRYPOINT is
-        // the appliance shape (init=, no initramfs). Needs ukify — skip without.
-        if !umf_compile::uki::ukify_available() {
-            eprintln!("skipping UKI disk test: ukify (systemd-ukify) not installed");
-            return;
-        }
-        let dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse(
-            "FROM imagilux/kernel-linux:7.0\n\
-             BOOTLOADER none\n\
-             ROOTFS none\n\
-             ENTRYPOINT /myapp\n",
-        )
-        .expect("parse");
-        let disk = dir.path().join("disk.img");
-
-        build_vm(
-            &ast,
-            &layout,
-            None,
-            &disk,
-            &options_with_overrides(dir.path(), "7.0"),
-        )
-        .await
-        .expect("build_vm (bare metal)");
-
-        assert!(disk.is_file(), "appliance UKI disk image should be written");
     }
 
     // ── appliance_init_cmdline (pure helper) ────────────────────────────

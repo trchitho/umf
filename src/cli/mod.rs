@@ -100,10 +100,9 @@ enum Command {
         /// the build context directory.
         #[arg(short = 'f', long = "file", value_name = "PATH")]
         file: Option<PathBuf>,
-        /// Container target: reference under which the built image is
-        /// registered (e.g. `registry.example.com/repo:tag`). Required for
-        /// container builds; VM builds ignore it in this release (an
-        /// OCI artifact for VM builds lands in a follow-up).
+        /// Reference under which the built image is registered (e.g.
+        /// `registry.example.com/repo:tag`). Required for every build —
+        /// container and bootable both emit a plain layered OCI image.
         #[arg(long)]
         tag: Option<String>,
         /// Container target: target platform in `os/arch` form (e.g.
@@ -139,26 +138,7 @@ enum Command {
         /// ignored otherwise.
         #[arg(long)]
         password_stdin: bool,
-        /// VM target: output path for the produced sparse raw disk image.
-        /// Required for VM builds.
-        #[arg(long, value_name = "PATH")]
-        disk_out: Option<PathBuf>,
-        /// VM target: explicit path to a `systemd-bootx64.efi` binary,
-        /// short-circuiting the bootloader resolver.
-        #[arg(long, value_name = "PATH")]
-        bootloader_path: Option<PathBuf>,
-        /// VM target: OCI reference to a bootloader artifact (`type=bootloader`)
-        /// the resolver will try to pull when no override is given.
-        #[arg(long, value_name = "REF")]
-        bootloader_ref: Option<String>,
-        /// VM target: total disk image size in bytes. Defaults to 512 MiB.
-        #[arg(long, value_name = "BYTES")]
-        disk_size: Option<u64>,
-        /// VM target: EFI System Partition size in bytes. Defaults to 500 MiB
-        /// (per spec).
-        #[arg(long, value_name = "BYTES")]
-        esp_size: Option<u64>,
-        /// VM target: explicit path to a rootfs tarball (gzipped or plain),
+        /// Bootable target: explicit path to a rootfs tarball (gzipped or plain),
         /// short-circuiting the ROOTFS resolver chain. Useful for air-gapped
         /// builds and tests.
         #[arg(long, value_name = "PATH")]
@@ -251,10 +231,9 @@ enum Command {
         /// follow-up.
         #[arg(long, value_name = "BACKEND")]
         vmm: Option<String>,
-        /// VM target only: path to the sparse raw disk image to boot.
-        /// Transitional until VM builds emit into the OCI layout
-        /// (today they emit to `umf build --disk-out PATH`); pair this
-        /// flag with `--vmm=qemu` to launch a previously-built VM.
+        /// VM target only: path to a raw disk image to boot (e.g. one written
+        /// by `umf compile` / `umf save --type=block`). Pair this flag with
+        /// `--vmm=qemu` to launch a previously-projected disk.
         #[arg(long, value_name = "PATH")]
         disk: Option<PathBuf>,
         /// VM target only: optional OVMF / EDK II firmware override.
@@ -605,11 +584,6 @@ pub fn run() -> ExitCode {
             insecure_registry,
             username,
             password_stdin,
-            disk_out,
-            bootloader_path,
-            bootloader_ref,
-            disk_size,
-            esp_size,
             rootfs_tarball,
             rootfs_ref,
             from_kernel_path,
@@ -628,11 +602,6 @@ pub fn run() -> ExitCode {
             insecure_registry,
             username: username.as_deref(),
             password_stdin,
-            disk_out: disk_out.as_deref(),
-            bootloader_path: bootloader_path.as_deref(),
-            bootloader_ref: bootloader_ref.as_deref(),
-            disk_size,
-            esp_size,
             rootfs_tarball: rootfs_tarball.as_deref(),
             rootfs_ref: rootfs_ref.as_deref(),
             from_kernel_path: from_kernel_path.as_deref(),

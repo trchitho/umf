@@ -3114,7 +3114,6 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "umf-compile",
  "umf-core",
  "umf-engine",
  "umf-oci",

@@ -41,10 +41,8 @@ pub(crate) enum CliBuildError {
     LayoutDir(String),
     #[error("--tag is required for container builds (got `FROM {0}`)")]
     MissingContainerTag(String),
-    #[error("--disk-out is required for VM builds (FIRMWARE present)")]
-    MissingDiskOut,
-    #[error("--push is only meaningful for container builds")]
-    PushOnVm,
+    #[error("--tag is required for bootable builds (got `FROM {0}`)")]
+    MissingBootableTag(String),
     #[error("--secret is only meaningful for container builds")]
     SecretOnVm,
     #[error("--password-stdin requires --username")]
@@ -87,11 +85,6 @@ pub(crate) struct BuildArgs<'a> {
     pub(crate) insecure_registry: bool,
     pub(crate) username: Option<&'a str>,
     pub(crate) password_stdin: bool,
-    pub(crate) disk_out: Option<&'a Path>,
-    pub(crate) bootloader_path: Option<&'a Path>,
-    pub(crate) bootloader_ref: Option<&'a str>,
-    pub(crate) disk_size: Option<u64>,
-    pub(crate) esp_size: Option<u64>,
     pub(crate) rootfs_tarball: Option<&'a Path>,
     pub(crate) rootfs_ref: Option<&'a str>,
     pub(crate) from_kernel_path: Option<&'a Path>,
@@ -357,14 +350,24 @@ fn run_vm_build(
     _layout_dir: &Path,
     rt: &tokio::runtime::Runtime,
 ) -> Result<(), CliBuildError> {
-    let disk_out = args.disk_out.ok_or(CliBuildError::MissingDiskOut)?;
+    let tag = args.tag.ok_or_else(|| {
+        let from = ast
+            .stages
+            .first()
+            .and_then(|s| match &s.from.source {
+                FromSource::Reference(r) => Some(r.value.as_str().to_string()),
+                FromSource::Scratch => None,
+            })
+            .unwrap_or_else(|| "<unknown>".to_string());
+        CliBuildError::MissingBootableTag(from)
+    })?;
+    let reference: Reference = tag
+        .parse()
+        .map_err(|e: oci_client::ParseError| CliBuildError::InvalidTag(e.to_string()))?;
 
-    // Container-only flags — VM target doesn't get a manifest to push,
-    // and secrets are container-engine specific (the VM target's RUN
-    // backend is qemu, which is wired separately).
-    if args.push {
-        return Err(CliBuildError::PushOnVm);
-    }
+    // Secrets are container-engine specific (the bootable RUN backend is qemu,
+    // wired separately). `--push` is fine — a bootable image is a plain OCI
+    // image like any other.
     if !args.secret_specs.is_empty() {
         return Err(CliBuildError::SecretOnVm);
     }
@@ -375,18 +378,6 @@ fn run_vm_build(
     };
 
     let mut options = DiskBuildOptions::default();
-    if let Some(p) = args.bootloader_path {
-        options.bootloader_path_override = Some(p.to_path_buf());
-    }
-    if let Some(r) = args.bootloader_ref {
-        options.bootloader_registry_ref = Some(r.to_string());
-    }
-    if let Some(s) = args.disk_size {
-        options.disk_size_bytes = s;
-    }
-    if let Some(s) = args.esp_size {
-        options.esp_size_bytes = s;
-    }
     if let Some(p) = args.rootfs_tarball {
         options.rootfs_path_override = Some(p.to_path_buf());
     }
@@ -407,22 +398,15 @@ fn run_vm_build(
     options.qemu_path = detected.qemu_path.clone();
     options.kvm_available = detected.kvm_status.is_accessible();
 
-    // Spin up a registry client whenever any registry-shaped lookup is
-    // configured. The FROM kernel resolver will use this for the OCI pull
-    // unless `--from-kernel-path` short-circuits it.
-    let registry = (args.bootloader_ref.is_some()
-        || args.rootfs_ref.is_some()
-        || args.from_kernel_ref.is_some())
-    .then(RegistryClient::new);
+    // Spin up a registry client whenever a registry-shaped lookup is
+    // configured. The FROM kernel + ROOTFS resolvers use it for the OCI pull
+    // unless `--from-kernel-path` / `--rootfs-tarball` short-circuit them.
+    let registry =
+        (args.rootfs_ref.is_some() || args.from_kernel_ref.is_some()).then(RegistryClient::new);
 
-    info!(disk = %disk_out.display(), "building VM disk image");
-    let out = rt.block_on(build_vm(ast, layout, registry.as_ref(), disk_out, &options))?;
+    info!(reference = %tag, "building bootable-OS image");
+    let out = rt.block_on(build_vm(ast, layout, registry.as_ref(), tag, &options))?;
 
-    let bootloader_descr = out
-        .bootloader_source
-        .as_ref()
-        .map(|s| format!("{s:?}"))
-        .unwrap_or_else(|| "<none>".to_string());
     let rootfs_descr = out
         .rootfs_source
         .as_ref()
@@ -438,23 +422,28 @@ fn run_vm_build(
         .map(|p| format!("{}", p.display()))
         .unwrap_or_else(|| "<dropped>".to_string());
     println!(
-        "Built bootable disk: {disk}\n  \
-         size: {size} bytes\n  \
-         ESP: {esp_start}..+{esp_size}\n  \
-         bootloader: {bl:?} ({bsrc})\n  \
+        "Built bootable image {tag} -> {digest}\n  \
+         type: bootable (project to a disk with `umf compile`)\n  \
+         bootloader: {bl:?}\n  \
          rootfs: {rsrc}\n  \
          kernel: {ksrc}\n  \
          staging: {staging}",
-        disk = out.disk_path.display(),
-        size = out.disk_size_bytes,
-        esp_start = out.esp_start_bytes,
-        esp_size = out.esp_size_bytes,
+        digest = out.image.digest,
         bl = out.bootloader,
-        bsrc = bootloader_descr,
         rsrc = rootfs_descr,
         ksrc = kernel_descr,
         staging = staging_descr,
     );
+
+    if args.push {
+        let client = util::registry_client_for(&reference, args.insecure_registry);
+        info!(reference = %tag, "pushing to registry");
+        let override_ = util::credential_override(args.username, args.password_stdin)?;
+        let auth = resolve_auth_for(Some(reference.registry()), &override_);
+        rt.block_on(client.push(&reference, tag, layout, &auth))?;
+        println!("Pushed {tag}");
+    }
+
     Ok(())
 }
 

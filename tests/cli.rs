@@ -673,12 +673,12 @@ fn inspect_json_format_produces_parseable_output() {
     );
 }
 
-/// `umf run` against a VM-typed artifact should refuse with a clear
-/// "VM artifact" diagnostic and point at the future `--target=vm`
-/// follow-up (issue #106 / #107). No network involved: we stage a fake
-/// image directly in a temp layout so the test runs unconditionally.
+/// `umf run` against a bootable-typed artifact should refuse with a clear
+/// "bootable artifact" diagnostic and point at `umf compile`. No network
+/// involved: we stage a fake image directly in a temp layout so the test runs
+/// unconditionally.
 #[test]
-fn run_rejects_vm_artifact_with_helpful_diagnostic() {
+fn run_rejects_bootable_artifact_with_helpful_diagnostic() {
     use umf_core::l0::L0Kind;
     use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
     use umf_oci::registry::ImageLayout;
@@ -686,13 +686,13 @@ fn run_rejects_vm_artifact_with_helpful_diagnostic() {
     let layout_dir = tempfile::tempdir().expect("layout tempdir");
     let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
 
-    let ref_name = "example.invalid/fake-vm:dispatch-test";
+    let ref_name = "example.invalid/fake-bootable:dispatch-test";
     let cfg = ImageConfig {
         container: ContainerConfig::default(),
-        umf_type: L0Kind::Vm,
+        umf_type: L0Kind::Bootable,
         ..ImageConfig::default()
     };
-    emit_image(&layout, &[], &cfg, ref_name).expect("emit fake vm");
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit fake bootable");
 
     umf()
         .args(["run", "--layout-dir"])
@@ -700,9 +700,8 @@ fn run_rejects_vm_artifact_with_helpful_diagnostic() {
         .arg(ref_name)
         .assert()
         .failure()
-        .stderr(contains("VM artifact"))
-        .stderr(contains("#106"))
-        .stderr(contains("#107"));
+        .stderr(contains("bootable artifact"))
+        .stderr(contains("umf compile"));
 }
 
 /// Full CLI end-to-end: `umf build` a tiny recipe, then `umf run` the
@@ -990,35 +989,14 @@ fn parse_file_override_accepts_extensionless_name() {
 }
 
 #[test]
-fn build_vm_requires_disk_out() {
+fn build_bootable_requires_tag() {
+    // A BOOTLOADER directive routes to the bootable pipeline, which — like a
+    // container build — emits an OCI image and so requires --tag.
     umf()
         .args(["build", fixture("vm_minimal.umf").to_str().unwrap()])
         .assert()
         .failure()
-        .stderr(contains("--disk-out"));
-}
-
-#[test]
-fn build_vm_rejects_push_flag() {
-    let scratch = tempfile::tempdir().expect("scratch tempdir");
-    let efi = scratch.path().join("fake.efi");
-    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
-    bytes.extend_from_slice(&[0u8; 252]);
-    std::fs::write(&efi, &bytes).expect("seed efi");
-
-    umf()
-        .args([
-            "build",
-            "--disk-out",
-            scratch.path().join("vm.img").to_str().unwrap(),
-            "--bootloader-path",
-            efi.to_str().unwrap(),
-            "--push",
-            fixture("vm_minimal.umf").to_str().unwrap(),
-        ])
-        .assert()
-        .failure()
-        .stderr(contains("--push"));
+        .stderr(contains("--tag is required for bootable"));
 }
 
 /// Build a kernel-shaped tarball for the VM CLI tests below. Same shape as
@@ -1057,16 +1035,13 @@ fn synthetic_kernel_tarball(release: &str) -> Vec<u8> {
 }
 
 #[test]
-fn build_vm_with_from_kernel_override_succeeds() {
+fn build_bootable_with_from_kernel_override_succeeds() {
     // FROM is the kernel artifact under the v0.3 spec. The hidden
     // `--from-kernel-path` flag is a test seam that short-circuits the
     // OCI resolver so the test runs offline. Verifies the staging tree
-    // carries both rootfs and kernel content layered correctly.
+    // carries both rootfs and kernel content layered correctly, and that
+    // `build` emits an OCI image (no disk).
     let scratch = tempfile::tempdir().expect("scratch tempdir");
-    let efi = scratch.path().join("fake.efi");
-    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
-    bytes.extend_from_slice(&[0u8; 252]);
-    std::fs::write(&efi, &bytes).expect("seed efi");
 
     // Synthetic rootfs tarball with busybox (initramfs generator needs it
     // when ENTRYPOINT selects an init system).
@@ -1093,17 +1068,14 @@ fn build_vm_with_from_kernel_override_succeeds() {
     let kernel_path = scratch.path().join("kernel.tar");
     std::fs::write(&kernel_path, synthetic_kernel_tarball(release)).expect("seed kernel");
 
-    let disk_out = scratch.path().join("vm.img");
     let layout_dir = scratch.path().join("layout");
     let staging_keep = scratch.path().join("staging");
 
     umf()
         .args([
             "build",
-            "--disk-out",
-            disk_out.to_str().unwrap(),
-            "--bootloader-path",
-            efi.to_str().unwrap(),
+            "--tag",
+            "example.invalid/bootable:from-kernel",
             "--rootfs-tarball",
             rootfs_path.to_str().unwrap(),
             "--from-kernel-path",
@@ -1135,15 +1107,11 @@ fn build_vm_with_from_kernel_override_succeeds() {
 }
 
 #[test]
-fn build_vm_with_rootfs_override_succeeds() {
+fn build_bootable_with_rootfs_override_succeeds() {
     // Verifies the --rootfs-tarball flag short-circuits the rootfs resolver
     // and the staging tree is persisted when --staging-keep is set. The
     // FROM kernel resolution uses the hidden --from-kernel-path flag.
     let scratch = tempfile::tempdir().expect("scratch tempdir");
-    let efi = scratch.path().join("fake.efi");
-    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
-    bytes.extend_from_slice(&[0u8; 252]);
-    std::fs::write(&efi, &bytes).expect("seed efi");
 
     let mut tar_bytes = Vec::new();
     {
@@ -1167,17 +1135,14 @@ fn build_vm_with_rootfs_override_succeeds() {
     let kernel_tar = scratch.path().join("kernel.tar");
     std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
 
-    let disk_out = scratch.path().join("vm.img");
     let layout_dir = scratch.path().join("layout");
     let staging_keep = scratch.path().join("staging");
 
     umf()
         .args([
             "build",
-            "--disk-out",
-            disk_out.to_str().unwrap(),
-            "--bootloader-path",
-            efi.to_str().unwrap(),
+            "--tag",
+            "example.invalid/bootable:rootfs",
             "--rootfs-tarball",
             rootfs_tar.to_str().unwrap(),
             "--from-kernel-path",
@@ -1200,26 +1165,19 @@ fn build_vm_with_rootfs_override_succeeds() {
 }
 
 #[test]
-fn build_vm_produces_a_disk_image() {
+fn build_bootable_produces_an_image() {
     let scratch = tempfile::tempdir().expect("scratch tempdir");
-    let efi = scratch.path().join("fake.efi");
-    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
-    bytes.extend_from_slice(&[0u8; 252]);
-    std::fs::write(&efi, &bytes).expect("seed efi");
 
     let kernel_tar = scratch.path().join("kernel.tar");
     std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
 
-    let disk_out = scratch.path().join("vm.img");
     let layout_dir = scratch.path().join("layout");
 
     umf()
         .args([
             "build",
-            "--disk-out",
-            disk_out.to_str().unwrap(),
-            "--bootloader-path",
-            efi.to_str().unwrap(),
+            "--tag",
+            "example.invalid/bootable:minimal",
             "--from-kernel-path",
             kernel_tar.to_str().unwrap(),
             "--layout-dir",
@@ -1228,12 +1186,16 @@ fn build_vm_produces_a_disk_image() {
         ])
         .assert()
         .success()
-        .stdout(contains("Built bootable disk"))
+        .stdout(contains("Built bootable image"))
+        .stdout(contains("type: bootable"))
         .stdout(contains("bootloader: SystemdBoot"));
 
-    let disk = std::fs::read(&disk_out).expect("read disk");
-    assert_eq!(&disk[510..512], &[0x55, 0xAA], "protective MBR missing");
-    assert_eq!(&disk[512..520], b"EFI PART", "GPT signature missing");
+    // The artifact is a plain layered OCI image in the cache layout — there is
+    // no disk (a disk is a `umf compile` projection).
+    assert!(
+        layout_dir.join("index.json").is_file(),
+        "bootable image not written to the OCI layout",
+    );
 }
 
 // End-to-end container builds via `umf build` are covered by

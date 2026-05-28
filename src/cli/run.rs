@@ -36,9 +36,9 @@ pub(crate) enum CliRunError {
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
     #[error(
-        "{reference} is a {kind} artifact — `umf run` only supports container artifacts in \
-         this release. VM / bootc / unikernel target support lands with #106 and #107 \
-         (`--target=vm --vmm=qemu|ch`)."
+        "{reference} is a {kind} artifact — `umf run` runs container images directly. \
+         Project a bootable image to a disk first with `umf compile` (booting a bootable \
+         image straight from `run` lands with #169)."
     )]
     NotRunnableTarget { reference: String, kind: String },
     #[error(
@@ -298,9 +298,9 @@ fn dispatch_runnable(reference: &str, kind: &umf_core::l0::L0Kind) -> Result<(),
     use umf_core::l0::{L0Kind, Payload};
     match kind {
         L0Kind::Container | L0Kind::KernelBuildEnv | L0Kind::Unknown(_) | L0Kind::Scratch => Ok(()),
-        L0Kind::Vm => Err(CliRunError::NotRunnableTarget {
+        L0Kind::Bootable => Err(CliRunError::NotRunnableTarget {
             reference: reference.to_string(),
-            kind: "VM".into(),
+            kind: "bootable".into(),
         }),
         L0Kind::Payload(p) => {
             let kind_str = match p {

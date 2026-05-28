@@ -35,9 +35,12 @@ pub enum L0Kind {
     /// backend rather than a micro-VM.
     Container,
 
-    /// `vm` — pre-built bootable VM disk image. **Not a valid `FROM`** —
-    /// bootable artifacts are outputs, not starting points.
-    Vm,
+    /// `bootable` — an assembled bootable-OS image (kernel + rootfs + boot
+    /// manifest). Needs `umf compile` to project into a disk, but **is a valid
+    /// `FROM`**: you can build on top of it to extend the OS, and the result is
+    /// still bootable. (Replaces the old `vm` shape — a projected disk is never
+    /// an OCI artifact, so there is no `type=vm`.)
+    Bootable,
 
     /// `kernel-build-env` — container-shaped build environment carrying
     /// gcc / make / kernel headers.
@@ -106,9 +109,9 @@ impl L0Kind {
     pub fn from_label(value: &str) -> Self {
         match value {
             "container" => Self::Container,
-            "vm" => Self::Vm,
-            // `bootc` and `unikernel` were retired as targets; any such label on
-            // a legacy artifact falls through to `Unknown` below.
+            "bootable" => Self::Bootable,
+            // `vm`, `bootc`, and `unikernel` were retired as type values; any
+            // such label on a legacy artifact falls through to `Unknown` below.
             "kernel-build-env" => Self::KernelBuildEnv,
             "kernel" => Self::Payload(Payload::Kernel),
             "rootfs" => Self::Payload(Payload::Rootfs),
@@ -133,13 +136,16 @@ impl L0Kind {
 
     /// `true` if this kind is a legal `FROM` for the given build intent.
     ///
-    /// VM intent (FIRMWARE present): only kernel artifacts are accepted.
-    /// Container intent (FIRMWARE absent): `scratch`, container-shaped
-    /// artifacts, and `kernel-build-env` are accepted.
-    /// Bootable outputs (`vm`/`bootc`/`unikernel`), other payloads, and
-    /// unknown labels are rejected in both cases.
-    pub fn is_valid_from(&self, firmware_present: bool) -> bool {
-        if firmware_present {
+    /// A `bootable` OS image is always a legal base — you can extend it and the
+    /// result stays bootable. For a bootable build, the base is a kernel
+    /// artifact. For a container build, `scratch`, container-shaped artifacts,
+    /// and `kernel-build-env` are legal. Other payloads (rootfs / bootloader /
+    /// firmware) and unknown labels are rejected.
+    pub fn is_valid_from(&self, bootable_build: bool) -> bool {
+        if matches!(self, Self::Bootable) {
+            return true;
+        }
+        if bootable_build {
             self.is_kernel()
         } else {
             matches!(self, Self::Scratch | Self::Container | Self::KernelBuildEnv)
@@ -152,7 +158,7 @@ impl fmt::Display for L0Kind {
         match self {
             Self::Scratch => f.write_str("scratch"),
             Self::Container => f.write_str("container"),
-            Self::Vm => f.write_str("vm"),
+            Self::Bootable => f.write_str("bootable"),
             Self::KernelBuildEnv => f.write_str("kernel-build-env"),
             Self::Payload(p) => p.fmt(f),
             Self::Unknown(s) => f.write_str(s),
@@ -179,7 +185,7 @@ mod tests {
     #[test]
     fn from_label_recognises_all_documented_values() {
         assert_eq!(L0Kind::from_label("container"), L0Kind::Container);
-        assert_eq!(L0Kind::from_label("vm"), L0Kind::Vm);
+        assert_eq!(L0Kind::from_label("bootable"), L0Kind::Bootable);
         assert_eq!(
             L0Kind::from_label("kernel-build-env"),
             L0Kind::KernelBuildEnv
@@ -208,7 +214,8 @@ mod tests {
             L0Kind::from_label("future-shape"),
             L0Kind::Unknown("future-shape".to_string()),
         );
-        // Retired target labels are no longer recognised — preserved verbatim.
+        // Retired type values are no longer recognised — preserved verbatim.
+        assert_eq!(L0Kind::from_label("vm"), L0Kind::Unknown("vm".to_string()));
         assert_eq!(
             L0Kind::from_label("bootc"),
             L0Kind::Unknown("bootc".to_string()),
@@ -240,7 +247,7 @@ mod tests {
         for kind in [
             L0Kind::Scratch,
             L0Kind::Container,
-            L0Kind::Vm,
+            L0Kind::Bootable,
             L0Kind::KernelBuildEnv,
             L0Kind::Payload(Payload::Rootfs),
             L0Kind::Payload(Payload::Bootloader),
@@ -252,12 +259,12 @@ mod tests {
     }
 
     #[test]
-    fn is_valid_from_with_firmware_accepts_only_kernel() {
+    fn is_valid_from_for_bootable_build_accepts_kernel_and_bootable() {
         assert!(L0Kind::Payload(Payload::Kernel).is_valid_from(true));
+        assert!(L0Kind::Bootable.is_valid_from(true));
         for kind in [
             L0Kind::Scratch,
             L0Kind::Container,
-            L0Kind::Vm,
             L0Kind::KernelBuildEnv,
             L0Kind::Payload(Payload::Rootfs),
             L0Kind::Payload(Payload::Bootloader),
@@ -266,21 +273,25 @@ mod tests {
         ] {
             assert!(
                 !kind.is_valid_from(true),
-                "{kind} should not be a valid FROM under FIRMWARE",
+                "{kind} should not be a valid FROM for a bootable build",
             );
         }
     }
 
     #[test]
-    fn is_valid_from_without_firmware_accepts_container_shaped() {
-        for kind in [L0Kind::Scratch, L0Kind::Container, L0Kind::KernelBuildEnv] {
+    fn is_valid_from_for_container_build_accepts_container_shaped() {
+        for kind in [
+            L0Kind::Scratch,
+            L0Kind::Container,
+            L0Kind::KernelBuildEnv,
+            L0Kind::Bootable,
+        ] {
             assert!(
                 kind.is_valid_from(false),
-                "{kind} should be a valid FROM without FIRMWARE",
+                "{kind} should be a valid FROM for a container build",
             );
         }
         for kind in [
-            L0Kind::Vm,
             L0Kind::Payload(Payload::Kernel),
             L0Kind::Payload(Payload::Rootfs),
             L0Kind::Payload(Payload::Bootloader),
@@ -289,7 +300,7 @@ mod tests {
         ] {
             assert!(
                 !kind.is_valid_from(false),
-                "{kind} should be rejected as FROM without FIRMWARE",
+                "{kind} should be rejected as FROM for a container build",
             );
         }
     }
@@ -298,7 +309,7 @@ mod tests {
     fn display_round_trips_through_from_label() {
         for kind in [
             L0Kind::Container,
-            L0Kind::Vm,
+            L0Kind::Bootable,
             L0Kind::KernelBuildEnv,
             L0Kind::Payload(Payload::Kernel),
             L0Kind::Payload(Payload::Rootfs),
@@ -323,7 +334,7 @@ mod tests {
         vec![
             L0Kind::Scratch,
             L0Kind::Container,
-            L0Kind::Vm,
+            L0Kind::Bootable,
             L0Kind::KernelBuildEnv,
             L0Kind::Unknown("xyz".into()),
         ]
