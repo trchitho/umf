@@ -1,0 +1,27 @@
+---
+prelude: >
+    **UMF 2.0.0 — the build/compile split.**
+
+    Every ``umf build`` now emits a plain, layered OCI image — container and
+    bootable alike — with zero drift from the OCI spec. A bootable image
+    (``org.imagilux.umf.type=bootable``, carrying an embedded kernel + an
+    ``org.imagilux.umf.*`` boot manifest) is never a disk: it is **projected**
+    on demand into a local block by the new ``umf compile``, or booted directly
+    by ``umf run`` (auto-compile + auto-OVMF). ``umf save --type=block`` extracts
+    the projected disk; the block is a local-only, content-addressed cache
+    sidecar that is never pushed. Compiler metaphor end to end: ``build``
+    produces the relocatable object, ``compile`` links it into a target disk.
+
+    This is a **breaking** change to the CLI and DSL, hence the major bump: the
+    ``FIRMWARE`` directive is removed (a build is bootable when its ``FROM``
+    resolves to a kernel artifact — firmware is a run/deploy-time fact), and
+    ``umf build``'s ``--disk-out`` / ``--disk-size`` / ``--esp-size`` /
+    ``--bootloader-*`` flags are gone (disk geometry + bootloader are now
+    ``umf compile`` concerns). Bootable builds require ``--tag`` like any image.
+
+    This release also carries the security hardening from a full review of the
+    new pipeline (see the Security notes): the projector and layer-apply paths
+    that ingest untrusted images no longer allow a malicious image to read or
+    delete host files, and a parser denial-of-service was fixed.
+
+    Implements UMF spec v0.3.1.
