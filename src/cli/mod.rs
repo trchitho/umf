@@ -348,9 +348,11 @@ enum Command {
         #[arg(long)]
         password_stdin: bool,
     },
-    /// Save one or more refs from the layout to an OCI Image Layout
-    /// tarball. Round-trip compatible with `skopeo copy
-    /// oci-archive:<file>` and the `docker save` archive format.
+    /// Save layout content to a file. Default (`--type=oci-archive`): one or
+    /// more refs to an OCI Image Layout tarball, round-trip compatible with
+    /// `skopeo copy oci-archive:<file>` and `docker save`. With `--type=block`:
+    /// extract a bootable image's compiled disk from the block cache as a raw,
+    /// `dd`-able image (the image must have been `umf compile`d / `umf run`).
     Save {
         /// One or more refs to save.
         #[arg(required = true)]

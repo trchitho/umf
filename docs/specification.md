@@ -455,4 +455,4 @@ TIMEZONE <timezone>
 
 ---
 
-*Spec version 0.3.1 (draft). The reference implementation lives in the same repository as this document; spec changes and the implementation that matches them ship together. Directives, defaults, and semantics are still subject to revision until v1.0.*
+*Spec version 0.4.0 (draft). The reference implementation lives in the same repository as this document; spec changes and the implementation that matches them ship together. Directives, defaults, and semantics are still subject to revision until v1.0.*

@@ -11,9 +11,9 @@ UMF is a declarative DSL that uses OCI image mechanics to produce **bootable** a
 
 ## Reference implementation
 
-The `umf` CLI (**v1.1.0**) is a single Rust binary that builds, compiles, and runs these artifacts. The container target is feature-complete — build, run, registry push/pull, and OCI archive import/export, all **in-process** (no `docker` / `podman` daemon). Bootable builds emit plain OCI images that `umf compile` projects to disks (GPT/ESP, classic or UKI) and `umf run` boots via QEMU or Cloud Hypervisor. The tool is daemonless and OCI-native end to end. Start at the [Quickstart](quickstart.md), or see the [CLI Reference](cli.md) and [Architecture](architecture.md).
+The `umf` CLI (**v2.0.0**) is a single Rust binary that builds, compiles, and runs these artifacts. The container target is feature-complete — build, run, registry push/pull, and OCI archive import/export, all **in-process** (no `docker` / `podman` daemon). Bootable builds emit plain OCI images that `umf compile` projects to disks (GPT/ESP, classic or UKI) and `umf run` boots via QEMU or Cloud Hypervisor. The tool is daemonless and OCI-native end to end. Start at the [Quickstart](quickstart.md), or see the [CLI Reference](cli.md) and [Architecture](architecture.md).
 
-The spec versions independently from the binary: these normative pages describe the DSL (currently v0.3.1); the implementation is tagged and released on its own cadence.
+The spec versions independently from the binary: these normative pages describe the DSL (currently v0.4.0); the implementation is tagged and released on its own cadence.
 
 ## Find your way around
 

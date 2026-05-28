@@ -34,7 +34,7 @@ env:
   # The spec is published independently via `spec-vX.Y[.Z]` tags
   # (see deploy-docs.yml); this value is the consumer-facing pointer
   # from a binary release back to the matching spec docs.
-  IMPLEMENTED_SPEC_VERSION: "0.3.1"
+  IMPLEMENTED_SPEC_VERSION: "0.4.0"
 
 permissions:
   # softprops/action-gh-release needs write access to publish the release.
