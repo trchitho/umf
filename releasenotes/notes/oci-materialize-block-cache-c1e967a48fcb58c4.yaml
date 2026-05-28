@@ -1,0 +1,11 @@
+---
+other:
+  - |
+    Added the OCI rootfs-materialization and block-cache substrate the
+    forthcoming ``umf compile`` projector builds on. ``umf_oci::materialize``
+    applies an image's layers in order — honouring OCI whiteouts — into a
+    rootfs directory; the layout gains a ``cache/blocks/`` sidecar
+    (``block_cache_path`` + ``prune_block_cache``) for projected disk images,
+    content-addressed on the source manifest and never pushed. Both are
+    engine-free so the projector and the boreal deploy path can depend on them.
+    No behaviour change yet.

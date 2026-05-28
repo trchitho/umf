@@ -42,12 +42,14 @@ const OCI_LAYOUT_FILE: &str = "oci-layout";
 const INDEX_JSON_FILE: &str = "index.json";
 const BLOBS_DIR: &str = "blobs";
 const SHA256_ALGO: &str = "sha256";
-/// Non-spec sidecar cache for erofs-encoded lower layers (issue #95).
-/// Lives outside `blobs/` so OCI-layout consumers (skopeo, crane) ignore
-/// it and `prune_blobs` (which only walks `blobs/sha256/`) never touches
-/// it. Content-addressed on each layer's diff_id.
+/// Non-spec sidecar caches under `cache/`, kept outside `blobs/` so OCI-layout
+/// consumers (skopeo, crane) ignore them and `prune_blobs` (which only walks
+/// `blobs/sha256/`) never touches them. Each is content-addressed and GC'd
+/// separately: `cache/erofs/` holds erofs-encoded lower layers (issue #95);
+/// `cache/blocks/` holds bootable disk images projected by `umf compile`.
 const CACHE_DIR: &str = "cache";
 const EROFS_CACHE_DIR: &str = "erofs";
+const BLOCK_CACHE_DIR: &str = "blocks";
 
 /// Required content of the `oci-layout` marker file at the layout root.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -157,6 +159,41 @@ impl ImageLayout {
             .join(CACHE_DIR)
             .join(EROFS_CACHE_DIR)
             .join(format!("{hex}.erofs")))
+    }
+
+    /// Filesystem path to the bootable disk image projected from the OS image
+    /// whose manifest digest is `image_digest`, for the projection `variant`
+    /// (a hex fingerprint of the compile parameters — geometry, filesystem,
+    /// bootloader, …). The file may or may not exist; `umf compile` produces
+    /// it. Content-addressed on the source image, so the same image + the same
+    /// parameters resolve to one cached block.
+    ///
+    /// Like [`Self::erofs_cache_path`], a non-spec sidecar under `cache/` —
+    /// never pushed and never part of the OCI index.
+    pub fn block_cache_path(
+        &self,
+        image_digest: &str,
+        variant: &str,
+    ) -> Result<PathBuf, RegistryError> {
+        let (algo, hex) = split_digest(image_digest)?;
+        if algo != SHA256_ALGO {
+            return Err(RegistryError::MalformedDigest(format!(
+                "unsupported digest algorithm {algo:?}"
+            )));
+        }
+        // `variant` is joined into the path, so gate it to hex like the digest
+        // half — keeps traversal and absolute paths un-representable.
+        if variant.is_empty() || !variant.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(RegistryError::MalformedDigest(format!(
+                "block-cache variant must be non-empty hex, got {variant:?}"
+            )));
+        }
+        Ok(self
+            .root
+            .join(CACHE_DIR)
+            .join(BLOCK_CACHE_DIR)
+            .join(hex)
+            .join(format!("{variant}.img")))
     }
 
     /// Whether the layout contains a blob with `digest`.
@@ -365,6 +402,48 @@ impl ImageLayout {
         }
         Ok((removed, bytes_freed))
     }
+
+    /// GC the block cache: delete every `cache/blocks/<hex>/` subtree whose
+    /// source image manifest (`sha256:<hex>`) is no longer present in the
+    /// index. Returns `(subtrees_removed, bytes_freed)`. Blocks are regenerable
+    /// (`umf compile` recreates them on demand), so pruning them alongside
+    /// images is always safe.
+    ///
+    /// Unlike [`Self::prune_erofs_cache`] (which keys on layer diff_ids), a
+    /// block is keyed by the *manifest* digest the operator compiled, so
+    /// liveness is the set of manifest digests in `index.json`. (Multi-arch
+    /// child manifests aren't walked yet — the single-platform case covers
+    /// today's `umf compile`.)
+    pub fn prune_block_cache(&self) -> Result<(usize, u64), RegistryError> {
+        use std::collections::HashSet;
+
+        let index = self.read_index()?;
+        let live: HashSet<String> = index.manifests.iter().map(|m| m.digest.clone()).collect();
+
+        let blocks_dir = self.root.join(CACHE_DIR).join(BLOCK_CACHE_DIR);
+        if !blocks_dir.is_dir() {
+            return Ok((0, 0));
+        }
+        let mut removed = 0_usize;
+        let mut bytes_freed = 0_u64;
+        for entry in fs::read_dir(&blocks_dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(hex) = name.to_str() else { continue };
+            if live.contains(&format!("{SHA256_ALGO}:{hex}")) {
+                continue;
+            }
+            let size = dir_size(&entry.path());
+            if fs::remove_dir_all(entry.path()).is_ok() {
+                removed += 1;
+                bytes_freed += size;
+            }
+        }
+        Ok((removed, bytes_freed))
+    }
 }
 
 impl ImageLayout {
@@ -469,6 +548,23 @@ pub(crate) fn split_digest(digest: &str) -> Result<(&str, &str), RegistryError> 
             !algo.is_empty() && !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
         })
         .ok_or_else(|| RegistryError::MalformedDigest(digest.to_string()))
+}
+
+/// Sum the byte size of every regular file under `path`, recursively.
+/// Best-effort: unreadable entries contribute 0.
+fn dir_size(path: &Path) -> u64 {
+    let mut total = 0;
+    let Ok(rd) = fs::read_dir(path) else {
+        return 0;
+    };
+    for entry in rd.flatten() {
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => total += dir_size(&entry.path()),
+            Ok(_) => total += entry.metadata().map(|m| m.len()).unwrap_or(0),
+            Err(_) => {}
+        }
+    }
+    total
 }
 
 fn ref_name_of(entry: &ImageIndexEntry) -> Option<String> {
@@ -589,6 +685,67 @@ mod tests {
             )
             .expect_err("must fail");
         assert!(matches!(err, RegistryError::DigestMismatch { .. }));
+    }
+
+    #[test]
+    fn block_cache_path_form_and_validation() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let hex = "ab".repeat(32);
+        let digest = format!("sha256:{hex}");
+        let p = layout
+            .block_cache_path(&digest, "00ff")
+            .expect("valid path");
+        assert_eq!(
+            p.file_name().expect("file name"),
+            std::ffi::OsStr::new("00ff.img")
+        );
+        assert_eq!(
+            p.parent().expect("parent").file_name().expect("dir name"),
+            std::ffi::OsStr::new(hex.as_str()),
+        );
+        // Reuses `split_digest`, so a traversal-laced digest is rejected.
+        assert!(
+            layout
+                .block_cache_path("sha256:../../etc/x", "00ff")
+                .is_err()
+        );
+        // `variant` is joined into the path → must be non-empty hex.
+        assert!(layout.block_cache_path(&digest, "../x").is_err());
+        assert!(layout.block_cache_path(&digest, "").is_err());
+    }
+
+    #[test]
+    fn prune_block_cache_keeps_referenced_removes_orphans() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+        let live_hex = "11".repeat(32);
+        layout
+            .upsert_ref(
+                "os:latest",
+                ImageIndexEntry {
+                    media_type: oci_client::manifest::OCI_IMAGE_MEDIA_TYPE.to_string(),
+                    digest: format!("sha256:{live_hex}"),
+                    size: 7,
+                    platform: None,
+                    annotations: None,
+                },
+            )
+            .expect("upsert");
+
+        let orphan_hex = "22".repeat(32);
+        let blocks = dir.path().join(CACHE_DIR).join(BLOCK_CACHE_DIR);
+        for hex in [&live_hex, &orphan_hex] {
+            let d = blocks.join(hex);
+            fs::create_dir_all(&d).expect("mkdir block dir");
+            fs::write(d.join("deadbeef.img"), b"DISK").expect("write block");
+        }
+
+        let (removed, bytes_freed) = layout.prune_block_cache().expect("prune");
+        assert_eq!(removed, 1, "only the orphan subtree should be removed");
+        assert_eq!(bytes_freed, 4, "freed the orphan's 4-byte block");
+        assert!(blocks.join(&live_hex).is_dir(), "referenced block kept");
+        assert!(!blocks.join(&orphan_hex).exists(), "orphan block removed");
     }
 
     #[test]

@@ -2,8 +2,7 @@
 //!
 //! Image emission, on-disk image-layout cache, registry client (pull/push),
 //! and build staging. Consumed by `umf-engine` (the in-process container
-//! build engine) and `umf-builder` (target lowering + VM/bootc/unikernel
-//! pipelines).
+//! build engine) and `umf-builder` (target lowering and build pipelines).
 //!
 //! ## Dependency direction
 //!
@@ -21,6 +20,9 @@
 //! - [`staging`] — temporary directory that accumulates filesystem content
 //!   across a build (rootfs unpack, kernel install, RUN-step diffs, …)
 //!   before it gets packed into a layer or written into a disk image.
+//! - [`materialize`] — the read side: apply a finished image's layers (in
+//!   order, honouring whiteouts) into a rootfs directory, for disk
+//!   projection. Engine-free — the projector and boreal depend on this.
 //! - [`erofs`] — encode a cached lower layer as an erofs image in the
 //!   layout's `cache/erofs/` sidecar, content-addressed on diff_id. The
 //!   engine mounts these as overlayfs lowers instead of unpacking
@@ -35,6 +37,7 @@
 pub mod archive;
 pub mod erofs;
 pub mod image;
+pub mod materialize;
 pub mod registry;
 pub mod staging;
 
