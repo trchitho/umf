@@ -1,0 +1,12 @@
+---
+upgrade:
+  - |
+    The ``FIRMWARE`` directive is removed from the DSL. A build's bootable
+    intent is now determined solely by whether ``FROM`` resolves to a
+    ``type=kernel`` artifact (confirmed by the builder's L0 introspection) — the
+    ``none`` / ``uefi`` / ``uefi-secure`` value was never build content
+    (bare-metal and VM disks are byte-identical; the firmware environment is a
+    run-time concern). Recipes carrying ``FIRMWARE`` no longer parse — drop the
+    line. Until ``build`` collapses to a single OCI-emitting path (a follow-up),
+    a bootable recipe should carry an explicit ``BOOTLOADER`` directive so the
+    CLI routes it to the bootable path.

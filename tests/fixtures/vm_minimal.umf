@@ -1,5 +1,4 @@
 FROM imagilux/kernel-linux:7.0
-FIRMWARE uefi
 BOOTLOADER systemd-boot
 ROOTFS none
 ENTRYPOINT /myapp

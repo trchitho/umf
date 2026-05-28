@@ -31,8 +31,6 @@ pub enum Directive {
     Env(Env),
     /// `ARG <name>[=<default>]`.
     Arg(Arg),
-    /// `FIRMWARE <kind>`.
-    Firmware(Firmware),
     /// `BOOTLOADER <kind>`.
     Bootloader(Bootloader),
     /// `ROOTFS <ref>`.
@@ -70,7 +68,6 @@ impl Directive {
             Self::Label(d) => d.span,
             Self::Env(d) => d.span,
             Self::Arg(d) => d.span,
-            Self::Firmware(d) => d.span,
             Self::Bootloader(d) => d.span,
             Self::Rootfs(d) => d.span,
             Self::Shell(d) => d.span,
@@ -128,31 +125,6 @@ pub struct Arg {
 }
 
 // === Boot chain ===
-
-/// `FIRMWARE <kind>` — L0 boot partition selector. UEFI-only.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Firmware {
-    /// Firmware kind.
-    pub kind: FirmwareKind,
-    /// Source span of the full directive.
-    pub span: Span,
-}
-
-/// Firmware variant.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum FirmwareKind {
-    /// `FIRMWARE none` — bare metal. The target hardware's own UEFI firmware
-    /// boots the artifact; UMF ships no firmware. Marks a bootable build the
-    /// same as `uefi` (presence is what counts); the value records intent
-    /// (no VMM firmware is wired at run time — the image is written to a disk).
-    None,
-    /// `FIRMWARE uefi` — VM. The hypervisor supplies UEFI firmware (e.g. OVMF).
-    Uefi,
-    /// `FIRMWARE uefi-secure` — UEFI with Secure Boot (VM).
-    UefiSecure,
-}
 
 /// `BOOTLOADER <kind>` — installs the chosen bootloader onto the L0 boot partition.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -370,10 +342,11 @@ impl AddSource {
 /// an init system or "no init"; a leading-`/` path or exec form runs a binary
 /// as PID 1. The leading-`/` rule is what disambiguates keywords from paths.
 ///
-/// Combined with `FIRMWARE`, ENTRYPOINT also discriminates the target:
-/// - `FIRMWARE` + init keyword (`systemd`/`openrc`) → VM
-/// - `FIRMWARE` + binary form → unikernel
-/// - no `FIRMWARE` + binary form or `none` → container
+/// In a bootable build (`FROM` resolves to a kernel artifact), ENTRYPOINT also
+/// shapes PID 1: an init keyword (`systemd`/`openrc`) boots that init system
+/// with a generated initramfs, while a binary form is the *appliance* shape —
+/// the kernel jumps straight to the binary via `init=`, no initramfs. In a
+/// container build, the value is the image's entrypoint.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entrypoint {

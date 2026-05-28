@@ -1,16 +1,15 @@
 //! Semantic validation pass over an [`Ast`].
 //!
 //! Catches the structural mistakes a syntactically-clean AST can still
-//! contain — duplicate single-instance directives, stage-name collisions,
-//! FIRMWARE without a kernel source on `FROM`, BOOTLOADER without FIRMWARE.
+//! contain — duplicate single-instance directives and stage-name collisions.
 //!
 //! What's **deliberately not** done here:
 //!
 //! - L0 introspection (reading `org.imagilux.umf.type` from the resolved
 //!   `FROM` artifact). That's a registry/IO operation handled by the builder
-//!   (issue #8) — the validator here can only see source. So "FIRMWARE +
-//!   FROM <container-image>" passes the validator but the builder will reject
-//!   it when it introspects the label and finds type ≠ kernel.
+//!   (issue #8) — the validator here can only see source. So a bootable build
+//!   whose `FROM` resolves to a non-kernel image passes the validator, but the
+//!   builder rejects it when it introspects the label and finds type ≠ kernel.
 //! - `ADD --from=<stage>` reference checking. The grammar currently drops the
 //!   `--from` on the floor (see `grammar.rs` "Known limitations"), so there's
 //!   nothing to check yet.
@@ -19,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use umf_core::ast::{Ast, BootloaderKind, Directive, FromSource, Span, Stage};
+use umf_core::ast::{Ast, Directive, Span, Stage};
 
 use crate::diagnostics::{Annotation, Diagnostic};
 
@@ -60,14 +59,12 @@ fn check_stage_name_uniqueness(ast: &Ast, diagnostics: &mut Vec<Diagnostic>) {
 
 fn validate_stage(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
     check_no_duplicate_singletons(stage, diagnostics);
-    check_firmware_implies_kernel_from(stage, diagnostics);
-    check_bootloader_requires_firmware(stage, diagnostics);
 }
 
 /// Reject more than one of any directive that's structurally singular.
 ///
 /// Per `docs/specification.md`, the following accept at most one instance per
-/// stage: FIRMWARE, BOOTLOADER, ROOTFS, ENTRYPOINT, HOSTNAME, LOCALE, TIMEZONE.
+/// stage: BOOTLOADER, ROOTFS, ENTRYPOINT, HOSTNAME, LOCALE, TIMEZONE.
 /// Multi-instance directives (LABEL, ENV, ARG, RUN, ADD, EXPOSE, ENABLE,
 /// DISABLE, SHELL, USER, WORKDIR) are not checked here.
 fn check_no_duplicate_singletons(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
@@ -95,75 +92,15 @@ fn check_no_duplicate_singletons(stage: &Stage, diagnostics: &mut Vec<Diagnostic
     }
 }
 
-/// `FIRMWARE` marks a bootable build (VM or bare metal) — `FROM` must resolve
-/// to a kernel artifact, so `FROM scratch` is rejected. The kernel-artifact
-/// label check itself runs in the builder (L0 introspection over the resolved
-/// manifest); we just catch the structurally-obvious cases here.
-fn check_firmware_implies_kernel_from(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
-    let firmware_span = stage.directives.iter().find_map(|d| match d {
-        Directive::Firmware(f) => Some(f.span),
-        _ => None,
-    });
-    let Some(firmware_span) = firmware_span else {
-        return;
-    };
-
-    if matches!(stage.from.source, FromSource::Scratch) {
-        diagnostics.push(
-            Diagnostic::error(
-                "bootable build requires FROM to resolve to a kernel artifact",
-                Annotation::new(
-                    stage.from.span,
-                    "`FROM scratch` is rejected when FIRMWARE is set",
-                ),
-            )
-            .with_note(Annotation::new(
-                firmware_span,
-                "FIRMWARE here selects a bootable target (VM / bare metal)",
-            ))
-            .with_hint(
-                "set FROM to a published kernel artifact (e.g. `FROM imagilux/kernel-linux:7.0`) or remove FIRMWARE",
-            ),
-        );
-    }
-}
-
-/// `BOOTLOADER` is VM-only: it installs into the L0 boot partition that
-/// `FIRMWARE` creates. Without `FIRMWARE`, there is no boot partition to
-/// install into, so a non-`none` `BOOTLOADER` value is rejected.
-fn check_bootloader_requires_firmware(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
-    let firmware_present = stage
-        .directives
-        .iter()
-        .any(|d| matches!(d, Directive::Firmware(_)));
-    if firmware_present {
-        return;
-    }
-    for directive in &stage.directives {
-        if let Directive::Bootloader(b) = directive
-            && !matches!(b.kind, BootloaderKind::None)
-        {
-            diagnostics.push(
-                Diagnostic::error(
-                    "BOOTLOADER requires FIRMWARE",
-                    Annotation::new(
-                        b.span,
-                        "BOOTLOADER installs into the L0 boot partition created by FIRMWARE",
-                    ),
-                )
-                .with_hint(
-                    "add `FIRMWARE uefi` to enable the boot chain, or drop the BOOTLOADER directive",
-                ),
-            );
-        }
-    }
-}
+// Bootable / kernel / bootloader coherence (e.g. `FROM scratch` can't be
+// bootable, BOOTLOADER only applies to a kernel FROM) is checked at build time
+// by the builder's L0 introspection, which can read the resolved `FROM`
+// artifact's `type` label — the parser sees only source text and can't.
 
 // ----- internal classification helpers -----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SingletonKind {
-    Firmware,
     Bootloader,
     Rootfs,
     Entrypoint,
@@ -175,7 +112,6 @@ enum SingletonKind {
 impl SingletonKind {
     const fn label(self) -> &'static str {
         match self {
-            Self::Firmware => "FIRMWARE",
             Self::Bootloader => "BOOTLOADER",
             Self::Rootfs => "ROOTFS",
             Self::Entrypoint => "ENTRYPOINT",
@@ -188,7 +124,6 @@ impl SingletonKind {
 
 const fn singleton_kind(d: &Directive) -> Option<SingletonKind> {
     Some(match d {
-        Directive::Firmware(_) => SingletonKind::Firmware,
         Directive::Bootloader(_) => SingletonKind::Bootloader,
         Directive::Rootfs(_) => SingletonKind::Rootfs,
         Directive::Entrypoint(_) => SingletonKind::Entrypoint,
@@ -241,10 +176,9 @@ mod tests {
     }
 
     #[test]
-    fn full_vm_validates_clean() {
+    fn full_bootable_validates_clean() {
         ok("\
 FROM imagilux/kernel-linux:7.0
-FIRMWARE uefi
 BOOTLOADER systemd-boot
 ROOTFS debian:bookworm
 ENTRYPOINT systemd
@@ -255,20 +189,11 @@ ENTRYPOINT systemd
     fn minimal_appliance_validates_clean() {
         ok("\
 FROM imagilux/kernel-linux:7.0
-FIRMWARE uefi
 BOOTLOADER none
 ROOTFS none
 ENTRYPOINT /myapp
 ADD myapp /myapp
 ");
-    }
-
-    #[test]
-    fn duplicate_firmware_errors() {
-        err_contains(
-            "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nFIRMWARE uefi-secure\n",
-            "duplicate FIRMWARE",
-        );
     }
 
     #[test]
@@ -290,27 +215,6 @@ ADD myapp /myapp
     }
 
     #[test]
-    fn firmware_on_scratch_errors() {
-        err_contains(
-            "FROM scratch\nFIRMWARE uefi\n",
-            "bootable build requires FROM to resolve to a kernel artifact",
-        );
-    }
-
-    #[test]
-    fn bootloader_without_firmware_errors() {
-        err_contains(
-            "FROM debian:bookworm\nBOOTLOADER grub\n",
-            "BOOTLOADER requires FIRMWARE",
-        );
-    }
-
-    #[test]
-    fn bootloader_none_without_firmware_is_allowed() {
-        ok("FROM debian:bookworm\nBOOTLOADER none\nENTRYPOINT none\n");
-    }
-
-    #[test]
     fn rootfs_on_non_scratch_is_allowed() {
         ok("FROM debian:bookworm\nROOTFS debian:bookworm\n");
     }
@@ -319,15 +223,13 @@ ADD myapp /myapp
     fn appliance_with_rootfs_validates_clean() {
         // An appliance (binary ENTRYPOINT) runs as PID 1 on top of a rootfs;
         // ROOTFS is Optional for every bootable build, not forbidden (#160).
-        ok(
-            "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nROOTFS debian:bookworm\nENTRYPOINT /myapp\n",
-        );
+        ok("FROM imagilux/kernel-linux:7.0\nROOTFS debian:bookworm\nENTRYPOINT /myapp\n");
     }
 
     #[test]
     fn appliance_exec_form_with_rootfs_validates_clean() {
         ok(
-            "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nROOTFS debian:bookworm\nENTRYPOINT [\"/myapp\", \"--flag\"]\n",
+            "FROM imagilux/kernel-linux:7.0\nROOTFS debian:bookworm\nENTRYPOINT [\"/myapp\", \"--flag\"]\n",
         );
     }
 

@@ -88,7 +88,6 @@ async fn vm_boot_disk_reaches_bootloader() {
 
     let ast = parse(
         "FROM example.com/umf/kernel:test\n\
-         FIRMWARE uefi\n\
          BOOTLOADER systemd-boot\n\
          ROOTFS example.com/umf/rootfs:test\n",
     )

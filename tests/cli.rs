@@ -802,22 +802,6 @@ fn parse_unknown_directive_fails() {
 }
 
 #[test]
-fn parse_firmware_on_scratch_fails_with_diagnostic() {
-    // FIRMWARE marks a bootable build, which requires FROM to resolve to a
-    // kernel artifact. `FROM scratch + FIRMWARE` is rejected at parse time.
-    umf()
-        .args([
-            "parse",
-            fixture("invalid_firmware_on_image.umf").to_str().unwrap(),
-        ])
-        .assert()
-        .failure()
-        .stderr(contains(
-            "bootable build requires FROM to resolve to a kernel artifact",
-        ));
-}
-
-#[test]
 fn parse_format_json_emits_valid_json() {
     let output = umf()
         .args([
@@ -1244,8 +1228,7 @@ fn build_vm_produces_a_disk_image() {
         ])
         .assert()
         .success()
-        .stdout(contains("Built VM disk"))
-        .stdout(contains("firmware: Uefi"))
+        .stdout(contains("Built bootable disk"))
         .stdout(contains("bootloader: SystemdBoot"));
 
     let disk = std::fs::read(&disk_out).expect("read disk");

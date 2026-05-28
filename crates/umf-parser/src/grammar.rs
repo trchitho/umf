@@ -25,9 +25,9 @@
 
 use umf_core::ast::{
     Add, AddSource, Arg, Ast, Bootloader, BootloaderKind, Directive, Disable, Enable, Entrypoint,
-    EntrypointInit, Env, Expose, ExposeProtocol, Firmware, FirmwareKind, FromArg, FromSource,
-    Hostname, Label, Locale, Rootfs, RootfsSource, Run, RunCommand, RunMount, RunMountKind, Shell,
-    ShellKind, Span, Spanned, Stage, Timezone, User, Workdir,
+    EntrypointInit, Env, Expose, ExposeProtocol, FromArg, FromSource, Hostname, Label, Locale,
+    Rootfs, RootfsSource, Run, RunCommand, RunMount, RunMountKind, Shell, ShellKind, Span, Spanned,
+    Stage, Timezone, User, Workdir,
 };
 use umf_core::types::{
     EnvVarName, EnvVarValue, HostnameValue, HttpsUrl, IanaTimezone, LabelKey, LabelValue,
@@ -220,7 +220,6 @@ impl<'a> Parser<'a> {
             Keyword::Label => self.parse_label(start),
             Keyword::Env => self.parse_env(start),
             Keyword::Arg => self.parse_arg(start),
-            Keyword::Firmware => self.parse_firmware(start),
             Keyword::Bootloader => self.parse_bootloader(start),
             Keyword::Rootfs => self.parse_rootfs(start),
             Keyword::Shell => self.parse_shell(start),
@@ -324,33 +323,6 @@ impl<'a> Parser<'a> {
     }
 
     // ----- boot-chain directives -----
-
-    fn parse_firmware(&mut self, start: usize) -> Option<Directive> {
-        let (text, span) = self.expect_ident_arg("FIRMWARE")?;
-        let kind = match text.as_str() {
-            "none" => FirmwareKind::None,
-            "uefi" => FirmwareKind::Uefi,
-            "uefi-secure" => FirmwareKind::UefiSecure,
-            other => {
-                self.errors.push(
-                    Diagnostic::error(
-                        format!("unknown FIRMWARE value `{other}`"),
-                        Annotation::new(span, "FIRMWARE accepts `none`, `uefi`, or `uefi-secure`"),
-                    )
-                    .with_hint(
-                        "UMF is UEFI-only — BIOS / MBR is not supported. \
-                         `none` = bare metal (hardware firmware); `uefi`/`uefi-secure` = VM",
-                    ),
-                );
-                return None;
-            }
-        };
-        self.expect_newline_after("FIRMWARE");
-        Some(Directive::Firmware(Firmware {
-            kind,
-            span: Span::new(start, span.end),
-        }))
-    }
 
     fn parse_bootloader(&mut self, start: usize) -> Option<Directive> {
         let (text, span) = self.expect_ident_arg("BOOTLOADER")?;

@@ -5,9 +5,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use umf_core::ast::{
-    BootloaderKind, Directive, EntrypointInit, ExposeProtocol, FirmwareKind, FromSource,
-};
+use umf_core::ast::{BootloaderKind, Directive, EntrypointInit, ExposeProtocol, FromSource};
 use umf_parser::parse;
 
 #[test]
@@ -54,10 +52,9 @@ EXPOSE 80/tcp
 }
 
 #[test]
-fn full_vm_build_with_all_directive_groups() {
+fn full_bootable_build_with_all_directive_groups() {
     let src = "\
 FROM imagilux/kernel-linux:7.0
-FIRMWARE uefi
 BOOTLOADER systemd-boot
 ROOTFS myorg-base:1.0
 ENTRYPOINT systemd
@@ -78,16 +75,11 @@ TIMEZONE Europe/Paris
     assert_eq!(ast.stages.len(), 1);
     let stage = &ast.stages[0];
 
-    let mut firmware_seen = false;
     let mut bootloader_seen = false;
     let mut entrypoint_seen = false;
     let mut expose_tcp_count = 0;
     for d in &stage.directives {
         match d {
-            Directive::Firmware(f) => {
-                assert_eq!(f.kind, FirmwareKind::Uefi);
-                firmware_seen = true;
-            }
             Directive::Bootloader(b) => {
                 assert_eq!(b.kind, BootloaderKind::SystemdBoot);
                 bootloader_seen = true;
@@ -102,7 +94,6 @@ TIMEZONE Europe/Paris
             _ => {}
         }
     }
-    assert!(firmware_seen, "FIRMWARE should be parsed");
     assert!(bootloader_seen, "BOOTLOADER should be parsed");
     assert!(entrypoint_seen, "ENTRYPOINT should be parsed");
     assert_eq!(expose_tcp_count, 2, "two EXPOSE …/tcp expected");
@@ -117,7 +108,6 @@ TIMEZONE Europe/Paris
 fn appliance_pattern_shell_form() {
     let src = "\
 FROM imagilux/kernel-linux:7.0
-FIRMWARE uefi
 BOOTLOADER none
 ROOTFS none
 ENTRYPOINT /myapp
@@ -353,13 +343,6 @@ fn unknown_directive_keyword_is_an_error() {
     assert!(result.is_err(), "FOOBAR should not lex as a Keyword");
     let diags = result.expect_err("expected errors");
     assert!(!diags.is_empty());
-}
-
-#[test]
-fn invalid_firmware_value_is_an_error() {
-    let src = "FROM scratch\nFIRMWARE bios\n";
-    let result = parse(src);
-    assert!(result.is_err());
 }
 
 #[test]
@@ -720,22 +703,14 @@ fn timezone_utc_is_accepted() {
 }
 
 #[test]
-fn firmware_none_parses_for_bare_metal() {
-    // `FIRMWARE none` marks a bootable bare-metal build (hardware firmware).
-    let src = "FROM imagilux/kernel-linux:7.0\nFIRMWARE none\nBOOTLOADER none\nENTRYPOINT /app\n";
-    let ast = parse(src).expect("FIRMWARE none should parse");
-    let fw = ast.stages[0].directives.iter().find_map(|d| match d {
-        Directive::Firmware(f) => Some(f.kind),
-        _ => None,
-    });
-    assert_eq!(fw, Some(FirmwareKind::None));
-}
-
-#[test]
-fn firmware_unknown_value_is_rejected() {
-    let src = "FROM imagilux/kernel-linux:7.0\nFIRMWARE bios\nENTRYPOINT systemd\n";
-    assert!(
-        parse(src).is_err(),
-        "`FIRMWARE bios` must be rejected (UEFI-only)"
-    );
+fn bootloader_none_parses() {
+    // BOOTLOADER none (UKI packaging) parses; bootable coherence is a
+    // build-time introspection concern, not a parse-time one.
+    let src = "FROM imagilux/kernel-linux:7.0\nBOOTLOADER none\nENTRYPOINT /app\n";
+    let ast = parse(src).expect("BOOTLOADER none should parse");
+    let has_bootloader = ast.stages[0]
+        .directives
+        .iter()
+        .any(|d| matches!(d, Directive::Bootloader(b) if matches!(b.kind, BootloaderKind::None)));
+    assert!(has_bootloader, "BOOTLOADER none should be parsed");
 }

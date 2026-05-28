@@ -16,9 +16,8 @@ pub mod tree;
 
 pub use directive::{
     Add, AddSource, Arg, Bootloader, BootloaderKind, Directive, Disable, Enable, Entrypoint,
-    EntrypointInit, Env, Expose, ExposeProtocol, Firmware, FirmwareKind, Hostname, Label, Locale,
-    Rootfs, RootfsSource, Run, RunCommand, RunMount, RunMountKind, Shell, ShellKind, Timezone,
-    User, Workdir,
+    EntrypointInit, Env, Expose, ExposeProtocol, Hostname, Label, Locale, Rootfs, RootfsSource,
+    Run, RunCommand, RunMount, RunMountKind, Shell, ShellKind, Timezone, User, Workdir,
 };
 pub use span::{Span, Spanned};
 pub use tree::{Ast, FromArg, FromSource, Stage};

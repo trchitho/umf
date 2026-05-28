@@ -10,9 +10,10 @@
 //! The disk-shaping lives in `umf-compile` so `umf compile` and boreal can
 //! share it; this module owns only the recipe-driven assembly.
 //!
-//! The AST shape [`build_vm`] expects: a single stage with `FIRMWARE` present
-//! and `FROM` resolving to a kernel artifact (`org.imagilux.umf.type=kernel`).
-//! FROM is the kernel source — there is no `KERNEL` directive. The initramfs
+//! The AST shape [`build_vm`] expects: a single stage whose `FROM` resolves to
+//! a kernel artifact (`org.imagilux.umf.type=kernel`) — that label is what
+//! marks the build bootable. FROM is the kernel source — there is no `KERNEL`
+//! directive. The initramfs
 //! is generated implicitly for init-system ENTRYPOINTs; a binary-path
 //! ENTRYPOINT (appliance) skips it.
 
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tracing::{debug, info};
 use umf_core::architecture::Architecture;
-use umf_core::ast::{Ast, BootloaderKind, EntrypointInit, FirmwareKind, FromSource};
+use umf_core::ast::{Ast, BootloaderKind, EntrypointInit, FromSource};
 
 use crate::initrd::{InitrdError, InitrdReport, generate_initramfs};
 use crate::kernel::{KernelLayout, KernelLayoutError, detect_kernel_layout};
@@ -40,8 +41,7 @@ mod validate;
 
 use run::run_all_run_directives;
 use validate::{
-    check_unwired_directives, pick_bootloader, pick_entrypoint, pick_rootfs, require_firmware,
-    validate_ast_for_vm,
+    check_unwired_directives, pick_bootloader, pick_entrypoint, pick_rootfs, validate_ast_for_vm,
 };
 
 // ── Constants ───────────────────────────────────────────────────────────────
@@ -51,9 +51,8 @@ use validate::{
 /// there is no benefit on a VM build to using 4 K logical sectors at L0.
 pub const LOGICAL_BLOCK_SIZE: u64 = 512;
 
-/// Default size of the EFI System Partition. The spec mandates 500 MiB
-/// (`docs/specification.md` FIRMWARE section). Override via
-/// [`DiskBuildOptions::esp_size_bytes`].
+/// Default size of the EFI System Partition. The spec mandates 500 MiB.
+/// Override via [`DiskBuildOptions::esp_size_bytes`].
 pub const DEFAULT_ESP_SIZE_BYTES: u64 = 500 * 1024 * 1024;
 
 /// Default overall disk image size: 2 GiB. Covers the ESP (500 MiB), a
@@ -88,26 +87,13 @@ pub enum DiskBuildError {
     )]
     MultiStageNotSupported(usize),
 
-    /// Bootable builds (VM / bare metal) require `FROM` to resolve to a
-    /// kernel artifact — `FROM scratch` is rejected when `FIRMWARE` is
-    /// present (no kernel source).
+    /// Bootable builds require `FROM` to resolve to a kernel artifact —
+    /// `FROM scratch` has no kernel source and is rejected.
     #[error(
         "bootable build requires FROM to resolve to a kernel artifact \
-         (got `FROM scratch` with FIRMWARE set — no kernel source)"
+         (got `FROM scratch` — no kernel source)"
     )]
     VmRequiresKernelFromRef,
-
-    /// FIRMWARE directive is required for a bootable build — its presence is
-    /// what marks bootable intent (VM or bare metal).
-    #[error(
-        "FIRMWARE is required for a bootable build (`none` = bare metal, `uefi`/`uefi-secure` = VM)"
-    )]
-    MissingFirmware,
-
-    /// `FIRMWARE uefi-secure` was declared but Secure Boot key delivery is
-    /// not implemented yet.
-    #[error("FIRMWARE uefi-secure: Secure Boot key delivery is deferred")]
-    SecureBootNotImplemented,
 
     /// BOOTLOADER kind isn't implemented in this release. `systemd-boot` and
     /// `none` ship; `grub` lands later.
@@ -283,8 +269,6 @@ pub struct DiskBuildOutput {
     pub esp_start_bytes: u64,
     /// Length of the ESP in bytes.
     pub esp_size_bytes: u64,
-    /// Selected firmware kind (echo of the FIRMWARE directive).
-    pub firmware: FirmwareKind,
     /// Selected bootloader kind (echo of the BOOTLOADER directive, or the
     /// directive's default when absent).
     pub bootloader: BootloaderKind,
@@ -387,17 +371,12 @@ pub async fn build_vm(
     options: &DiskBuildOptions,
 ) -> Result<DiskBuildOutput, DiskBuildError> {
     let stage = validate_ast_for_vm(ast)?;
-    let firmware = require_firmware(stage)?;
     let bootloader = pick_bootloader(stage);
     let rootfs_directive = pick_rootfs(stage);
     let entrypoint_init = pick_entrypoint(stage)
         .cloned()
         .unwrap_or(EntrypointInit::Systemd);
     check_unwired_directives(stage)?;
-
-    if firmware == FirmwareKind::UefiSecure {
-        return Err(DiskBuildError::SecureBootNotImplemented);
-    }
 
     // Reject an undersized disk up front, before any (expensive) resolution or
     // staging — the projector validates again, but failing fast is cheaper.
@@ -418,9 +397,8 @@ pub async fn build_vm(
         from_kernel = %from_kernel_ref,
         disk_size = options.disk_size_bytes,
         esp_size = options.esp_size_bytes,
-        firmware = ?firmware,
         bootloader = ?bootloader,
-        "building VM disk image",
+        "building bootable disk image",
     );
 
     // Reject unsupported kinds before touching the resolver — saves a
@@ -539,7 +517,6 @@ pub async fn build_vm(
         disk_size_bytes: projection.disk_size_bytes,
         esp_start_bytes: projection.esp_start_bytes,
         esp_size_bytes: projection.esp_size_bytes,
-        firmware,
         bootloader,
         bootloader_source: resolved_bootloader.map(|a| a.source),
         rootfs_source,
@@ -659,59 +636,14 @@ mod tests {
 
     /// Source used by the "minimal VM" tests below. ENTRYPOINT is a binary
     /// path so initramfs generation is skipped (no rootfs to feed it).
-    const VM_SOURCE: &str = "FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nBOOTLOADER systemd-boot\nENTRYPOINT /myapp\n";
-
-    /// `FROM scratch + FIRMWARE` is caught at parse time by the validator,
-    /// so this test isn't reachable through `parse()`. The builder-side
-    /// guard ([`DiskBuildError::VmRequiresKernelFromRef`]) is defense in
-    /// depth for callers that construct an AST directly; the parser-level
-    /// rule has its own test in `umf-parser::validator`.
-    #[tokio::test]
-    #[ignore = "validator catches this at parse time; see umf-parser::validator::firmware_on_scratch_errors"]
-    async fn rejects_from_scratch_when_firmware_present() {}
-
-    #[tokio::test]
-    async fn rejects_missing_firmware() {
-        let dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse("FROM imagilux/kernel-linux:7.0\n").expect("parse");
-        let disk = dir.path().join("disk.img");
-        let err = build_vm(
-            &ast,
-            &layout,
-            None,
-            &disk,
-            &options_with_overrides(dir.path(), "7.0"),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, DiskBuildError::MissingFirmware));
-    }
-
-    #[tokio::test]
-    async fn rejects_secure_boot_until_keys_implemented() {
-        let dir = tempdir().expect("tempdir");
-        let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi-secure\n").expect("parse");
-        let disk = dir.path().join("disk.img");
-        let err = build_vm(
-            &ast,
-            &layout,
-            None,
-            &disk,
-            &options_with_overrides(dir.path(), "7.0"),
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, DiskBuildError::SecureBootNotImplemented));
-    }
+    const VM_SOURCE: &str =
+        "FROM imagilux/kernel-linux:7.0\nBOOTLOADER systemd-boot\nENTRYPOINT /myapp\n";
 
     #[tokio::test]
     async fn rejects_grub_bootloader() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nBOOTLOADER grub\n")
-            .expect("parse");
+        let ast = parse("FROM imagilux/kernel-linux:7.0\nBOOTLOADER grub\n").expect("parse");
         let disk = dir.path().join("disk.img");
         let err = build_vm(
             &ast,
@@ -732,8 +664,7 @@ mod tests {
     async fn rejects_unwired_directive() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nADD ./foo /bar\n")
-            .expect("parse");
+        let ast = parse("FROM imagilux/kernel-linux:7.0\nADD ./foo /bar\n").expect("parse");
         let disk = dir.path().join("disk.img");
         let err = build_vm(
             &ast,
@@ -756,7 +687,7 @@ mod tests {
     async fn rejects_disk_too_small() {
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
-        let ast = parse("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\n").expect("parse");
+        let ast = parse("FROM imagilux/kernel-linux:7.0\n").expect("parse");
         let disk = dir.path().join("disk.img");
         let efi = dir.path().join("fake.efi");
         write_fake_efi_to(&efi).expect("seed");
@@ -834,7 +765,6 @@ mod tests {
         let release = "7.0";
         let ast = parse(
             "FROM imagilux/kernel-linux:7.0\n\
-             FIRMWARE uefi\n\
              BOOTLOADER systemd-boot\n\
              ROOTFS alpine:3.21.0\n\
              ENTRYPOINT systemd\n",
@@ -907,7 +837,6 @@ mod tests {
         let layout = ImageLayout::init(dir.path()).expect("layout");
         let ast = parse(
             "FROM imagilux/kernel-linux:7.0\n\
-             FIRMWARE uefi\n\
              BOOTLOADER systemd-boot\n\
              ROOTFS alpine:3.21.0\n\
              ENTRYPOINT systemd\n",
@@ -997,7 +926,6 @@ mod tests {
         // ENTRYPOINT systemd → initramfs generation runs.
         let ast = parse(
             "FROM imagilux/kernel-linux:7.0\n\
-             FIRMWARE uefi\n\
              BOOTLOADER systemd-boot\n\
              ROOTFS alpine:3.21.0\n\
              ENTRYPOINT systemd\n",
@@ -1101,7 +1029,6 @@ mod tests {
         let layout = ImageLayout::init(dir.path()).expect("layout");
         let ast = parse(
             "FROM imagilux/kernel-linux:7.0\n\
-             FIRMWARE uefi\n\
              BOOTLOADER none\n\
              ROOTFS none\n\
              ENTRYPOINT /myapp\n",
@@ -1153,19 +1080,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn firmware_none_builds_a_bare_metal_disk() {
-        // `FIRMWARE none` (bare metal) routes to the same bootable disk
-        // build as `uefi`; the only difference is the recorded firmware kind.
-        // Uses BOOTLOADER none (UKI), so it needs ukify — skip without it.
+    async fn appliance_uki_disk_builds() {
+        // BOOTLOADER none packages the kernel as a UKI; a binary ENTRYPOINT is
+        // the appliance shape (init=, no initramfs). Needs ukify — skip without.
         if !umf_compile::uki::ukify_available() {
-            eprintln!("skipping bare-metal disk test: ukify (systemd-ukify) not installed");
+            eprintln!("skipping UKI disk test: ukify (systemd-ukify) not installed");
             return;
         }
         let dir = tempdir().expect("tempdir");
         let layout = ImageLayout::init(dir.path()).expect("layout");
         let ast = parse(
             "FROM imagilux/kernel-linux:7.0\n\
-             FIRMWARE none\n\
              BOOTLOADER none\n\
              ROOTFS none\n\
              ENTRYPOINT /myapp\n",
@@ -1173,7 +1098,7 @@ mod tests {
         .expect("parse");
         let disk = dir.path().join("disk.img");
 
-        let out = build_vm(
+        build_vm(
             &ast,
             &layout,
             None,
@@ -1183,8 +1108,7 @@ mod tests {
         .await
         .expect("build_vm (bare metal)");
 
-        assert_eq!(out.firmware, FirmwareKind::None);
-        assert!(disk.is_file(), "bare-metal disk image should be written");
+        assert!(disk.is_file(), "appliance UKI disk image should be written");
     }
 
     // ── appliance_init_cmdline (pure helper) ────────────────────────────

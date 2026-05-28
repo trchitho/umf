@@ -86,9 +86,9 @@ enum Command {
         format: ParseFormat,
     },
     /// Build a UMF source file into an OCI artifact (container target) or a
-    /// sparse disk image (VM target). The target is inferred from the source:
-    /// presence of `FIRMWARE` selects the VM target (FROM resolves to a kernel
-    /// artifact); absence selects the container target (FROM is a base image).
+    /// sparse disk image (bootable target). The target is inferred from the
+    /// source: a `FROM` that resolves to a kernel artifact is a bootable build;
+    /// a container base image is a container build.
     Build {
         /// Recipe file, or a directory holding a Containerfile/Dockerfile
         /// (defaults to the current directory). The `.umf` extension is a

@@ -8,8 +8,8 @@
 use std::path::Path;
 
 use umf_core::ast::{
-    Ast, BootloaderKind, Directive, EntrypointInit, ExposeProtocol, FirmwareKind, FromSource,
-    RootfsSource, RunCommand, ShellKind, Stage,
+    Ast, BootloaderKind, Directive, EntrypointInit, ExposeProtocol, FromSource, RootfsSource,
+    RunCommand, ShellKind, Stage,
 };
 
 /// Column width reserved for the directive name. Wider than the longest
@@ -79,14 +79,6 @@ fn render_directive(directive: &Directive, out: &mut String) {
                 None => d.name.value.to_string(),
             };
             push_row(out, "ARG", &value);
-        }
-        Directive::Firmware(d) => {
-            let v = match d.kind {
-                FirmwareKind::None => "none",
-                FirmwareKind::Uefi => "uefi",
-                FirmwareKind::UefiSecure => "uefi-secure",
-            };
-            push_row(out, "FIRMWARE", v);
         }
         Directive::Bootloader(d) => {
             let v = match d.kind {
@@ -204,17 +196,14 @@ mod tests {
     }
 
     #[test]
-    fn vm_build_renders_firmware_and_entrypoint() {
+    fn bootable_build_renders_directives() {
         let out = render(
             "FROM imagilux/kernel-linux:7.0\n\
-             FIRMWARE uefi\n\
              BOOTLOADER systemd-boot\n\
              ROOTFS debian:bookworm\n\
              ENTRYPOINT systemd\n",
         );
         assert!(out.contains("imagilux/kernel-linux:7.0"));
-        assert!(out.contains("FIRMWARE"));
-        assert!(out.contains("uefi"));
         assert!(out.contains("BOOTLOADER"));
         assert!(out.contains("systemd-boot"));
         assert!(out.contains("ENTRYPOINT"));
@@ -225,7 +214,6 @@ mod tests {
     fn entrypoint_path_renders_verbatim() {
         let out = render(
             "FROM imagilux/kernel-linux:7.0\n\
-             FIRMWARE uefi\n\
              BOOTLOADER none\n\
              ROOTFS none\n\
              ENTRYPOINT /myapp --flag value\n",

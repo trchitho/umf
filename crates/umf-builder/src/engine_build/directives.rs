@@ -78,7 +78,6 @@ pub(crate) fn describe_directive(d: &Directive) -> String {
         Directive::Hostname(_) => "HOSTNAME".to_string(),
         Directive::Locale(_) => "LOCALE".to_string(),
         Directive::Timezone(_) => "TIMEZONE".to_string(),
-        Directive::Firmware(_) => "FIRMWARE".to_string(),
         Directive::Bootloader(_) => "BOOTLOADER".to_string(),
         Directive::Rootfs(_) => "ROOTFS".to_string(),
         Directive::Shell(_) => "SHELL".to_string(),
@@ -143,9 +142,6 @@ pub(crate) fn apply_directive(
         }
         Directive::Entrypoint(ep) => apply_entrypoint(state, &ep.init),
         // Container-target rejections.
-        Directive::Firmware(_) => Err(EngineBuildError::BootChainDirective {
-            directive: "FIRMWARE",
-        }),
         Directive::Bootloader(_) => Err(EngineBuildError::BootChainDirective {
             directive: "BOOTLOADER",
         }),

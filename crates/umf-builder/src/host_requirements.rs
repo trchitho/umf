@@ -51,14 +51,17 @@ pub struct RequiredRuntimes {
 
 /// Compute the runtime requirements for `ast`.
 ///
-/// VM intent is signalled by `FIRMWARE` presence in a stage; container
-/// intent is the absence of `FIRMWARE`. Container builds need no host
-/// runtime (umf-engine is in-process). VM builds with `RUN` directives
-/// need QEMU + KVM.
+/// Bootable intent is signalled (best-effort, without `FROM` introspection) by
+/// a `BOOTLOADER` directive — the boot-chain directive the container engine
+/// rejects. Container builds need no host runtime (umf-engine is in-process). A
+/// bootable build with `RUN` directives executes them in a micro-VM, so it
+/// needs QEMU + KVM. The builder confirms bootable-ness by introspecting the
+/// resolved `FROM` label and errors precisely if QEMU is missing at RUN time,
+/// so this preflight is only an early hint.
 pub fn compute_requirements(ast: &Ast) -> RequiredRuntimes {
     let mut req = RequiredRuntimes::default();
     for stage in &ast.stages {
-        if has_firmware(stage) && has_run_directive(stage) {
+        if has_bootloader_directive(stage) && has_run_directive(stage) {
             req.qemu = true;
             req.kvm = true;
         }
@@ -66,11 +69,15 @@ pub fn compute_requirements(ast: &Ast) -> RequiredRuntimes {
     req
 }
 
-fn has_firmware(stage: &Stage) -> bool {
+/// A bootable build is signalled — without `FROM` introspection — by a
+/// `BOOTLOADER` directive (the boot-chain directive the container engine
+/// rejects; `ROOTFS` is not a signal, since container recipes use it too).
+/// Best-effort preflight hint only.
+fn has_bootloader_directive(stage: &Stage) -> bool {
     stage
         .directives
         .iter()
-        .any(|d| matches!(d, Directive::Firmware(_)))
+        .any(|d| matches!(d, Directive::Bootloader(_)))
 }
 
 fn has_run_directive(stage: &Stage) -> bool {
@@ -253,8 +260,8 @@ mod tests {
 
     #[test]
     fn vm_build_with_no_run_needs_no_runtime() {
-        let ast = parse("FROM imagilux/kernel-linux:7.0\nFIRMWARE uefi\nBOOTLOADER systemd-boot\n")
-            .expect("parse");
+        let ast =
+            parse("FROM imagilux/kernel-linux:7.0\nBOOTLOADER systemd-boot\n").expect("parse");
         let req = compute_requirements(&ast);
         assert!(!req.qemu);
         assert!(!req.kvm);
@@ -264,7 +271,6 @@ mod tests {
     fn vm_build_with_run_needs_qemu_and_kvm() {
         let ast = parse(
             "FROM imagilux/kernel-linux:7.0\n\
-             FIRMWARE uefi\n\
              BOOTLOADER systemd-boot\n\
              ROOTFS alpine:3.21.0\n\
              ENTRYPOINT systemd\n\

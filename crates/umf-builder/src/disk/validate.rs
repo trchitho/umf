@@ -1,13 +1,14 @@
 //! AST validation + directive extraction for the VM target.
 //!
-//! Pulls the single build [`Stage`] out of the AST, enforces the VM-target
-//! preconditions (single stage, `FROM` is a kernel reference, `FIRMWARE`
-//! present), and extracts the directives [`build_vm`](super::build_vm)
-//! consumes (BOOTLOADER, ROOTFS, ENTRYPOINT). [`check_unwired_directives`]
-//! rejects directives not yet wired into the VM target.
+//! Pulls the single build [`Stage`] out of the AST, enforces the bootable-build
+//! preconditions (single stage, `FROM` is a reference — the builder confirms it
+//! resolves to a kernel artifact via L0 introspection), and extracts the
+//! directives [`build_vm`](super::build_vm) consumes (BOOTLOADER, ROOTFS,
+//! ENTRYPOINT). [`check_unwired_directives`] rejects directives not yet wired
+//! into the bootable target.
 
 use umf_core::ast::{
-    Ast, BootloaderKind, Directive, EntrypointInit, FirmwareKind, FromSource, RootfsSource, Stage,
+    Ast, BootloaderKind, Directive, EntrypointInit, FromSource, RootfsSource, Stage,
 };
 
 use super::DiskBuildError;
@@ -26,15 +27,6 @@ pub(super) fn validate_ast_for_vm(ast: &Ast) -> Result<&Stage, DiskBuildError> {
     }
 }
 
-pub(super) fn require_firmware(stage: &Stage) -> Result<FirmwareKind, DiskBuildError> {
-    for directive in &stage.directives {
-        if let Directive::Firmware(f) = directive {
-            return Ok(f.kind);
-        }
-    }
-    Err(DiskBuildError::MissingFirmware)
-}
-
 pub(super) fn pick_bootloader(stage: &Stage) -> BootloaderKind {
     for directive in &stage.directives {
         if let Directive::Bootloader(b) = directive {
@@ -49,7 +41,7 @@ pub(super) fn pick_bootloader(stage: &Stage) -> BootloaderKind {
 ///
 /// Returns `Some(reference)` for `ROOTFS <ref>`, and `None` for either an
 /// absent directive or the explicit `ROOTFS none` value (both mean "no L1
-/// userland", e.g. unikernel builds).
+/// userland", e.g. appliance builds).
 pub(super) fn pick_rootfs(stage: &Stage) -> Option<&str> {
     for directive in &stage.directives {
         if let Directive::Rootfs(r) = directive {
@@ -76,8 +68,7 @@ pub(super) fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildErr
     for directive in &stage.directives {
         match directive {
             // Already handled or harmless metadata.
-            Directive::Firmware(_)
-            | Directive::Bootloader(_)
+            Directive::Bootloader(_)
             | Directive::Rootfs(_)
             | Directive::Label(_)
             | Directive::Env(_)
@@ -110,7 +101,6 @@ fn directive_name(d: &Directive) -> &'static str {
         Directive::Label(_) => "LABEL",
         Directive::Env(_) => "ENV",
         Directive::Arg(_) => "ARG",
-        Directive::Firmware(_) => "FIRMWARE",
         Directive::Bootloader(_) => "BOOTLOADER",
         Directive::Rootfs(_) => "ROOTFS",
         Directive::Shell(_) => "SHELL",

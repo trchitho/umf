@@ -1,6 +1,5 @@
 ---
 source: tests/cli.rs
-assertion_line: 188
 expression: text
 ---
 {
@@ -31,20 +30,11 @@ expression: text
       "name": null,
       "directives": [
         {
-          "Firmware": {
-            "kind": "Uefi",
-            "span": {
-              "start": 31,
-              "end": 44
-            }
-          }
-        },
-        {
           "Bootloader": {
             "kind": "SystemdBoot",
             "span": {
-              "start": 45,
-              "end": 68
+              "start": 31,
+              "end": 54
             }
           }
         },
@@ -61,14 +51,14 @@ expression: text
                   "digest": null
                 },
                 "span": {
-                  "start": 76,
-                  "end": 91
+                  "start": 62,
+                  "end": 77
                 }
               }
             },
             "span": {
-              "start": 69,
-              "end": 91
+              "start": 55,
+              "end": 77
             }
           }
         },
@@ -76,8 +66,8 @@ expression: text
           "Entrypoint": {
             "init": "Systemd",
             "span": {
-              "start": 92,
-              "end": 110
+              "start": 78,
+              "end": 96
             }
           }
         },
@@ -86,20 +76,20 @@ expression: text
             "key": {
               "value": "org.imagilux.umf.author",
               "span": {
-                "start": 118,
-                "end": 141
+                "start": 104,
+                "end": 127
               }
             },
             "value": {
               "value": "test",
               "span": {
-                "start": 142,
-                "end": 146
+                "start": 128,
+                "end": 132
               }
             },
             "span": {
-              "start": 112,
-              "end": 146
+              "start": 98,
+              "end": 132
             }
           }
         },
@@ -108,8 +98,8 @@ expression: text
             "port": 80,
             "protocol": "Tcp",
             "span": {
-              "start": 148,
-              "end": 161
+              "start": 134,
+              "end": 147
             }
           }
         },
@@ -118,8 +108,8 @@ expression: text
             "port": 443,
             "protocol": "Tcp",
             "span": {
-              "start": 162,
-              "end": 176
+              "start": 148,
+              "end": 162
             }
           }
         },
@@ -128,13 +118,13 @@ expression: text
             "hostname": {
               "value": "webserver",
               "span": {
-                "start": 186,
-                "end": 195
+                "start": 172,
+                "end": 181
               }
             },
             "span": {
-              "start": 177,
-              "end": 195
+              "start": 163,
+              "end": 181
             }
           }
         },
@@ -143,20 +133,20 @@ expression: text
             "timezone": {
               "value": "Europe/Paris",
               "span": {
-                "start": 205,
-                "end": 217
+                "start": 191,
+                "end": 203
               }
             },
             "span": {
-              "start": 196,
-              "end": 217
+              "start": 182,
+              "end": 203
             }
           }
         }
       ],
       "span": {
         "start": 0,
-        "end": 218
+        "end": 204
       }
     }
   ]

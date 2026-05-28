@@ -89,8 +89,6 @@ pub enum Keyword {
     Env,
     /// `ARG`
     Arg,
-    /// `FIRMWARE`
-    Firmware,
     /// `BOOTLOADER`
     Bootloader,
     /// `ROOTFS`
@@ -133,7 +131,6 @@ impl Keyword {
             "LABEL" => Self::Label,
             "ENV" => Self::Env,
             "ARG" => Self::Arg,
-            "FIRMWARE" => Self::Firmware,
             "BOOTLOADER" => Self::Bootloader,
             "ROOTFS" => Self::Rootfs,
             "SHELL" => Self::Shell,

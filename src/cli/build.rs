@@ -1,6 +1,8 @@
-//! `umf build` — end-to-end build of a `.umf` source into either an
-//! OCI container artifact (no `FIRMWARE`) or a sparse VM disk image
-//! (`FIRMWARE` present). Target is inferred from the source.
+//! `umf build` — end-to-end build of a `.umf` source into either an OCI
+//! container artifact or a sparse bootable disk image. The target is inferred
+//! from the source: a `FROM` that resolves to a kernel artifact (signalled
+//! transitionally by a `BOOTLOADER` directive) is a bootable build; otherwise
+//! it's a container.
 
 use std::path::{Path, PathBuf};
 
@@ -188,13 +190,20 @@ pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
     }
 }
 
-/// `true` when the source carries `FIRMWARE` (the VM-target signal).
+/// `true` when the recipe is a bootable build. With `FIRMWARE` removed, this is
+/// signalled (best-effort, before `FROM` introspection) by a `BOOTLOADER`
+/// directive — the one boot-chain directive the container engine rejects, so
+/// its presence reliably marks bootable intent (`ROOTFS` is not a signal; it
+/// appears in container recipes too). The builder then confirms by
+/// introspecting the resolved `FROM` label. This dispatch is transitional:
+/// `build` collapses to a single OCI-emitting path in a follow-up, where the
+/// `FROM` label alone decides bootable-OS flavouring; a bootable recipe should
+/// carry an explicit `BOOTLOADER` until then.
 pub(crate) fn is_vm_build(ast: &Ast) -> bool {
-    // VM intent is signalled by the presence of FIRMWARE.
     ast.stages.first().is_some_and(|s| {
         s.directives
             .iter()
-            .any(|d| matches!(d, Directive::Firmware(_)))
+            .any(|d| matches!(d, Directive::Bootloader(_)))
     })
 }
 
@@ -429,10 +438,9 @@ fn run_vm_build(
         .map(|p| format!("{}", p.display()))
         .unwrap_or_else(|| "<dropped>".to_string());
     println!(
-        "Built VM disk: {disk}\n  \
+        "Built bootable disk: {disk}\n  \
          size: {size} bytes\n  \
          ESP: {esp_start}..+{esp_size}\n  \
-         firmware: {fw:?}\n  \
          bootloader: {bl:?} ({bsrc})\n  \
          rootfs: {rsrc}\n  \
          kernel: {ksrc}\n  \
@@ -441,7 +449,6 @@ fn run_vm_build(
         size = out.disk_size_bytes,
         esp_start = out.esp_start_bytes,
         esp_size = out.esp_size_bytes,
-        fw = out.firmware,
         bl = out.bootloader,
         bsrc = bootloader_descr,
         rsrc = rootfs_descr,
