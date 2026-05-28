@@ -1,0 +1,30 @@
+---
+security:
+  - |
+    **Arbitrary host-file read via boot-manifest path labels (HIGH).**
+    ``umf compile`` (and ``umf run`` on a bootable image) read the
+    ``org.imagilux.umf.kernel.vmlinuz`` and ``org.imagilux.umf.initramfs`` labels
+    of the pulled image as filesystem paths with no containment. A malicious
+    bootable image could set ``kernel.vmlinuz`` to ``../../../../etc/shadow`` (or
+    plant a symlink pointing out of the rootfs) and the projector would read that
+    host file and copy it onto the produced disk's ESP / into the UKI — where the
+    image's own booted userland could then exfiltrate it. The projector now
+    resolves these labels strictly inside the materialized rootfs: path
+    components are checked (no ``..`` / absolute) and the result is canonicalized
+    and required to stay under the rootfs (defeating the symlink route).
+    Regression tests cover both the ``..`` and symlink escapes.
+  - |
+    **Boot-config injection via kernel cmdline / release labels (MEDIUM).** The
+    ``kernel.cmdline`` and ``kernel.release`` labels are interpolated into the
+    systemd-boot loader entry; a value containing a newline could inject extra
+    bootloader directives. The projector now rejects control characters in those
+    labels.
+fixes:
+  - |
+    **Parser/CLI denial-of-service on pathological recipes (MEDIUM).** A recipe
+    that produced a large number of diagnostics (e.g. thousands of unexpected
+    characters) made ``umf parse`` / ``umf build`` / ``umf doctor`` /
+    ``umf debug build`` render each diagnostic separately, rebuilding the source
+    index every time — quadratic in the source size, taking tens of seconds and
+    eventually hanging on a small input. Diagnostic rendering is now capped (the
+    first 50, then a summary line), bounding the cost to linear in the source.

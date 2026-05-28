@@ -51,9 +51,12 @@ pub(crate) fn run_parse(path: Option<&Path>, file: Option<&Path>, format: ParseF
         },
         Err(diagnostics) => {
             let mut stderr = std::io::stderr().lock();
-            for diag in &diagnostics {
-                let _ = umf_parser::diagnostics::report(diag, &mut stderr, &source_name, &source);
-            }
+            let _ = umf_parser::diagnostics::report_all(
+                &diagnostics,
+                &mut stderr,
+                &source_name,
+                &source,
+            );
             ExitCode::FAILURE
         }
     }

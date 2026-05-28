@@ -36,14 +36,12 @@ pub(crate) fn run_doctor(path: Option<&Path>) -> ExitCode {
                 Err(diagnostics) => {
                     let source_name = recipe.display().to_string();
                     let mut stderr = std::io::stderr().lock();
-                    for diag in &diagnostics {
-                        let _ = umf_parser::diagnostics::report(
-                            diag,
-                            &mut stderr,
-                            &source_name,
-                            &source,
-                        );
-                    }
+                    let _ = umf_parser::diagnostics::report_all(
+                        &diagnostics,
+                        &mut stderr,
+                        &source_name,
+                        &source,
+                    );
                     return ExitCode::FAILURE;
                 }
                 Ok(ast) => {

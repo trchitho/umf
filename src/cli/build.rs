@@ -112,9 +112,12 @@ pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
         Ok(ast) => ast,
         Err(diagnostics) => {
             let mut stderr = std::io::stderr().lock();
-            for diag in &diagnostics {
-                let _ = umf_parser::diagnostics::report(diag, &mut stderr, &source_name, &source);
-            }
+            let _ = umf_parser::diagnostics::report_all(
+                &diagnostics,
+                &mut stderr,
+                &source_name,
+                &source,
+            );
             return Err(CliBuildError::Parse);
         }
     };

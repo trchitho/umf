@@ -93,7 +93,15 @@ pub fn compile_image(
         .map(String::as_str)
         .unwrap_or("");
 
-    let vmlinuz = rootfs.path().join(vmlinuz_rel.trim_start_matches('/'));
+    // `kernel_release` and `extra_cmdline` are interpolated into the loader
+    // entry / UKI cmdline; a newline would inject extra bootloader directives.
+    reject_control_chars(label::KERNEL_RELEASE, kernel_release)?;
+    reject_control_chars(label::KERNEL_CMDLINE, extra_cmdline)?;
+
+    // `kernel.vmlinuz` / `initramfs` are untrusted image labels used as
+    // filesystem paths — contain them to the materialized rootfs so a malicious
+    // image can't read a host file (`..`, absolute, or a symlink pointing out).
+    let vmlinuz = rootfs_subpath(rootfs.path(), label::KERNEL_VMLINUZ, vmlinuz_rel)?;
 
     // The initramfs ships inside the image rootfs (init-system builds); read it
     // back so the projector can copy it onto the ESP. Appliance builds omit the
@@ -102,7 +110,7 @@ pub fn compile_image(
     let initrd_name;
     let initrd = match labels.get(label::INITRAMFS) {
         Some(path) => {
-            initrd_bytes = std::fs::read(rootfs.path().join(path.trim_start_matches('/')))?;
+            initrd_bytes = std::fs::read(rootfs_subpath(rootfs.path(), label::INITRAMFS, path)?)?;
             initrd_name = Path::new(path).file_name().map_or_else(
                 || "initramfs.img".to_string(),
                 |n| n.to_string_lossy().into_owned(),
@@ -166,6 +174,56 @@ fn require_label<'a>(
         .get(key)
         .map(String::as_str)
         .ok_or(CompileError::MissingLabel(key))
+}
+
+/// Resolve a boot-manifest *path* label (`kernel.vmlinuz` / `initramfs`) to a
+/// file **inside** the materialized rootfs, refusing any escape. The value is
+/// attacker-controlled (it comes from a pulled image), so this is the
+/// containment boundary that stops a malicious image from making the projector
+/// read a host file onto the disk it produces:
+///
+/// 1. Reject non-`Normal` path components (`..`, absolute / prefix) — blocks the
+///    `../../etc/shadow` traversal.
+/// 2. Canonicalize the result and require it stays under the (canonicalized)
+///    rootfs — blocks a layer that planted a symlink whose target points out,
+///    and incidentally rejects a label naming a file the image doesn't contain.
+fn rootfs_subpath(
+    rootfs: &Path,
+    label: &'static str,
+    value: &str,
+) -> Result<PathBuf, CompileError> {
+    let unsafe_path = || CompileError::UnsafeLabelPath {
+        label,
+        value: value.to_string(),
+    };
+
+    let mut candidate = rootfs.to_path_buf();
+    for comp in Path::new(value.trim_start_matches('/')).components() {
+        match comp {
+            std::path::Component::Normal(c) => candidate.push(c),
+            std::path::Component::CurDir => {}
+            _ => return Err(unsafe_path()),
+        }
+    }
+
+    // `canonicalize` resolves symlinks (and requires the target to exist), so a
+    // planted symlink pointing outside the rootfs canonicalizes outside it.
+    let canonical = candidate.canonicalize().map_err(|_| unsafe_path())?;
+    let root_canonical = rootfs.canonicalize().map_err(CompileError::Io)?;
+    if !canonical.starts_with(&root_canonical) {
+        return Err(unsafe_path());
+    }
+    Ok(canonical)
+}
+
+/// Reject a boot-manifest value that gets interpolated into the loader
+/// entry / UKI cmdline if it carries a control character (newline, CR, …) —
+/// otherwise a crafted value could inject extra bootloader directives.
+fn reject_control_chars(label: &'static str, value: &str) -> Result<(), CompileError> {
+    if value.chars().any(char::is_control) {
+        return Err(CompileError::UnsafeLabelValue { label });
+    }
+    Ok(())
 }
 
 /// Resolve the systemd-boot `.efi`: the explicit override, else the host
@@ -367,5 +425,148 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, CompileError::Oci(_)), "got {err:?}");
+    }
+
+    /// Emit a `type=bootable` image into `layout` from `rootfs` (the test's own
+    /// layer tree), plus the standard boot manifest with caller-supplied label
+    /// overrides — lets a test inject a malicious value.
+    fn seed_custom_image(
+        layout: &ImageLayout,
+        reference: &str,
+        rootfs: &std::path::Path,
+        overrides: &[(&str, &str)],
+    ) {
+        let mut labels = std::collections::BTreeMap::new();
+        labels.insert(label::TYPE.to_string(), "bootable".to_string());
+        labels.insert(label::ENTRYPOINT.to_string(), "appliance".to_string());
+        labels.insert(label::KERNEL_RELEASE.to_string(), "7.0".to_string());
+        labels.insert(
+            label::KERNEL_VMLINUZ.to_string(),
+            "/boot/vmlinuz-7.0".to_string(),
+        );
+        labels.insert(label::BOOTLOADER.to_string(), "systemd-boot".to_string());
+        for (k, v) in overrides {
+            labels.insert((*k).to_string(), (*v).to_string());
+        }
+        let layer = LayerSource::from_directory(rootfs).expect("layer");
+        let config = ImageConfig {
+            architecture: "amd64".to_string(),
+            os: "linux".to_string(),
+            umf_type: L0Kind::Bootable,
+            container: ContainerConfig {
+                labels,
+                ..ContainerConfig::default()
+            },
+            ..ImageConfig::default()
+        };
+        emit_image(layout, &[layer], &config, reference).expect("emit");
+    }
+
+    /// `seed_custom_image` over a benign rootfs that carries a real
+    /// `boot/vmlinuz-7.0`.
+    fn emit_bootable_custom(layout: &ImageLayout, reference: &str, overrides: &[(&str, &str)]) {
+        let rootfs = tempdir().expect("rootfs");
+        std::fs::create_dir_all(rootfs.path().join("boot")).unwrap();
+        std::fs::write(rootfs.path().join("boot/vmlinuz-7.0"), b"kernel").unwrap();
+        seed_custom_image(layout, reference, rootfs.path(), overrides);
+    }
+
+    fn compile_to_tmp(
+        layout: &ImageLayout,
+        reference: &str,
+        dir: &std::path::Path,
+    ) -> Result<CompileReport, CompileError> {
+        let efi = dir.join("fake.efi");
+        std::fs::write(&efi, fake_efi()).unwrap();
+        compile_image(
+            layout,
+            reference,
+            &dir.join("disk.img"),
+            small_geometry(),
+            Some(&efi),
+        )
+    }
+
+    /// SECURITY (regression for the confirmed exploit): a `kernel.vmlinuz` label
+    /// that traverses out of the rootfs via `..` would otherwise copy a HOST
+    /// file onto the ESP. It must be rejected, not followed.
+    #[test]
+    fn compile_image_rejects_vmlinuz_label_traversal() {
+        let dir = tempdir().expect("dir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let reference = "example.invalid/evil-traversal:1";
+        emit_bootable_custom(
+            &layout,
+            reference,
+            &[(
+                label::KERNEL_VMLINUZ,
+                "../../../../../../../../../../../../etc/hostname",
+            )],
+        );
+        let result = compile_to_tmp(&layout, reference, dir.path());
+        assert!(
+            matches!(result, Err(CompileError::UnsafeLabelPath { .. })),
+            "vmlinuz `..` traversal must be rejected, got {result:?}"
+        );
+    }
+
+    /// SECURITY: the symlink route — a layer planting `boot/evil -> /etc/hostname`
+    /// and a `kernel.vmlinuz` pointing at it (no `..`, so containment relies on
+    /// canonicalization) — must also be rejected.
+    #[test]
+    fn compile_image_rejects_vmlinuz_symlink_escape() {
+        let dir = tempdir().expect("dir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let reference = "example.invalid/evil-symlink:1";
+
+        let rootfs = tempdir().expect("rootfs");
+        std::fs::create_dir_all(rootfs.path().join("boot")).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", rootfs.path().join("boot/evil")).unwrap();
+        seed_custom_image(
+            &layout,
+            reference,
+            rootfs.path(),
+            &[(label::KERNEL_VMLINUZ, "/boot/evil")],
+        );
+
+        let result = compile_to_tmp(&layout, reference, dir.path());
+        assert!(
+            matches!(result, Err(CompileError::UnsafeLabelPath { .. })),
+            "vmlinuz symlink escape must be rejected, got {result:?}"
+        );
+    }
+
+    /// SECURITY: a `kernel.cmdline` carrying a newline would inject extra
+    /// systemd-boot directives into the loader entry — must be rejected.
+    #[test]
+    fn compile_image_rejects_cmdline_control_chars() {
+        let dir = tempdir().expect("dir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let reference = "example.invalid/evil-cmdline:1";
+        emit_bootable_custom(
+            &layout,
+            reference,
+            &[(label::KERNEL_CMDLINE, "quiet\nlinux /EFI/BOOT/evil.efi")],
+        );
+        let result = compile_to_tmp(&layout, reference, dir.path());
+        assert!(
+            matches!(result, Err(CompileError::UnsafeLabelValue { .. })),
+            "cmdline newline injection must be rejected, got {result:?}"
+        );
+    }
+
+    /// The legitimate path still works: a well-formed `kernel.vmlinuz` inside the
+    /// rootfs compiles fine (guards reject escapes, not normal use).
+    #[test]
+    fn compile_image_accepts_in_rootfs_vmlinuz() {
+        let dir = tempdir().expect("dir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let reference = "example.invalid/good:1";
+        emit_bootable_custom(&layout, reference, &[]);
+        let result = compile_to_tmp(&layout, reference, dir.path());
+        assert!(
+            result.is_ok(),
+            "well-formed bootable image must compile, got {result:?}"
+        );
     }
 }

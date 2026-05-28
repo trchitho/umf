@@ -199,6 +199,41 @@ pub fn report<W: Write>(
         .write((source_name, Source::from(source)), writer)
 }
 
+/// Maximum number of diagnostics [`report_all`] renders; past this it prints a
+/// one-line summary instead of more reports.
+const MAX_RENDERED_DIAGNOSTICS: usize = 50;
+
+/// Render a batch of diagnostics, capped at [`MAX_RENDERED_DIAGNOSTICS`].
+///
+/// Each [`report`] rebuilds the source index, so rendering *every* diagnostic of
+/// a pathological input (e.g. a recipe with thousands of lexer errors) is
+/// quadratic in the source size and floods the terminal. Capping the count
+/// bounds both — the render cost becomes linear in the source — while still
+/// surfacing the first (and usually most informative) errors. Callers should
+/// prefer this over looping [`report`] directly on an untrusted diagnostic set.
+///
+/// # Errors
+/// Returns the underlying [`io::Error`] if writing fails.
+pub fn report_all<W: Write>(
+    diagnostics: &[Diagnostic],
+    writer: &mut W,
+    source_name: &str,
+    source: &str,
+) -> io::Result<()> {
+    for diagnostic in diagnostics.iter().take(MAX_RENDERED_DIAGNOSTICS) {
+        report(diagnostic, writer, source_name, source)?;
+    }
+    if diagnostics.len() > MAX_RENDERED_DIAGNOSTICS {
+        writeln!(
+            writer,
+            "... and {} more diagnostic(s) (showing the first {})",
+            diagnostics.len() - MAX_RENDERED_DIAGNOSTICS,
+            MAX_RENDERED_DIAGNOSTICS,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
@@ -242,5 +277,30 @@ mod tests {
         assert_eq!(diag.severity, Severity::Warning);
         assert_eq!(diag.notes.len(), 2);
         assert_eq!(diag.hint.as_deref(), Some("try this"));
+    }
+
+    #[test]
+    fn report_all_caps_rendered_diagnostics() {
+        // A pathological input can produce thousands of lexer errors; rendering
+        // each one is quadratic in the source size and floods the terminal.
+        // `report_all` must cap the count.
+        let source = "FROM scratch\n";
+        let diags: Vec<Diagnostic> = (0..MAX_RENDERED_DIAGNOSTICS * 4)
+            .map(|_| Diagnostic::error("boom", Annotation::new(Span::new(0, 4), "here")))
+            .collect();
+
+        let mut out = Vec::new();
+        report_all(&diags, &mut out, "test.umf", source).expect("render");
+        let text = String::from_utf8_lossy(&out);
+
+        assert_eq!(
+            text.matches("boom").count(),
+            MAX_RENDERED_DIAGNOSTICS,
+            "must render exactly the cap, not all diagnostics"
+        );
+        assert!(
+            text.contains("more diagnostic"),
+            "must note the truncated remainder"
+        );
     }
 }

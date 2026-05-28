@@ -45,6 +45,33 @@ pub enum CompileError {
     #[error("bootable image is missing the `{0}` boot-manifest label")]
     MissingLabel(&'static str),
 
+    /// A boot-manifest *path* label (`kernel.vmlinuz` / `initramfs`) resolves
+    /// outside the materialized rootfs — via `..`, an absolute path, or a
+    /// symlink pointing out. Refused so a malicious image cannot make the
+    /// projector read a host file onto the disk it produces.
+    #[error(
+        "boot-manifest label `{label}` value {value:?} escapes the image rootfs \
+         (`..`, absolute, or a symlink out) — refusing to read outside the image"
+    )]
+    UnsafeLabelPath {
+        /// The label whose value was rejected.
+        label: &'static str,
+        /// The offending value.
+        value: String,
+    },
+
+    /// A boot-manifest value interpolated into the boot configuration (kernel
+    /// release / cmdline) contains a control character (e.g. a newline) that
+    /// could inject additional bootloader directives. Refused.
+    #[error(
+        "boot-manifest label `{label}` contains a disallowed control character — \
+         refusing to inject it into the boot configuration"
+    )]
+    UnsafeLabelValue {
+        /// The label whose value was rejected.
+        label: &'static str,
+    },
+
     /// The reference resolves to a multi-arch image index, not a single image.
     #[error("{0} resolves to an image index — pull a single-platform image first")]
     ImageIndex(String),

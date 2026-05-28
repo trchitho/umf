@@ -50,9 +50,7 @@ pub(crate) fn run_debug_build(args: DebugBuildArgs<'_>) -> Result<(), CliDebugEr
         Ok(ast) => ast,
         Err(diags) => {
             let mut stderr = std::io::stderr().lock();
-            for d in &diags {
-                let _ = umf_parser::diagnostics::report(d, &mut stderr, &source_name, &source);
-            }
+            let _ = umf_parser::diagnostics::report_all(&diags, &mut stderr, &source_name, &source);
             return Err(CliDebugError::Parse(source_name));
         }
     };
