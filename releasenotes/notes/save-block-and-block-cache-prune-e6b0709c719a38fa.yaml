@@ -1,0 +1,19 @@
+---
+features:
+  - |
+    ``umf save`` gained ``--type=block``: it extracts a bootable image's
+    compiled disk from the local block cache to ``-o PATH`` as a raw, ``dd``-able
+    image (the image must have been ``umf compile``d or ``umf run`` first).
+    Default ``save`` still writes an OCI Image Layout tarball
+    (``--type=oci-archive``), so the OCI-archive round-trip is unchanged.
+  - |
+    ``umf images --prune`` now reaps the bootable block cache alongside blobs
+    and the erofs cache: a compiled disk whose source image is no longer in the
+    layout is unreachable and is garbage-collected, with the freed space
+    reported.
+upgrade:
+  - |
+    Bootable disks (blocks) remain local-only and are never pushed: a block is a
+    content-addressed cache sidecar with no OCI reference, so ``umf push`` — which
+    operates on references — cannot carry one. Pushing a bootable image uploads
+    the plain OCI image; the disk stays on the machine that compiled it.

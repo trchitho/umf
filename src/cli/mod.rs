@@ -355,9 +355,21 @@ enum Command {
         /// One or more refs to save.
         #[arg(required = true)]
         references: Vec<String>,
-        /// Output tarball path. Use `-` for stdout.
+        /// Output path. For `--type=oci-archive`, the tarball (`-` for stdout);
+        /// for `--type=block`, the raw disk image.
         #[arg(short, long, value_name = "PATH")]
         output: PathBuf,
+        /// Export format: `oci-archive` (default — a `skopeo` / `docker save`
+        /// compatible tarball) or `block` (extract a bootable image's compiled
+        /// disk from the block cache as a raw, `dd`-able image; the image must
+        /// have been `umf compile`d / `umf run` first).
+        #[arg(
+            long = "type",
+            value_name = "FORMAT",
+            default_value = "oci-archive",
+            value_parser = ["oci-archive", "block"]
+        )]
+        format: String,
     },
     /// Load an OCI Image Layout tarball into the local layout. Use
     /// with `umf save`'s output or any `oci-archive:` produced by
@@ -757,8 +769,12 @@ pub fn run() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Save { references, output } => {
-            match archive::run_save(&references, &output, layout_dir_override) {
+        Command::Save {
+            references,
+            output,
+            format,
+        } => {
+            match archive::run_save(&references, &output, format == "block", layout_dir_override) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("error: {err}");

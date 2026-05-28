@@ -1294,3 +1294,174 @@ fn compile_missing_image_reports_not_in_layout() {
         .failure()
         .stderr(contains("not in the local layout"));
 }
+
+/// Seed a fake systemd-boot `.efi` (PE/COFF `MZ` prefix) for offline compiles.
+fn write_fake_efi(path: &std::path::Path) {
+    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
+    bytes.extend_from_slice(&[0u8; 252]);
+    std::fs::write(path, &bytes).expect("seed efi");
+}
+
+/// Build a bootable image into `layout_dir` and compile it into the block cache
+/// (default geometry, so `save --type=block` finds it). Returns the tag.
+fn build_and_compile_bootable(scratch: &std::path::Path, layout_dir: &std::path::Path) -> String {
+    let kernel_tar = scratch.join("kernel.tar");
+    std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
+    let tag = "example.invalid/bootable:save".to_string();
+    umf()
+        .args([
+            "build",
+            "--tag",
+            &tag,
+            "--from-kernel-path",
+            kernel_tar.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+            fixture("vm_minimal.umf").to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let efi = scratch.join("fake.efi");
+    write_fake_efi(&efi);
+    // Compile into the cache (no -o) at the default geometry.
+    umf()
+        .args([
+            "compile",
+            &tag,
+            "--bootloader-path",
+            efi.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    tag
+}
+
+#[test]
+fn save_type_block_extracts_compiled_disk() {
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let layout_dir = scratch.path().join("layout");
+    let tag = build_and_compile_bootable(scratch.path(), &layout_dir);
+
+    let disk = scratch.path().join("disk.img");
+    umf()
+        .args([
+            "save",
+            &tag,
+            "--type",
+            "block",
+            "-o",
+            disk.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stderr(contains("Extracted bootable block"));
+
+    // Read only the GPT header — the block is a multi-GiB sparse file.
+    use std::io::Read;
+    let mut head = [0u8; 520];
+    std::fs::File::open(&disk)
+        .expect("open disk")
+        .read_exact(&mut head)
+        .expect("read header");
+    assert_eq!(&head[510..512], &[0x55, 0xAA], "protective MBR missing");
+    assert_eq!(&head[512..520], b"EFI PART", "GPT signature missing");
+}
+
+#[test]
+fn save_type_block_without_compile_errors() {
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let kernel_tar = scratch.path().join("kernel.tar");
+    std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
+    let layout_dir = scratch.path().join("layout");
+    let tag = "example.invalid/bootable:uncompiled";
+    umf()
+        .args([
+            "build",
+            "--tag",
+            tag,
+            "--from-kernel-path",
+            kernel_tar.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+            fixture("vm_minimal.umf").to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let disk = scratch.path().join("disk.img");
+    umf()
+        .args([
+            "save",
+            tag,
+            "--type",
+            "block",
+            "-o",
+            disk.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("no compiled block"));
+}
+
+#[test]
+fn save_type_block_rejects_container() {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let layout_dir = scratch.path().join("layout");
+    let layout = ImageLayout::init(&layout_dir).expect("init layout");
+    let tag = "example.invalid/container:save";
+    let cfg = ImageConfig {
+        umf_type: L0Kind::Container,
+        container: ContainerConfig::default(),
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, tag).expect("emit container");
+
+    let disk = scratch.path().join("disk.img");
+    umf()
+        .args([
+            "save",
+            tag,
+            "--type",
+            "block",
+            "-o",
+            disk.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("only for a bootable image"));
+}
+
+#[test]
+fn images_prune_reaps_the_block_cache() {
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let layout_dir = scratch.path().join("layout");
+    let tag = build_and_compile_bootable(scratch.path(), &layout_dir);
+
+    // Untag the image + prune: with the source image gone from the index, its
+    // cached block is unreachable and gets reaped.
+    umf()
+        .args([
+            "images",
+            "--remove",
+            &tag,
+            "--prune",
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(contains("block"));
+}

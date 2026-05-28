@@ -178,7 +178,10 @@ fn report_prune(layout: &ImageLayout) -> Result<(), CliLayoutError> {
     let (n, bytes) = layout.prune_blobs()?;
     // Also GC the erofs lower-layer sidecar cache (keyed on diff_id).
     let (en, ebytes) = layout.prune_erofs_cache()?;
-    if n == 0 && en == 0 {
+    // …and the bootable block cache (compiled disks, keyed on image digest) —
+    // blocks whose source image is no longer in the layout are unreachable.
+    let (bn, bbytes) = layout.prune_block_cache()?;
+    if n == 0 && en == 0 && bn == 0 {
         println!("(no unreachable blobs)");
         return Ok(());
     }
@@ -192,6 +195,12 @@ fn report_prune(layout: &ImageLayout) -> Result<(), CliLayoutError> {
         println!(
             "Pruned {en} erofs cache file(s), {} freed",
             util::layout_human_bytes_u64(ebytes),
+        );
+    }
+    if bn > 0 {
+        println!(
+            "Pruned {bn} block(s), {} freed",
+            util::layout_human_bytes_u64(bbytes),
         );
     }
     Ok(())
