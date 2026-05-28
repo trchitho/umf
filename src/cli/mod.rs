@@ -86,10 +86,11 @@ enum Command {
         #[arg(long, value_enum, default_value_t = ParseFormat::Table)]
         format: ParseFormat,
     },
-    /// Build a UMF source file into an OCI artifact (container target) or a
-    /// sparse disk image (bootable target). The target is inferred from the
-    /// source: a `FROM` that resolves to a kernel artifact is a bootable build;
-    /// a container base image is a container build.
+    /// Build a UMF source file into a plain OCI image. The shape is inferred
+    /// from `FROM`: a kernel artifact makes a bootable image (`type=bootable`,
+    /// projected to a disk later by `umf compile`); a base image or `scratch`
+    /// makes a container. Either way the output is an OCI image — there is no
+    /// disk-output path.
     Build {
         /// Recipe file, or a directory holding a Containerfile/Dockerfile
         /// (defaults to the current directory). The `.umf` extension is a
@@ -144,7 +145,7 @@ enum Command {
         /// builds and tests.
         #[arg(long, value_name = "PATH")]
         rootfs_tarball: Option<PathBuf>,
-        /// VM target: OCI reference to a rootfs artifact (`type=rootfs`)
+        /// Bootable build: OCI reference to a rootfs artifact (`type=rootfs`)
         /// the resolver will try to pull when no override is given.
         #[arg(long, value_name = "REF")]
         rootfs_ref: Option<String>,
@@ -157,7 +158,7 @@ enum Command {
         /// Not exposed in `--help`.
         #[arg(long, value_name = "REF", hide = true)]
         from_kernel_ref: Option<String>,
-        /// VM target: persist the unpacked staging tree at this path after
+        /// Bootable build: persist the unpacked staging tree at this path after
         /// the build finishes (otherwise it's dropped with the tempdir).
         /// Debugging aid.
         #[arg(long, value_name = "PATH")]
@@ -197,12 +198,12 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         bootloader_path: Option<PathBuf>,
     },
-    /// Execute a previously-built image. The target type is detected from
-    /// the image's `org.imagilux.umf.type` label: container artifacts run
-    /// via the linked-in libcontainer runtime (no host container CLI
-    /// needed); VM / bootc / unikernel artifacts require a backend that
-    /// isn't shipped yet and are rejected with a diagnostic pointing at
-    /// the relevant follow-up issue.
+    /// Execute a previously-built image. The target is detected from the
+    /// image's `org.imagilux.umf.type` label: a container runs via the
+    /// linked-in libcontainer runtime (no host container CLI needed); a
+    /// bootable image (`type=bootable`) is auto-compiled to a disk (cached)
+    /// and booted in a VM with OVMF auto-supplied — no `--disk` needed. A raw
+    /// disk can be booted directly with `--vmm` + `--disk`.
     Run {
         /// OCI reference (`registry/repo:tag` or `registry/repo@digest`).
         /// Looked up in the on-disk layout first; pulled from the
@@ -248,36 +249,34 @@ enum Command {
         /// a dash. Container target only.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         cmd: Vec<String>,
-        /// VM target only: select the VMM backend. Supported values:
-        /// `qemu` (universal, mature), `ch` (Cloud Hypervisor — Rust-
-        /// native, faster boot, requires `--firmware PATH`). Implies
-        /// VM-target dispatch — combine with `--disk` to boot a sparse
-        /// disk image until VM artifacts in the OCI layout land in a
-        /// follow-up.
+        /// VM boot: select the VMM backend. `qemu` (default, universal,
+        /// mature) or `ch` (Cloud Hypervisor — Rust-native, faster boot,
+        /// requires `--firmware PATH`). A bootable image is auto-compiled
+        /// then booted; pair with `--disk` to boot a raw disk directly.
         #[arg(long, value_name = "BACKEND")]
         vmm: Option<String>,
-        /// VM target only: path to a raw disk image to boot (e.g. one written
+        /// VM boot: path to a raw disk image to boot (e.g. one written
         /// by `umf compile` / `umf save --type=block`). Pair this flag with
         /// `--vmm=qemu` to launch a previously-projected disk.
         #[arg(long, value_name = "PATH")]
         disk: Option<PathBuf>,
-        /// VM target only: optional OVMF / EDK II firmware override.
+        /// VM boot: optional OVMF / EDK II firmware override.
         /// When absent the backend uses its default UEFI firmware
         /// resolution (`-bios` lookup for QEMU).
         #[arg(long, value_name = "PATH")]
         firmware: Option<PathBuf>,
-        /// VM target only: guest RAM in MiB. Default 1024.
+        /// VM boot: guest RAM in MiB. Default 1024.
         #[arg(long, value_name = "MIB")]
         memory: Option<u32>,
-        /// VM target only: guest vCPU count. Default 2.
+        /// VM boot: guest vCPU count. Default 2.
         #[arg(long, value_name = "N")]
         cpus: Option<u32>,
-        /// VM target only: host:guest port forward (e.g. `8080:80` or
+        /// VM boot: host:guest port forward (e.g. `8080:80` or
         /// `8080:80/udp`). Implemented via user-mode networking;
         /// repeatable.
         #[arg(short = 'p', long = "port-forward", value_name = "HOST:GUEST")]
         port_forwards: Vec<String>,
-        /// VM target only: render qemu's display in a graphical window
+        /// VM boot: render qemu's display in a graphical window
         /// instead of `-display none -serial mon:stdio`. Off by default;
         /// the headless mode is what powers automation / CI use.
         #[arg(long)]

@@ -1,0 +1,17 @@
+---
+prelude: >
+    **UMF 2.0.1 — a patch over 2.0.0.** Corrects stale ``--help`` text that
+    still described the pre-build/compile-split model, and points binary release
+    notes at the matching published spec (``umf.imagilux.org/0.4.0/``). No
+    behaviour change versus 2.0.0; supersedes it for the corrected help.
+fixes:
+  - |
+    ``umf --help`` text is corrected to match the 2.0.0 build/compile model.
+    Several clap command/flag descriptions still described the pre-2.0.0 world:
+    ``umf build`` claimed to emit "a sparse disk image (bootable target)" (it
+    emits a plain OCI image — a disk is a ``umf compile`` projection), ``umf run``
+    claimed VM/bootc/unikernel artifacts "are rejected" (a bootable image is now
+    auto-compiled and booted), the ``--vmm`` help referenced a not-yet-shipped
+    follow-up, and the build/run flags used the retired "VM target" wording. The
+    published spec/CLI docs were already correct; this aligns the binary's
+    built-in ``--help`` with them.
