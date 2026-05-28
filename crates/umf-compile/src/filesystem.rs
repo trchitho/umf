@@ -1,17 +1,15 @@
-//! ROOTFS partition writer — pack a [`BuildStaging`] tree as a SquashFS
-//! image and write it into a partition slice of the disk.
+//! ROOTFS partition writer — pack a rootfs directory tree as a SquashFS image
+//! and write it into a partition slice of the disk.
 //!
-//! Round 3, issue #17. We needed a pure-Rust way to populate the ROOTFS
-//! partition; no Rust crate currently writes ext4, so we adopt SquashFS via
-//! [`backhand`]. SquashFS is read-only at boot, which is fine for the v1
-//! immutable-VM-image shape — mutable rootfs use cases (RUN steps that
-//! mutate the rootfs at runtime, in-place upgrades) will need a follow-up
-//! that swaps SquashFS for an ext4 emitter (or a layered overlay scheme).
+//! No Rust crate currently writes ext4, so we adopt SquashFS via [`backhand`].
+//! SquashFS is read-only at boot, which suits the immutable-OS-image shape;
+//! mutable-rootfs use cases (in-place upgrades) will need a follow-up that
+//! swaps SquashFS for an ext4 emitter or a layered overlay scheme.
 //!
 //! The on-disk partition holds the raw SquashFS bytes (no outer filesystem
-//! header), starting at the partition's first sector. The Linux kernel
-//! mounts it directly with `root=/dev/sda2 rootfstype=squashfs` (the second
-//! partition follows the ESP in our GPT layout).
+//! header), starting at the partition's first sector. The Linux kernel mounts
+//! it directly with `root=/dev/vda2 rootfstype=squashfs` (the second partition
+//! follows the ESP in the GPT layout).
 
 use std::fs::Metadata;
 use std::io::{Seek, Write};
@@ -23,14 +21,12 @@ use thiserror::Error;
 use tracing::{debug, info};
 use walkdir::WalkDir;
 
-use umf_oci::staging::BuildStaging;
-
 // ── Errors ──────────────────────────────────────────────────────────────────
 
-/// Errors produced by [`write_squashfs_from_staging`].
+/// Errors produced by [`write_squashfs_from_dir`].
 #[derive(Debug, Error)]
 pub enum FilesystemError {
-    /// Underlying I/O error walking or reading the staging tree.
+    /// Underlying I/O error walking or reading the rootfs tree.
     #[error("I/O: {0}")]
     Io(#[from] std::io::Error),
 
@@ -39,7 +35,7 @@ pub enum FilesystemError {
     Squashfs(String),
 
     /// `walkdir` traversal error.
-    #[error("walking staging: {0}")]
+    #[error("walking rootfs: {0}")]
     Walk(#[from] walkdir::Error),
 }
 
@@ -60,31 +56,30 @@ pub struct SquashfsWriteReport {
     pub directories: usize,
     /// Number of symlinks written.
     pub symlinks: usize,
-    /// Number of staging entries we skipped (character / block / fifo /
-    /// socket nodes — unsupported in v1).
+    /// Number of entries skipped (character / block / fifo / socket nodes —
+    /// unsupported; recreated at first boot by udev / a tmpfs on `/dev`).
     pub skipped_special_nodes: usize,
 }
 
 // ── Public entry ────────────────────────────────────────────────────────────
 
-/// Pack the contents of `staging` into a SquashFS image and write it to
-/// `output`.
+/// Pack the contents of the rootfs directory `root` into a SquashFS image and
+/// write it to `output`.
 ///
-/// The writer preserves Unix permissions (mode bits), ownership (uid/gid),
-/// and symlinks. Special nodes (character/block/fifo/socket) are skipped
-/// for now — they're produced at first boot by udev / mdev / a tmpfs on
-/// `/dev`, so they don't need to live in the on-disk rootfs image.
+/// Preserves Unix permissions (mode bits), ownership (uid/gid), and symlinks.
+/// Special nodes (character/block/fifo/socket) are skipped — they're produced
+/// at first boot by udev / a tmpfs on `/dev`, so they don't need to live in
+/// the on-disk rootfs image.
 ///
 /// `output` is whatever `Write + Seek` device the caller hands us — in the
-/// VM-build flow that's a [`crate::disk::PartitionView`] slice of the disk
-/// image, but tests pass `Cursor<Vec<u8>>` or a regular file so the writer
-/// stays decoupled from the disk-layout machinery.
-pub fn write_squashfs_from_staging<W: Write + Seek>(
-    staging: &BuildStaging,
+/// projection flow that's a [`crate::partition::PartitionView`] slice of the
+/// disk image, but tests pass `Cursor<Vec<u8>>` so the writer stays decoupled
+/// from the disk-layout machinery.
+pub fn write_squashfs_from_dir<W: Write + Seek>(
+    root: &Path,
     output: &mut W,
 ) -> Result<SquashfsWriteReport, FilesystemError> {
-    let root = staging.path();
-    info!(staging = %root.display(), "rootfs: packing staging into squashfs");
+    info!(root = %root.display(), "rootfs: packing directory into squashfs");
 
     let mut writer = FilesystemWriter::default();
     let mut report = SquashfsWriteReport {
@@ -94,14 +89,13 @@ pub fn write_squashfs_from_staging<W: Write + Seek>(
         skipped_special_nodes: 0,
     };
 
-    // First pass: directories, in pre-order so parents land before children.
-    // walkdir already yields parent-before-children by default.
+    // walkdir yields parent-before-children by default, so directories land
+    // before their contents.
     for entry in WalkDir::new(root).min_depth(1).sort_by_file_name() {
         let entry = entry?;
         // `entry.path()` is always a child of `root` (walkdir guarantee), so
-        // `strip_prefix` should never fail — but use `.unwrap_or` instead of
-        // `.expect` so clippy::expect_used doesn't fire and the resulting
-        // tarball path is still defined under any concievable corruption.
+        // `strip_prefix` should never fail — but `.unwrap_or` keeps clippy's
+        // expect_used quiet and the path defined under any corruption.
         let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
         let rel_path = absolute_rel(rel);
         let meta = entry.metadata()?;
@@ -136,8 +130,8 @@ pub fn write_squashfs_from_staging<W: Write + Seek>(
 }
 
 fn absolute_rel(rel: &Path) -> PathBuf {
-    // backhand wants paths rooted at `/`. WalkDir gives us `rel` without
-    // the leading slash; prepend.
+    // backhand wants paths rooted at `/`. WalkDir gives us `rel` without the
+    // leading slash; prepend.
     let mut out = PathBuf::from("/");
     out.push(rel);
     out
@@ -160,32 +154,31 @@ mod tests {
     use super::*;
     use backhand::FilesystemReader;
     use std::io::Cursor;
+    use tempfile::TempDir;
 
-    fn seed_staging_with_basic_tree() -> BuildStaging {
-        let staging = BuildStaging::new().expect("staging");
-        let root = staging.path();
+    fn seed_basic_tree() -> TempDir {
+        let dir = TempDir::new().expect("tempdir");
+        let root = dir.path();
         std::fs::create_dir_all(root.join("etc")).unwrap();
         std::fs::create_dir_all(root.join("usr/bin")).unwrap();
         std::fs::write(root.join("etc/os-release"), b"NAME=\"Alpine Linux\"\n").unwrap();
         std::fs::write(root.join("usr/bin/hello"), b"#!/bin/sh\necho hi\n").unwrap();
         std::os::unix::fs::symlink("hello", root.join("usr/bin/hi")).expect("symlink");
-        staging
+        dir
     }
 
     #[test]
     fn round_trip_basic_tree() {
-        let staging = seed_staging_with_basic_tree();
+        let dir = seed_basic_tree();
         let mut buf: Vec<u8> = Vec::new();
         let mut cursor = Cursor::new(&mut buf);
-        let report = write_squashfs_from_staging(&staging, &mut cursor).expect("write");
+        let report = write_squashfs_from_dir(dir.path(), &mut cursor).expect("write");
         assert!(report.files >= 2, "expected files in report: {report:?}");
         assert!(report.symlinks >= 1, "expected symlinks: {report:?}");
 
-        // Mount the produced squashfs and check structure via backhand reader.
         let mut rdr = Cursor::new(&buf);
         let fs = FilesystemReader::from_reader(&mut rdr).expect("read squashfs");
         let nodes: Vec<_> = fs.files().collect();
-        // Helper to find a node by fullpath.
         let has = |path: &str| {
             nodes
                 .iter()
@@ -198,9 +191,9 @@ mod tests {
 
     #[test]
     fn symlinks_preserve_target() {
-        let staging = seed_staging_with_basic_tree();
+        let dir = seed_basic_tree();
         let mut buf: Vec<u8> = Vec::new();
-        write_squashfs_from_staging(&staging, &mut Cursor::new(&mut buf)).expect("write");
+        write_squashfs_from_dir(dir.path(), &mut Cursor::new(&mut buf)).expect("write");
 
         let mut rdr = Cursor::new(&buf);
         let fs = FilesystemReader::from_reader(&mut rdr).expect("read");
@@ -218,9 +211,9 @@ mod tests {
 
     #[test]
     fn permissions_round_trip() {
-        let staging = BuildStaging::new().expect("staging");
-        let exec_path = staging.path().join("bin").join("script.sh");
-        std::fs::create_dir_all(staging.path().join("bin")).unwrap();
+        let dir = TempDir::new().expect("tempdir");
+        let exec_path = dir.path().join("bin").join("script.sh");
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
         {
             let mut f = std::fs::File::create(&exec_path).unwrap();
             f.write_all(b"#!/bin/sh\n").unwrap();
@@ -229,7 +222,7 @@ mod tests {
         }
 
         let mut buf: Vec<u8> = Vec::new();
-        write_squashfs_from_staging(&staging, &mut Cursor::new(&mut buf)).expect("write");
+        write_squashfs_from_dir(dir.path(), &mut Cursor::new(&mut buf)).expect("write");
 
         let mut rdr = Cursor::new(&buf);
         let fs = FilesystemReader::from_reader(&mut rdr).expect("read");

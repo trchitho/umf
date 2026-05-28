@@ -17,7 +17,6 @@
 pub mod bench;
 pub mod disk;
 pub mod engine_build;
-pub mod filesystem;
 mod fsutil;
 pub mod host_requirements;
 pub mod initrd;

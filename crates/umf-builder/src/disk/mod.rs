@@ -1,23 +1,20 @@
-//! VM target — sparse disk image emission with a GPT/ESP boot partition.
+//! VM target — assemble a bootable build's staging tree and project it to a
+//! disk image.
 //!
-//! Produces L0 of a UMF VM build: a sparse raw disk image laid out as
-//! protective MBR + GPT primary + ESP (FAT32, 500 MiB per spec) + ROOTFS
-//! partition (squashfs) + GPT backup. The chosen `BOOTLOADER` is installed
-//! at the UEFI fallback path (`/EFI/BOOT/BOOTX64.EFI` on x86_64,
-//! `/EFI/BOOT/BOOTAA64.EFI` on aarch64) plus a systemd-boot `loader.conf`
-//! and entry referencing the staged kernel + (optional) initramfs.
+//! [`build_vm`] resolves the boot chain (FROM kernel, ROOTFS, BOOTLOADER),
+//! builds the L1+L2 staging tree (rootfs unpack, kernel install, RUN steps in
+//! micro-VMs, runtime config), generates the initramfs when `ENTRYPOINT`
+//! selects an init system, and then hands the result to the `umf-compile`
+//! projector — which lays down the protective MBR + GPT + ESP (FAT32) + ROOTFS
+//! (squashfs), installing either a classic bootloader + loader entry or a UKI.
+//! The disk-shaping lives in `umf-compile` so `umf compile` and boreal can
+//! share it; this module owns only the recipe-driven assembly.
 //!
-//! Pure-Rust pipeline — no host-side `sgdisk` / `mkfs.fat` / `mtools` are
-//! required, only the running kernel's sparse-file support. The two heavy
-//! crates we lean on are [`gpt`] for the partition table and [`fatfs`] for
-//! the FAT32 filesystem inside the ESP.
-//!
-//! [`build_vm`] is the public entry. The AST shape it expects: a single
-//! stage with `FIRMWARE` present and `FROM` resolving to a kernel artifact
-//! (`org.imagilux.umf.type=kernel`). FROM is the kernel source — there is no
-//! `KERNEL` directive. The initramfs is generated implicitly when
-//! `ENTRYPOINT` selects an init system (`systemd` or `openrc`); binary-path
-//! ENTRYPOINT (unikernel) skips it.
+//! The AST shape [`build_vm`] expects: a single stage with `FIRMWARE` present
+//! and `FROM` resolving to a kernel artifact (`org.imagilux.umf.type=kernel`).
+//! FROM is the kernel source — there is no `KERNEL` directive. The initramfs
+//! is generated implicitly for init-system ENTRYPOINTs; a binary-path
+//! ENTRYPOINT (appliance) skips it.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,7 +24,6 @@ use tracing::{debug, info};
 use umf_core::architecture::Architecture;
 use umf_core::ast::{Ast, BootloaderKind, EntrypointInit, FirmwareKind, FromSource};
 
-use crate::filesystem::FilesystemError;
 use crate::initrd::{InitrdError, InitrdReport, generate_initramfs};
 use crate::kernel::{KernelLayout, KernelLayoutError, detect_kernel_layout};
 use crate::resolver::{
@@ -39,12 +35,9 @@ use crate::vm_runner::RunStepResult;
 use umf_oci::registry::{ImageLayout, RegistryClient};
 use umf_oci::staging::{BuildStaging, StagingError};
 
-mod partition;
 mod run;
-mod uki;
 mod validate;
 
-use partition::{compute_disk_plan, populate_esp, write_gpt, write_rootfs_partition};
 use run::run_all_run_directives;
 use validate::{
     check_unwired_directives, pick_bootloader, pick_entrypoint, pick_rootfs, require_firmware,
@@ -121,19 +114,6 @@ pub enum DiskBuildError {
     #[error("BOOTLOADER {0} is not implemented in this release")]
     UnsupportedBootloader(&'static str),
 
-    /// `BOOTLOADER none` packages the kernel as a UKI, which requires
-    /// `ukify` (systemd-ukify) on `PATH`. Unlike erofs there is no fallback:
-    /// a UKI is the only way to boot with no bootloader.
-    #[error(
-        "BOOTLOADER none builds a UKI, which requires `ukify` (systemd-ukify) on PATH — \
-         install it, or use `BOOTLOADER systemd-boot`"
-    )]
-    UkifyUnavailable,
-
-    /// `ukify` was invoked but failed to assemble the UKI.
-    #[error("UKI assembly (ukify) failed: {0}")]
-    UkifyFailed(String),
-
     /// A directive that isn't yet wired into the VM target was encountered.
     /// ADD / SHELL / USER / WORKDIR are deferred to follow-ups; this error
     /// makes the situation visible rather than silently dropping the
@@ -144,15 +124,6 @@ pub enum DiskBuildError {
         directive: &'static str,
         /// Which follow-up issue will land it.
         hint: &'static str,
-    },
-
-    /// The configured disk size can't hold the ESP plus GPT overhead.
-    #[error("disk size {disk} bytes too small; need at least {required} bytes for the ESP + GPT")]
-    DiskTooSmall {
-        /// Requested size.
-        disk: u64,
-        /// Minimum needed.
-        required: u64,
     },
 
     /// Bootloader resolution failed (registry, cache, and host fallbacks all
@@ -177,10 +148,6 @@ pub enum DiskBuildError {
     /// Staging error (tempdir creation, tar unpack, …).
     #[error("staging: {0}")]
     Staging(#[from] StagingError),
-
-    /// ROOTFS partition (squashfs) emit error.
-    #[error("rootfs filesystem: {0}")]
-    Filesystem(#[from] FilesystemError),
 
     /// Initramfs generation error.
     #[error("initrd: {0}")]
@@ -217,15 +184,11 @@ pub enum DiskBuildError {
     #[error("RUN requires `qemu_path` in DiskBuildOptions (the CLI sets this from `umf doctor`)")]
     RunWithoutQemu,
 
-    /// Underlying GPT-write error from the `gpt` crate.
-    #[error("GPT: {0}")]
-    Gpt(#[from] gpt::GptError),
+    /// Disk projection (GPT / ESP / UKI / squashfs) failed.
+    #[error("disk projection: {0}")]
+    Compile(#[from] umf_compile::CompileError),
 
-    /// Underlying protective-MBR-write error from the `gpt` crate.
-    #[error("protective MBR: {0}")]
-    Mbr(#[from] gpt::mbr::MBRError),
-
-    /// I/O error from the disk-file or FAT-filesystem layer.
+    /// I/O error from the disk-file layer.
     #[error("I/O: {0}")]
     Io(#[from] io::Error),
 }
@@ -436,7 +399,12 @@ pub async fn build_vm(
         return Err(DiskBuildError::SecureBootNotImplemented);
     }
 
-    let plan = compute_disk_plan(options)?;
+    // Reject an undersized disk up front, before any (expensive) resolution or
+    // staging — the projector validates again, but failing fast is cheaper.
+    umf_compile::validate_geometry(&umf_compile::DiskGeometry {
+        disk_size_bytes: options.disk_size_bytes,
+        esp_size_bytes: options.esp_size_bytes,
+    })?;
 
     // FROM is the kernel artifact for VM builds; `validate_ast_for_vm` has
     // already rejected the `FROM scratch` case.
@@ -448,8 +416,8 @@ pub async fn build_vm(
     info!(
         disk = %disk_path.display(),
         from_kernel = %from_kernel_ref,
-        disk_size = plan.disk_size_bytes,
-        esp_size = plan.esp_size_bytes,
+        disk_size = options.disk_size_bytes,
+        esp_size = options.esp_size_bytes,
         firmware = ?firmware,
         bootloader = ?bootloader,
         "building VM disk image",
@@ -534,38 +502,32 @@ pub async fn build_vm(
         (None, None)
     };
 
-    let part_layout = write_gpt(disk_path, &plan, true)?;
-    let esp_start = part_layout.esp_first_lba * LOGICAL_BLOCK_SIZE;
-    let esp_size = part_layout.esp_size_lba * LOGICAL_BLOCK_SIZE;
-
-    // Appliance shape: a binary ENTRYPOINT becomes the kernel's `init=`,
-    // so it runs as PID 1 directly (no init system, no initramfs). Empty
-    // for init-system builds, leaving the cmdline unchanged.
+    // Appliance shape: a binary ENTRYPOINT becomes the kernel's `init=`, so it
+    // runs as PID 1 directly (no init system, no initramfs). Empty for
+    // init-system builds, leaving the cmdline unchanged.
     let extra_cmdline = appliance_init_cmdline(&entrypoint_init).unwrap_or_default();
 
-    populate_esp(
+    // Project the assembled staging tree + kernel into the bootable disk. The
+    // disk-shaping (GPT / ESP / UKI / squashfs) lives in `umf-compile`, which
+    // `umf compile` and boreal share; the builder hands it the resolved inputs.
+    let projection = umf_compile::project_disk(
         disk_path,
-        esp_start,
-        esp_size,
-        resolved_bootloader.as_ref(),
-        &kernel_layout,
-        initrd_bytes
-            .as_deref()
-            .zip(initrd_report.as_ref().map(|r| r.filename.as_str())),
-        options.architecture,
-        &extra_cmdline,
+        &umf_compile::DiskInputs {
+            geometry: umf_compile::DiskGeometry {
+                disk_size_bytes: options.disk_size_bytes,
+                esp_size_bytes: options.esp_size_bytes,
+            },
+            rootfs_dir: staging.path(),
+            vmlinuz: &kernel_layout.vmlinuz,
+            kernel_release: &kernel_layout.release,
+            bootloader_efi: resolved_bootloader.as_ref().map(|a| a.bytes.as_slice()),
+            initrd: initrd_bytes
+                .as_deref()
+                .zip(initrd_report.as_ref().map(|r| r.filename.as_str())),
+            architecture: options.architecture,
+            extra_cmdline: &extra_cmdline,
+        },
     )?;
-
-    let (rootfs_start_bytes, rootfs_size_bytes) =
-        match (part_layout.rootfs_first_lba, part_layout.rootfs_size_lba) {
-            (Some(first), Some(size)) => {
-                let start = first * LOGICAL_BLOCK_SIZE;
-                let length = size * LOGICAL_BLOCK_SIZE;
-                write_rootfs_partition(disk_path, start, length, &staging)?;
-                (Some(start), Some(length))
-            }
-            _ => (None, None),
-        };
 
     let staging_path = match &options.staging_keep_path {
         Some(target) => Some(persist_staging(staging, target)?),
@@ -574,9 +536,9 @@ pub async fn build_vm(
 
     Ok(DiskBuildOutput {
         disk_path: disk_path.to_path_buf(),
-        disk_size_bytes: plan.disk_size_bytes,
-        esp_start_bytes: esp_start,
-        esp_size_bytes: esp_size,
+        disk_size_bytes: projection.disk_size_bytes,
+        esp_start_bytes: projection.esp_start_bytes,
+        esp_size_bytes: projection.esp_size_bytes,
         firmware,
         bootloader,
         bootloader_source: resolved_bootloader.map(|a| a.source),
@@ -586,8 +548,8 @@ pub async fn build_vm(
         initrd_report,
         runtime_config: runtime_config_report,
         run_step_reports,
-        rootfs_start_bytes,
-        rootfs_size_bytes,
+        rootfs_start_bytes: projection.rootfs_start_bytes,
+        rootfs_size_bytes: projection.rootfs_size_bytes,
         staging_path,
     })
 }
@@ -629,12 +591,12 @@ const fn libc_exdev_compat() -> i32 {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::disk::partition::PartitionView;
     use fatfs::{FileSystem, FsOptions};
     use std::fs;
     use std::fs::OpenOptions;
     use std::io::{Read, Seek, SeekFrom};
     use tempfile::tempdir;
+    use umf_compile::partition::PartitionView;
     use umf_parser::parse;
 
     fn fake_efi_bytes() -> Vec<u8> {
@@ -810,7 +772,10 @@ mod tests {
         let err = build_vm(&ast, &layout, None, &disk, &opts)
             .await
             .unwrap_err();
-        assert!(matches!(err, DiskBuildError::DiskTooSmall { .. }));
+        assert!(matches!(
+            err,
+            DiskBuildError::Compile(umf_compile::CompileError::DiskTooSmall { .. })
+        ));
     }
 
     #[tokio::test]
@@ -1128,7 +1093,7 @@ mod tests {
         // path (no loader entry, no loose kernel), with `init=/myapp` baked
         // into the embedded cmdline and no initramfs (appliance shape).
         // Requires ukify, so skip when it's unavailable.
-        if !uki::ukify_available() {
+        if !umf_compile::uki::ukify_available() {
             eprintln!("skipping UKI build test: ukify (systemd-ukify) not installed");
             return;
         }
@@ -1192,7 +1157,7 @@ mod tests {
         // `FIRMWARE none` (bare metal) routes to the same bootable disk
         // build as `uefi`; the only difference is the recorded firmware kind.
         // Uses BOOTLOADER none (UKI), so it needs ukify — skip without it.
-        if !uki::ukify_available() {
+        if !umf_compile::uki::ukify_available() {
             eprintln!("skipping bare-metal disk test: ukify (systemd-ukify) not installed");
             return;
         }

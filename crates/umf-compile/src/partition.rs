@@ -1,7 +1,13 @@
 //! Low-level disk-format layer: GPT table, ESP (FAT32) population, ROOTFS
-//! partition write, and the [`PartitionView`] windowed Read/Write/Seek
-//! adapter that lets [`fatfs`] and the squashfs writer see a partition slice
-//! of the disk file as a standalone device starting at offset 0.
+//! partition write, and the [`PartitionView`] windowed Read/Write/Seek adapter
+//! that lets [`fatfs`] and the squashfs writer see a partition slice of the
+//! disk file as a standalone device starting at offset 0.
+//!
+//! All projection is **userspace** — the `gpt` crate writes the table, `fatfs`
+//! formats and populates the ESP, and `backhand` packs the rootfs. No loop
+//! devices, no `mkfs` subprocess, no privilege. [`project_disk`] is the single
+//! entry point; it takes [`DiskInputs`] (geometry + a materialized rootfs +
+//! the kernel/initrd/cmdline) and never references the builder's internals.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -13,82 +19,183 @@ use gpt::{GptConfig, partition_types};
 use tracing::{debug, info};
 use umf_core::architecture::Architecture;
 
-use crate::kernel::KernelLayout;
-use crate::resolver::BootloaderArtifact;
-use umf_oci::staging::BuildStaging;
-
-use super::{DiskBuildError, DiskBuildOptions, LOGICAL_BLOCK_SIZE};
+use crate::error::CompileError;
+use crate::filesystem::write_squashfs_from_dir;
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
+/// Logical block (sector) size the GPT layout is computed in.
+pub(crate) const LOGICAL_BLOCK_SIZE: u64 = 512;
+
 /// Reserved sectors per GPT header + partition table (in 512-byte LBAs).
-/// The on-disk GPT spec uses LBA 0 for the protective MBR, LBA 1 for the
-/// primary header, LBA 2..=33 for the primary entry array, and the same
-/// shape mirrored at end-of-disk for the backup. 34 LBAs ≈ 17 KiB per side.
+/// LBA 0 is the protective MBR, LBA 1 the primary header, LBA 2..=33 the
+/// primary entry array, mirrored at end-of-disk for the backup. ~17 KiB/side.
 const GPT_RESERVED_LBA: u64 = 34;
 
-/// Minimum disk-too-small threshold for the ROOTFS partition. Set just
-/// large enough to fit a SquashFS header + a small rootfs (~32 MiB).
+/// Minimum disk-too-small threshold for the ROOTFS partition — just large
+/// enough to fit a SquashFS header + a small rootfs (~32 MiB).
 const DEFAULT_ROOTFS_MIN_SIZE_BYTES: u64 = 32 * 1024 * 1024;
 
-/// FAT volume label written into the ESP. FAT32 volume labels are
-/// exactly 11 bytes (padded with spaces) — adjusting requires an
-/// equally-long replacement.
+/// FAT volume label written into the ESP. FAT32 labels are exactly 11 bytes
+/// (space-padded).
 const ESP_VOLUME_LABEL: &[u8; 11] = b"UMF-ESP    ";
 
-/// systemd-boot entry filename UMF emits under `<ESP>/loader/entries/`.
-/// `loader.conf`'s `default` key references this name (minus the `.conf`
-/// suffix).
+/// systemd-boot entry filename emitted under `<ESP>/loader/entries/`.
+/// `loader.conf`'s `default` key references this name (minus `.conf`).
 const LOADER_ENTRY_NAME: &str = "umf.conf";
+
+/// `loader/loader.conf` — pick the UMF entry by default with a short
+/// countdown. Every bootable build emits exactly one boot entry (the kernel
+/// from FROM), so the always-with-entry form is the only variant needed.
+const DEFAULT_LOADER_CONF: &str = "\
+# loader.conf — installed by the UMF projector.
+default umf
+timeout 3
+console-mode max
+";
+
+// ── Public projection API ─────────────────────────────────────────────────────
+
+/// Disk + ESP geometry for a projection.
+#[derive(Debug, Clone, Copy)]
+pub struct DiskGeometry {
+    /// Total sparse disk image size, in bytes.
+    pub disk_size_bytes: u64,
+    /// ESP partition size, in bytes.
+    pub esp_size_bytes: u64,
+}
+
+/// Inputs to project a bootable-OS rootfs + kernel into a GPT/ESP disk image.
+/// Borrowed throughout — the projector reads, never owns.
+pub struct DiskInputs<'a> {
+    /// Disk + ESP geometry.
+    pub geometry: DiskGeometry,
+    /// Materialized rootfs directory written to the ROOTFS partition.
+    pub rootfs_dir: &'a Path,
+    /// Kernel image (vmlinuz) copied onto the ESP / wrapped into the UKI.
+    pub vmlinuz: &'a Path,
+    /// Kernel release string (UKI `--uname`; the loader entry's `version`).
+    pub kernel_release: &'a str,
+    /// Bootloader `.efi` to install at the ESP fallback path; `None` ⇒ UKI.
+    pub bootloader_efi: Option<&'a [u8]>,
+    /// Generated initramfs `(bytes, filename)`; `None` for the appliance shape.
+    pub initrd: Option<(&'a [u8], &'a str)>,
+    /// Target architecture (selects the UEFI fallback filename).
+    pub architecture: Architecture,
+    /// Extra kernel-cmdline tokens — the appliance `init=<path> [-- args]`
+    /// fragment; empty for init-system builds.
+    pub extra_cmdline: &'a str,
+}
+
+/// Byte offsets/sizes [`project_disk`] laid down, for inspection + reporting.
+#[derive(Debug, Clone, Copy)]
+pub struct DiskProjection {
+    /// Total disk image size.
+    pub disk_size_bytes: u64,
+    /// ESP partition start offset.
+    pub esp_start_bytes: u64,
+    /// ESP partition size.
+    pub esp_size_bytes: u64,
+    /// ROOTFS partition start offset (present whenever a rootfs is written).
+    pub rootfs_start_bytes: Option<u64>,
+    /// ROOTFS partition size.
+    pub rootfs_size_bytes: Option<u64>,
+}
+
+/// Project `inputs` into a bootable GPT disk image at `disk_path`: lay down the
+/// protective MBR + GPT (ESP + ROOTFS), populate the ESP (a classic loader
+/// entry or a UKI), and write the rootfs partition as SquashFS.
+pub fn project_disk(
+    disk_path: &Path,
+    inputs: &DiskInputs<'_>,
+) -> Result<DiskProjection, CompileError> {
+    let plan = compute_disk_plan(&inputs.geometry)?;
+    let layout = write_gpt(disk_path, &plan, true)?;
+
+    let esp_start = layout.esp_first_lba * LOGICAL_BLOCK_SIZE;
+    let esp_size = layout.esp_size_lba * LOGICAL_BLOCK_SIZE;
+    populate_esp(
+        disk_path,
+        esp_start,
+        esp_size,
+        inputs.bootloader_efi,
+        inputs.vmlinuz,
+        inputs.kernel_release,
+        inputs.initrd,
+        inputs.architecture,
+        inputs.extra_cmdline,
+    )?;
+
+    let (rootfs_first_lba, rootfs_size_lba) =
+        layout
+            .rootfs_first_lba
+            .zip(layout.rootfs_size_lba)
+            .ok_or_else(|| io::Error::other("GPT layout has no ROOTFS partition"))?;
+    let rootfs_start = rootfs_first_lba * LOGICAL_BLOCK_SIZE;
+    let rootfs_size = rootfs_size_lba * LOGICAL_BLOCK_SIZE;
+    write_rootfs_partition(disk_path, rootfs_start, rootfs_size, inputs.rootfs_dir)?;
+
+    Ok(DiskProjection {
+        disk_size_bytes: plan.disk_size_bytes,
+        esp_start_bytes: esp_start,
+        esp_size_bytes: esp_size,
+        rootfs_start_bytes: Some(rootfs_start),
+        rootfs_size_bytes: Some(rootfs_size),
+    })
+}
 
 // ── Disk plan ───────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy)]
-pub(super) struct DiskPlan {
-    pub(super) disk_size_bytes: u64,
-    pub(super) esp_size_bytes: u64,
-    /// Minimum reasonable ROOTFS size — used for the disk-too-small check
-    /// when we're about to allocate a second partition. Set just large
-    /// enough to fit a SquashFS header + a small rootfs (~32 MiB).
+pub(crate) struct DiskPlan {
+    pub(crate) disk_size_bytes: u64,
+    pub(crate) esp_size_bytes: u64,
+    /// Minimum reasonable ROOTFS size — used for the disk-too-small check when
+    /// allocating the second partition.
     rootfs_min_size_bytes: u64,
 }
 
-pub(super) fn compute_disk_plan(options: &DiskBuildOptions) -> Result<DiskPlan, DiskBuildError> {
-    let required = options.esp_size_bytes + 2 * GPT_RESERVED_LBA * LOGICAL_BLOCK_SIZE;
-    if options.disk_size_bytes < required {
-        return Err(DiskBuildError::DiskTooSmall {
-            disk: options.disk_size_bytes,
+pub(crate) fn compute_disk_plan(geom: &DiskGeometry) -> Result<DiskPlan, CompileError> {
+    let required = geom.esp_size_bytes + 2 * GPT_RESERVED_LBA * LOGICAL_BLOCK_SIZE;
+    if geom.disk_size_bytes < required {
+        return Err(CompileError::DiskTooSmall {
+            disk: geom.disk_size_bytes,
             required,
         });
     }
     Ok(DiskPlan {
-        disk_size_bytes: options.disk_size_bytes,
-        esp_size_bytes: options.esp_size_bytes,
+        disk_size_bytes: geom.disk_size_bytes,
+        esp_size_bytes: geom.esp_size_bytes,
         rootfs_min_size_bytes: DEFAULT_ROOTFS_MIN_SIZE_BYTES,
     })
+}
+
+/// Validate that `geom` can hold the ESP + GPT overhead — a cheap pre-flight so
+/// callers can reject an undersized disk before expensive resolution/staging.
+pub fn validate_geometry(geom: &DiskGeometry) -> Result<(), CompileError> {
+    compute_disk_plan(geom).map(|_| ())
 }
 
 // ── GPT emission ────────────────────────────────────────────────────────────
 
 /// Where each partition ended up after [`write_gpt`].
 #[derive(Debug, Clone, Copy)]
-pub(super) struct PartitionLayout {
-    pub(super) esp_first_lba: u64,
-    pub(super) esp_size_lba: u64,
-    pub(super) rootfs_first_lba: Option<u64>,
-    pub(super) rootfs_size_lba: Option<u64>,
+pub(crate) struct PartitionLayout {
+    pub(crate) esp_first_lba: u64,
+    pub(crate) esp_size_lba: u64,
+    pub(crate) rootfs_first_lba: Option<u64>,
+    pub(crate) rootfs_size_lba: Option<u64>,
 }
 
 /// Create the disk file with the requested sparse length and lay down a
 /// protective MBR (LBA 0), GPT primary header + table, ESP, and (when
-/// `with_rootfs` is true) a ROOTFS partition filling the remaining space
-/// up to the GPT backup. The `gpt` crate handles backup-header placement
-/// at end-of-disk.
-pub(super) fn write_gpt(
+/// `with_rootfs`) a ROOTFS partition filling the remaining space up to the GPT
+/// backup. The `gpt` crate handles backup-header placement at end-of-disk.
+pub(crate) fn write_gpt(
     disk_path: &Path,
     plan: &DiskPlan,
     with_rootfs: bool,
-) -> Result<PartitionLayout, DiskBuildError> {
+) -> Result<PartitionLayout, CompileError> {
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -126,21 +233,20 @@ pub(super) fn write_gpt(
     );
 
     let (rootfs_first_lba, rootfs_size_lba) = if with_rootfs {
-        // Use whatever the GPT allocator says is free after the ESP, minus
-        // the 33-sector cushion the backup needs at end-of-disk. The crate's
-        // `find_free_sectors` reports `(start, length_in_lba)` tuples sorted
-        // by `start`; take the largest after the ESP.
+        // Use whatever the GPT allocator says is free after the ESP, minus the
+        // 33-sector cushion the backup needs at end-of-disk. `find_free_sectors`
+        // reports `(start, length_in_lba)` sorted by `start`; take the largest.
         let free = disk.find_free_sectors();
         let largest =
             free.into_iter()
                 .max_by_key(|(_, len)| *len)
-                .ok_or(DiskBuildError::DiskTooSmall {
+                .ok_or(CompileError::DiskTooSmall {
                     disk: plan.disk_size_bytes,
                     required: plan.esp_size_bytes + plan.rootfs_min_size_bytes,
                 })?;
         let rootfs_bytes = largest.1 * LOGICAL_BLOCK_SIZE;
         if rootfs_bytes < plan.rootfs_min_size_bytes {
-            return Err(DiskBuildError::DiskTooSmall {
+            return Err(CompileError::DiskTooSmall {
                 disk: plan.disk_size_bytes,
                 required: plan.esp_size_bytes + plan.rootfs_min_size_bytes,
             });
@@ -176,32 +282,23 @@ pub(super) fn write_gpt(
 
 // ── ESP install ─────────────────────────────────────────────────────────────
 
-/// Format the ESP as FAT32 and populate it: install the bootloader at
-/// the architecture's UEFI fallback path (`/EFI/BOOT/BOOTX64.EFI` for
-/// x86_64, `/EFI/BOOT/BOOTAA64.EFI` for aarch64), copy
-/// `vmlinuz-<release>` from the staging tree into the ESP root, write
-/// the initramfs alongside it (when supplied), and emit the systemd-boot
-/// `loader/loader.conf` + `loader/entries/umf.conf` so the firmware
-/// boots the staged kernel referencing the initrd.
-// A flat list of ESP-layout inputs (disk geometry + the three boot-entry
-// payloads). Grouping them into a struct would add indirection without
-// improving clarity for this single internal caller.
+/// Format the ESP as FAT32 and populate it. With a bootloader: install it at
+/// the architecture's UEFI fallback path, copy `vmlinuz` + the initramfs into
+/// the ESP root, and emit the systemd-boot `loader/loader.conf` +
+/// `loader/entries/umf.conf`. Without one (`bootloader_efi == None`): wrap the
+/// kernel + initramfs + cmdline into a single UKI at the fallback path.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn populate_esp(
+pub(crate) fn populate_esp(
     disk_path: &Path,
     esp_start_bytes: u64,
     esp_size_bytes: u64,
-    bootloader: Option<&BootloaderArtifact>,
-    kernel: &KernelLayout,
+    bootloader_efi: Option<&[u8]>,
+    vmlinuz: &Path,
+    kernel_release: &str,
     initrd: Option<(&[u8], &str)>,
     architecture: Architecture,
-    // Extra kernel-cmdline tokens appended verbatim to the boot entry's
-    // `options` line. Empty for init-system builds; for an appliance
-    // (binary ENTRYPOINT) it carries ` init=<binary> [-- args]` so the
-    // kernel execs the binary as PID 1. Caller-built; see
-    // `super::appliance_init_cmdline`.
     extra_cmdline: &str,
-) -> Result<(), DiskBuildError> {
+) -> Result<(), CompileError> {
     let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
     let mut view = PartitionView::new(file, esp_start_bytes, esp_size_bytes);
     view.seek(SeekFrom::Start(0))?;
@@ -215,9 +312,8 @@ pub(super) fn populate_esp(
 
     let fs = FileSystem::new(view, FsOptions::new())?;
 
-    // The kernel command line is shared by both packaging paths: it's the
-    // `options` line of the classic loader entry, and the `.cmdline` section
-    // baked into the UKI.
+    // The kernel command line is shared by both packaging paths: the `options`
+    // line of the classic loader entry, and the `.cmdline` baked into the UKI.
     let cmdline = boot_cmdline(extra_cmdline);
 
     {
@@ -226,16 +322,16 @@ pub(super) fn populate_esp(
         let boot = efi.create_dir("BOOT")?;
         let fallback = architecture.uefi_fallback_filename();
 
-        match bootloader {
+        match bootloader_efi {
             // ── UKI (BOOTLOADER none): no bootloader. Wrap the kernel +
             //    initramfs + cmdline in a single systemd-stub `.efi` the
             //    firmware boots directly from the ESP fallback path. ──
             None => {
-                let uki = super::uki::build_uki(
-                    &kernel.vmlinuz,
+                let uki = crate::uki::build_uki(
+                    vmlinuz,
                     initrd.map(|(b, _)| b),
                     &cmdline,
-                    &kernel.release,
+                    kernel_release,
                 )?;
                 let mut bootx = boot.create_file(fallback)?;
                 bootx.write_all(&uki)?;
@@ -244,12 +340,12 @@ pub(super) fn populate_esp(
                 // self-contained.
             }
 
-            // ── Classic (BOOTLOADER systemd-boot/grub): install the
-            //    bootloader on the ESP; it loads a loose kernel + initrd via
-            //    a loader entry. ──
-            Some(artifact) => {
+            // ── Classic (BOOTLOADER systemd-boot/grub): install the bootloader
+            //    on the ESP; it loads a loose kernel + initrd via a loader
+            //    entry. ──
+            Some(efi_bytes) => {
                 let mut bootx = boot.create_file(fallback)?;
-                bootx.write_all(&artifact.bytes)?;
+                bootx.write_all(efi_bytes)?;
                 bootx.flush()?;
 
                 let loader_dir = root.create_dir("loader")?;
@@ -257,14 +353,13 @@ pub(super) fn populate_esp(
                 loader_conf.write_all(DEFAULT_LOADER_CONF.as_bytes())?;
                 loader_conf.flush()?;
 
-                let vmlinuz_name = kernel
-                    .vmlinuz
+                let vmlinuz_name = vmlinuz
                     .file_name()
                     .ok_or_else(|| io::Error::other("kernel vmlinuz path has no filename"))?
                     .to_string_lossy()
                     .into_owned();
 
-                let mut src = std::fs::File::open(&kernel.vmlinuz)?;
+                let mut src = std::fs::File::open(vmlinuz)?;
                 let mut dst = root.create_file(&vmlinuz_name)?;
                 std::io::copy(&mut src, &mut dst)?;
                 dst.flush()?;
@@ -281,9 +376,7 @@ pub(super) fn populate_esp(
                 let entries_dir = loader_dir.create_dir("entries")?;
                 let mut entry = entries_dir.create_file(LOADER_ENTRY_NAME)?;
                 let entry_body = format!(
-                    "title UMF\nversion {release}\nlinux /{vmlinuz}\n{initrd_line}options {cmdline}\n",
-                    release = kernel.release,
-                    vmlinuz = vmlinuz_name,
+                    "title UMF\nversion {kernel_release}\nlinux /{vmlinuz_name}\n{initrd_line}options {cmdline}\n",
                 );
                 entry.write_all(entry_body.as_bytes())?;
                 entry.flush()?;
@@ -295,34 +388,24 @@ pub(super) fn populate_esp(
 }
 
 /// The kernel command line shared by the classic loader entry and the UKI.
-/// `extra_cmdline` carries the ` init=<binary> [-- args]` fragment for a
-/// binary ENTRYPOINT (empty for init-system builds).
+/// `extra_cmdline` carries the ` init=<binary> [-- args]` fragment for a binary
+/// ENTRYPOINT (empty for init-system builds).
 fn boot_cmdline(extra_cmdline: &str) -> String {
     format!("root=/dev/vda2 rootfstype=squashfs ro console=ttyS0,115200n8{extra_cmdline}")
 }
 
-/// `loader/loader.conf` — pick the UMF entry by default with a short
-/// countdown. Every VM build emits exactly one boot entry (the kernel from
-/// FROM), so the always-with-entry form is the only variant we need.
-const DEFAULT_LOADER_CONF: &str = "\
-# loader.conf — installed by UMF builder.
-default umf
-timeout 3
-console-mode max
-";
-
 // ── ROOTFS partition write ──────────────────────────────────────────────────
 
-pub(super) fn write_rootfs_partition(
+pub(crate) fn write_rootfs_partition(
     disk_path: &Path,
     partition_start: u64,
     partition_size: u64,
-    staging: &BuildStaging,
-) -> Result<(), DiskBuildError> {
+    rootfs_dir: &Path,
+) -> Result<(), CompileError> {
     let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
     let mut view = PartitionView::new(file, partition_start, partition_size);
     view.seek(SeekFrom::Start(0))?;
-    let report = crate::filesystem::write_squashfs_from_staging(staging, &mut view)?;
+    let report = write_squashfs_from_dir(rootfs_dir, &mut view)?;
     info!(
         files = report.files,
         dirs = report.directories,
@@ -333,15 +416,15 @@ pub(super) fn write_rootfs_partition(
     Ok(())
 }
 
-// ── PartitionView (Read + Write + Seek over an ESP slice of the disk) ───────
+// ── PartitionView (Read + Write + Seek over a partition slice of the disk) ───
 
 /// A windowed view of a disk file restricted to one partition.
 ///
-/// Translates relative offsets into absolute file offsets so [`fatfs`] can
-/// format and populate the partition while seeing the partition's start as
-/// offset 0 and its length as the device size. The view owns the underlying
-/// `File`; once dropped, the file handle is closed.
-pub(crate) struct PartitionView {
+/// Translates relative offsets into absolute file offsets so [`fatfs`] and the
+/// squashfs writer can format/populate the partition while seeing its start as
+/// offset 0 and its length as the device size. Owns the underlying `File`.
+/// Public so callers (and tests) can read back a projected partition.
+pub struct PartitionView {
     file: File,
     start_bytes: u64,
     length_bytes: u64,
@@ -349,7 +432,9 @@ pub(crate) struct PartitionView {
 }
 
 impl PartitionView {
-    pub(crate) fn new(file: File, start_bytes: u64, length_bytes: u64) -> Self {
+    /// Wrap `file`, exposing the `length_bytes`-long window starting at
+    /// `start_bytes` as a device that begins at offset 0.
+    pub fn new(file: File, start_bytes: u64, length_bytes: u64) -> Self {
         Self {
             file,
             start_bytes,
@@ -447,7 +532,6 @@ mod tests {
 
         let raw = fs::read(&path).expect("read raw");
         assert_eq!(&raw[256..267], b"hello world");
-        // Bytes outside the view's window remain zero.
         assert!(raw[..256].iter().all(|&b| b == 0));
     }
 
@@ -468,5 +552,15 @@ mod tests {
         view.write_all(b"sixteen-bytes!!!").expect("write 16");
         let err = view.write(b"X").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+    }
+
+    #[test]
+    fn compute_disk_plan_rejects_undersized_disk() {
+        let err = compute_disk_plan(&DiskGeometry {
+            disk_size_bytes: 1024,
+            esp_size_bytes: 500 * 1024 * 1024,
+        })
+        .expect_err("must reject");
+        assert!(matches!(err, CompileError::DiskTooSmall { .. }));
     }
 }

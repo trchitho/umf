@@ -1,13 +1,12 @@
-//! UKI (Unified Kernel Image) assembly for `BOOTLOADER none` builds.
+//! UKI (Unified Kernel Image) assembly for `BOOTLOADER none` projections.
 //!
 //! With no bootloader, the firmware can't supply a kernel command line or
-//! initrd — so they must be embedded. A UKI wraps the kernel, the
-//! (optional) initramfs, and the cmdline into a single `systemd-stub`
-//! `.efi` the firmware boots directly from the ESP fallback path. UMF
-//! assembles it at build time with `ukify`, using ukify's default
-//! systemd-stub. This is the consuming-build half of Strategy X: the
-//! kernel artifact stays a plain `vmlinuz` and is wrapped here, where the
-//! cmdline (`root=`, `init=`) and initramfs are known.
+//! initrd — so they must be embedded. A UKI wraps the kernel, the (optional)
+//! initramfs, and the cmdline into a single `systemd-stub` `.efi` the firmware
+//! boots directly from the ESP fallback path. The projector assembles it with
+//! `ukify`, using ukify's default systemd-stub. This is the consuming half of
+//! Strategy X: the kernel artifact stays a plain `vmlinuz` and is wrapped here,
+//! where the cmdline (`root=`, `init=`) and initramfs are known.
 
 use std::path::Path;
 use std::process::Command;
@@ -15,13 +14,13 @@ use std::sync::OnceLock;
 
 use tempfile::TempDir;
 
-use crate::disk::DiskBuildError;
+use crate::error::CompileError;
 
 /// Whether `ukify` (systemd-ukify) is on `PATH`. Memoized. `BOOTLOADER none`
 /// requires it — there is no fallback, since a UKI is the only way to boot
 /// with no bootloader.
 #[must_use]
-pub(super) fn ukify_available() -> bool {
+pub fn ukify_available() -> bool {
     static AVAILABLE: OnceLock<bool> = OnceLock::new();
     *AVAILABLE.get_or_init(|| {
         Command::new("ukify")
@@ -33,20 +32,20 @@ pub(super) fn ukify_available() -> bool {
 }
 
 /// Assemble a UKI from `vmlinuz` + optional `initrd` bytes + `cmdline` via
-/// `ukify build`, returning the resulting `.efi` bytes. Uses ukify's
-/// default systemd-stub.
+/// `ukify build`, returning the resulting `.efi` bytes. Uses ukify's default
+/// systemd-stub.
 ///
 /// # Errors
-/// [`DiskBuildError::UkifyUnavailable`] when `ukify` isn't on `PATH`;
-/// [`DiskBuildError::UkifyFailed`] when the `ukify` invocation fails.
-pub(super) fn build_uki(
+/// [`CompileError::UkifyUnavailable`] when `ukify` isn't on `PATH`;
+/// [`CompileError::UkifyFailed`] when the `ukify` invocation fails.
+pub fn build_uki(
     vmlinuz: &Path,
     initrd: Option<&[u8]>,
     cmdline: &str,
     uname: &str,
-) -> Result<Vec<u8>, DiskBuildError> {
+) -> Result<Vec<u8>, CompileError> {
     if !ukify_available() {
-        return Err(DiskBuildError::UkifyUnavailable);
+        return Err(CompileError::UkifyUnavailable);
     }
 
     let tmp = TempDir::new()?;
@@ -58,9 +57,9 @@ pub(super) fn build_uki(
         .arg(vmlinuz)
         .arg("--cmdline")
         .arg(cmdline)
-        // Pass the kernel release explicitly (we know it from the kernel
-        // layout) so ukify doesn't scrape it out of the `vmlinuz` PE — which
-        // both avoids a redundant read and lets the build proceed when the
+        // Pass the kernel release explicitly (we know it from the boot-manifest
+        // labels) so ukify doesn't scrape it out of the `vmlinuz` PE — which
+        // both avoids a redundant read and lets the projection proceed when the
         // kernel image isn't introspectable.
         .arg("--uname")
         .arg(uname)
@@ -78,9 +77,9 @@ pub(super) fn build_uki(
 
     let output = cmd
         .output()
-        .map_err(|e| DiskBuildError::UkifyFailed(format!("spawning ukify: {e}")))?;
+        .map_err(|e| CompileError::UkifyFailed(format!("spawning ukify: {e}")))?;
     if !output.status.success() {
-        return Err(DiskBuildError::UkifyFailed(format!(
+        return Err(CompileError::UkifyFailed(format!(
             "ukify build failed (status={}): {}",
             output.status,
             String::from_utf8_lossy(&output.stderr).trim(),

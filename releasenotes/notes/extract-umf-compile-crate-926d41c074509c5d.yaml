@@ -1,0 +1,10 @@
+---
+other:
+  - |
+    Extracted the disk projector — GPT/ESP layout, FAT32 ESP population, UKI
+    assembly, and the SquashFS rootfs writer — out of ``umf-builder`` into a new
+    lean ``umf-compile`` crate (depends only on ``umf-core``; no parser, no
+    engine). ``umf-builder`` now delegates disk shaping to
+    ``umf_compile::project_disk``. Groundwork for the ``umf compile`` command
+    and the boreal deploy path, which will share the projector. No behaviour
+    change — bootable builds produce the same disk image.

@@ -3098,11 +3098,9 @@ dependencies = [
 name = "umf-builder"
 version = "1.1.0"
 dependencies = [
- "backhand",
  "bytes",
  "fatfs",
  "flate2",
- "gpt",
  "hex",
  "http",
  "oci-client",
@@ -3116,11 +3114,26 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "umf-compile",
  "umf-core",
  "umf-engine",
  "umf-oci",
  "umf-parser",
  "umf-vmm",
+ "walkdir",
+]
+
+[[package]]
+name = "umf-compile"
+version = "1.1.0"
+dependencies = [
+ "backhand",
+ "fatfs",
+ "gpt",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tracing",
+ "umf-core",
  "walkdir",
 ]
 
