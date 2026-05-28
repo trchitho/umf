@@ -15,9 +15,12 @@ umf-core            shared types, errors, AST, org.imagilux.umf.* label constant
  │                  OCI bundle prep, overlayfs lower/upper capture
  ├─ umf-vmm         VMM control layer: VmRuntime trait + QEMU (QMP) & Cloud Hypervisor
  │                  (REST) backends — pure control surface, no internal umf deps
- └─ umf-builder     AST → artifacts: L0 introspection, FROM resolution, container
-                    lowering (via umf-engine), micro-VM RUN + disk emission (via
-                    umf-vmm), nftables rules, secrets
+ ├─ umf-compile     disk projector: a type=bootable OCI image → a GPT/ESP/UKI/squashfs
+ │                  disk, all userspace (gpt/fatfs/backhand), driven by the boot
+ │                  manifest (depends on core + oci; no parser, no engine)
+ └─ umf-builder     AST → OCI images: L0 introspection, FROM resolution, container
+                    lowering (via umf-engine), bootable-image assembly + micro-VM RUN
+                    (via umf-vmm), nftables rules, secrets
 umf (src/)          CLI: clap parsing + per-subcommand dispatch + output renderers
 ```
 
@@ -26,26 +29,26 @@ Two deliberate choices keep the tree clean:
 - **The AST lives in `umf-core`, not `umf-parser`.** So `umf-builder`, `umf-oci`, and `umf-engine` carry no parser dependency, and `umf-builder` consumes an already-parsed AST handed to it by the CLI.
 - **`umf-vmm` has no internal UMF dependencies.** It's a pure VMM control surface — callers feed it a spec and drive the resulting handle through the `VmRuntime` trait. Both the build path (per-RUN micro-VMs) and the run path (booting a finished image) reuse it instead of scattering `qemu-system-*` invocations.
 
-## Two pipelines, one DSL
+## Build → image, compile → disk
 
-The target is inferred from the recipe — presence of `FIRMWARE` is the switch — and `umf-builder` lowers the AST down one of two paths.
+The build shape is inferred from the recipe — whether `FROM` resolves to a `type=kernel` artifact is the switch — and `umf-builder` lowers the AST to a **plain OCI image** either way. A bootable image is projected to a disk afterward by `umf-compile`.
 
-**Container target** (no `FIRMWARE`): `FROM <image>` / `scratch` supplies the starting filesystem; RUN / ADD / ENV / … stack user-space layers on top. Everything runs in-process through `umf-engine`.
+**Container build** (`FROM` a base image / `scratch`): the starting filesystem plus RUN / ADD / ENV / … stacked as user-space layers, all in-process through `umf-engine`.
 
-**Bootable target** (`FIRMWARE` present — `none` = bare metal, `uefi` = VM): the boot-driven build order applies —
+**Bootable build** (`FROM` a `type=kernel` artifact): the boot-driven build order assembles the rootfs, plus an `org.imagilux.umf.*` boot manifest describing it —
 
 ```text
-L0  FIRMWARE + BOOTLOADER     GPT/ESP boot partition (UEFI-only)
-L1  ROOTFS                    distro base userland on the root partition
-L2  kernel install from FROM  FROM resolves to a kernel artifact; its
-                              boot/vmlinuz-* + lib/modules/* land on L1
+L1  ROOTFS                    distro base userland
+L2  kernel install from FROM  FROM's boot/vmlinuz-* + lib/modules/* land on L1
 L3  initramfs (implicit)      generated when ENTRYPOINT is systemd/openrc;
                               skipped for a binary-path ENTRYPOINT (init=, appliance)
 L4+ RUN / ADD / ENV / …       user-space; RUN runs in a micro-VM booted from
                               the current layer state
 ```
 
-Each filesystem-modifying directive becomes one content-addressed layer; re-builds reuse layers whose input hash (directive text + input context) is unchanged — Docker-equivalent caching semantics.
+The result carries `type=bootable`: runnable as a container, pushable like any image, and a valid `FROM` to extend. **No disk yet** — `umf-compile` reads the boot manifest, materializes the rootfs, and shapes the GPT/ESP boot partition (the L0 step, deferred to compile time) — a classic bootloader entry or a UKI, plus the squashfs root — writing a local block (never an OCI artifact). `umf run` runs this projection automatically before booting.
+
+Each filesystem-modifying directive becomes one content-addressed layer; re-builds reuse layers whose input hash (directive text + input context) is unchanged — Docker-equivalent caching semantics. Compiled blocks are likewise content-addressed (image digest + geometry), so a repeat compile / run is a cache hit.
 
 ## The container engine (in-process)
 
@@ -64,7 +67,7 @@ Each filesystem-modifying directive becomes one content-addressed layer; re-buil
 - **QEMU** — `qemu-system-<arch>`, controlled post-spawn over [QMP](https://qemu.readthedocs.io/en/latest/interop/qmp-intro.html) via the typed `qapi` crate (boot-ready detection, status queries, graceful shutdown).
 - **Cloud Hypervisor** — controlled over its OpenAPI REST socket via the generated `cloud-hypervisor-client`. Rust-native, faster boot; needs an explicit firmware path.
 
-`umf run --vmm=qemu|ch --disk <img>` boots a built disk image; the same crate backs the builder's per-RUN micro-VMs for VM-target RUN steps.
+`umf run` boots a bootable image by auto-compiling it to a disk (via `umf-compile`) and handing that to a backend — or `--disk <img>` boots a raw disk directly; the same crate backs the builder's per-RUN micro-VMs for bootable-build RUN steps.
 
 ## OCI everywhere
 

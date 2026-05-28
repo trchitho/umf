@@ -1,6 +1,6 @@
 //! FROM kernel resolver.
 //!
-//! In VM builds (FIRMWARE present), `FROM <ref>` references the kernel
+//! In bootable builds, `FROM <ref>` references the kernel
 //! artifact. Resolution mirrors [`crate::resolver::resolve_rootfs`] — same
 //! OCI pull pipeline, same on-disk layout cache. The difference is a label
 //! introspection step that rejects anything not marked

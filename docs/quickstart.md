@@ -31,7 +31,7 @@ Pass a recipe — or a directory holding a `Containerfile`/`Dockerfile` — to s
 
 ## Build a container
 
-Write a recipe — UMF reuses Dockerfile-familiar syntax. No `FIRMWARE` directive means this is a [container target](compatibility.md#container):
+Write a recipe — UMF reuses Dockerfile-familiar syntax. A `FROM` that resolves to a base image (or `scratch`) — not a kernel — makes this a [container target](compatibility.md#container):
 
 ```dockerfile
 # Containerfile
@@ -79,16 +79,23 @@ umf pull debian:bookworm                                  # pre-warm a FROM base
 
 Credentials resolve in order: `--username` + `--password-stdin`, then `UMF_REGISTRY_USERNAME` / `UMF_REGISTRY_PASSWORD`, then `~/.docker/config.json`. Add `--insecure-registry` for a plain-HTTP local `registry:2`.
 
-## Build a VM
+## Build a bootable image
 
-Add `FIRMWARE` and point `FROM` at a kernel artifact to switch to the [VM target](compatibility.md#vm). The VM target emits a sparse raw disk image:
+Point `FROM` at a kernel artifact (and pick a `BOOTLOADER`) to switch to the [bootable target](compatibility.md#bootable). `build` still emits a **plain OCI image** — bootable is just additive metadata (an embedded kernel + a boot manifest). The bootable *disk* is a projection, produced on demand:
 
 ```bash
-umf build . --disk-out ./disk.raw                 # sparse raw disk image
-umf run --vmm=qemu --disk ./disk.raw -p 8080:80   # boot it under QEMU
+umf build --tag local/appliance:1.0 .            # → OCI image (type=bootable), pushable like any image
+umf run local/appliance:1.0                       # auto-compile to a disk + boot under QEMU (auto-OVMF)
 ```
 
-Booting goes through `umf-vmm` — QEMU via QMP, or Cloud Hypervisor with `--vmm=ch`. See [Examples](examples.md) for composing the kernel + rootfs + bootloader artifacts a VM build consumes.
+`umf run` compiles the image to a disk on first use (cached) and boots it through `umf-vmm` — QEMU via QMP, or Cloud Hypervisor with `--vmm=ch`. To get the disk as a file instead of booting it:
+
+```bash
+umf compile local/appliance:1.0 -o ./disk.raw    # project to a sparse raw disk
+umf save local/appliance:1.0 --type=block -o ./disk.raw   # or extract one already compiled
+```
+
+See [Examples](examples.md) for composing the kernel + rootfs + bootloader artifacts a bootable build consumes.
 
 ## Next steps
 

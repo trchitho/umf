@@ -94,8 +94,9 @@ pub(crate) struct BuildArgs<'a> {
     pub(crate) metrics_output: Option<&'a Path>,
 }
 
-/// Parse the source, run host preflight, then dispatch to the VM or
-/// container build path based on `FIRMWARE` presence.
+/// Parse the source, run host preflight, then dispatch to the bootable or
+/// container build path (a `BOOTLOADER` directive marks a bootable recipe;
+/// see `is_vm_build`).
 pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
     // Resolve the recipe: explicit -f/--file, an explicit recipe file,
     // or Containerfile/Dockerfile discovery inside a directory (default

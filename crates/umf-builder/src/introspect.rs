@@ -241,9 +241,9 @@ mod tests {
         assert_eq!(p.source, L0Source::Label);
         assert!(p.manifest_digest.is_empty());
         assert!(p.labels.is_empty());
-        // Container intent (FIRMWARE absent): `FROM scratch` is valid.
+        // Container build: `FROM scratch` is valid.
         assert!(p.kind.is_valid_from(false));
-        // VM intent (FIRMWARE present): `FROM scratch` is rejected.
+        // Bootable build: `FROM scratch` is rejected (no kernel source).
         assert!(!p.kind.is_valid_from(true));
     }
 
@@ -323,9 +323,9 @@ mod tests {
         let profile = introspect(&layout, &r).expect("introspect");
         assert_eq!(profile.kind, L0Kind::Payload(Payload::Kernel));
         assert!(profile.kind.is_payload());
-        // FIRMWARE present → kernel artifact is the valid FROM.
+        // Bootable build → kernel artifact is the valid FROM.
         assert!(profile.kind.is_valid_from(true));
-        // FIRMWARE absent → kernel artifact is not usable as a base.
+        // Container build → kernel artifact is not usable as a base.
         assert!(!profile.kind.is_valid_from(false));
     }
 

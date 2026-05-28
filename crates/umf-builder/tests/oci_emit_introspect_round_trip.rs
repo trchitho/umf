@@ -104,7 +104,7 @@ fn payload_umf_type_is_round_tripped_and_flagged_invalid_as_from() {
 
     let profile = introspect(&layout, "example.invalid/kernel:1").expect("introspect");
     assert!(profile.kind.is_payload());
-    // Kernel payload is a valid FROM only under VM intent (FIRMWARE present).
+    // Kernel payload is a valid FROM only for a bootable build.
     assert!(profile.kind.is_valid_from(true));
     assert!(!profile.kind.is_valid_from(false));
 }

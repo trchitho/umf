@@ -42,38 +42,56 @@ umf parse --format json . | jq '.directives[].kind'
 
 `umf build [OPTIONS] [-f <PATH>] [PATH]`
 
-Build a recipe. The target is **inferred**: `FIRMWARE` present → VM target (sparse disk image); absent → container target (OCI image).
-
-Container target:
+Build a recipe into a **plain, layered OCI image** — container and bootable alike. The shape is **inferred** from `FROM`: a kernel artifact → a bootable image (`org.imagilux.umf.type=bootable`); a base image or `scratch` → a container. `build` never emits a disk — a bootable image is projected to one later by [`umf compile`](#umf-compile).
 
 | Flag | Purpose |
 |------|---------|
 | `-f` / `--file <PATH>` | Recipe of any name, anywhere — bypasses `Containerfile`/`Dockerfile` discovery; the positional then names the context dir. See [Recipe input](#recipe-input). |
-| `--tag <REF>` | Reference the image is registered under. Required for container builds. |
-| `--push` | Push to the registry implied by `--tag` after building. |
+| `--tag <REF>` | Reference the image is registered under. **Required** — container and bootable both emit an OCI image. |
+| `--push` | Push to the registry implied by `--tag` after building. Works for bootable images too — they are ordinary OCI. |
 | `--insecure-registry` | Allow plain-HTTP push (local `registry:2`). |
 | `--username <NAME>` / `--password-stdin` | Registry credentials (else env vars → `~/.docker/config.json`). |
-| `--secret id=<id>,src=<path>` *or* `id=<id>,env=<NAME>` | BuildKit-style build secret, bind-mounted at `/run/secrets/<id>` for RUN steps that opt in via `RUN --mount=type=secret`. Never enters a layer. Repeatable. |
-| `--platform <os/arch>` | VM-target preflight today (`qemu-system-<arch>` detection); cross-arch container builds are a follow-up. |
+| `--secret id=<id>,src=<path>` *or* `id=<id>,env=<NAME>` | BuildKit-style build secret, bind-mounted at `/run/secrets/<id>` for RUN steps that opt in via `RUN --mount=type=secret`. Never enters a layer. Repeatable. (Container builds.) |
+| `--platform <os/arch>` | Bootable-target preflight today (`qemu-system-<arch>` detection); cross-arch container builds are a follow-up. |
 | `--metrics <text\|json\|none>` / `--metrics-output <PATH>` | Per-build summary — timings, layer count, total bytes. `text` to stderr (default), `json` for CI. |
 
-VM target:
+Bootable builds resolve their rootfs through these (optional — registry + cache otherwise):
 
 | Flag | Purpose |
 |------|---------|
-| `--disk-out <PATH>` | Output path for the sparse raw disk image. Required for VM builds. |
-| `--disk-size <BYTES>` | Total disk size. Default 512 MiB. |
-| `--esp-size <BYTES>` | EFI System Partition size. Default 500 MiB. |
-| `--bootloader-ref <REF>` / `--bootloader-path <PATH>` | Bootloader artifact to pull, or an explicit `systemd-bootx64.efi`. |
-| `--rootfs-ref <REF>` / `--rootfs-tarball <PATH>` | Rootfs artifact to pull, or an explicit tarball (air-gapped / tests). |
+| `--rootfs-ref <REF>` / `--rootfs-tarball <PATH>` | Rootfs artifact to pull, or an explicit tarball (air-gapped / tests). The kernel comes from `FROM`. |
 | `--staging-keep <PATH>` | Persist the unpacked staging tree after the build (debugging). |
+
+> Disk geometry (`--disk-size`, `--esp-size`) and bootloader selection are **projection** concerns — they live on [`umf compile`](#umf-compile), not `build`.
 
 ```bash
 umf build --tag local/app:1.0 .
 umf build --tag reg.example.com/app:1.0 --push .
 umf build --secret id=signkey,src=./key.pem --tag local/app:1.0 .
 umf build -f recipes/web.umf --tag local/app:1.0 .   # explicit recipe of any name + context dir
-umf build . --disk-out ./disk.raw --disk-size $((4 * 1024 * 1024 * 1024))
+umf build --tag local/appliance:1.0 .                # bootable (FROM a kernel) → type=bootable OCI image
+```
+
+## Compiling
+
+### `umf compile`
+
+`umf compile [OPTIONS] <REFERENCE>`
+
+Project a bootable-OS image (`type=bootable`) into a bootable **disk**. `build` produces the relocatable object (the OCI image); `compile` links it into a target-specific executable (the disk) — reading the image's boot manifest (`org.imagilux.umf.*` labels) to lay down GPT + ESP, a classic bootloader entry or a UKI, and the squashfs rootfs. The image is the only input — no recipe, no second resolution — and must already be in the layout (`umf build` or `umf pull` it first).
+
+The disk is **local-only**: never an OCI artifact, never pushed.
+
+| Flag | Purpose |
+|------|---------|
+| `-o, --output <PATH>` | Write the raw disk here. Omit to write a content-addressed sidecar in the layout's block cache (a repeat compile is then a cache hit). |
+| `--disk-size <BYTES>` | Total disk image size. Default 2 GiB (sparse). |
+| `--esp-size <BYTES>` | EFI System Partition size. Default 500 MiB (per spec). |
+| `--bootloader-path <PATH>` | Explicit `systemd-bootx64.efi` to install on the ESP, overriding the host probe. Ignored for UKI (`BOOTLOADER none`). |
+
+```bash
+umf compile local/appliance:1.0 -o ./disk.raw   # raw disk to a file
+umf compile local/appliance:1.0                  # into the block cache (for `umf run`)
 ```
 
 ## Running
@@ -82,7 +100,7 @@ umf build . --disk-out ./disk.raw --disk-size $((4 * 1024 * 1024 * 1024))
 
 `umf run [OPTIONS] <REFERENCE> [CMD]...`
 
-Run a previously-built image. The target type is detected from the `org.imagilux.umf.type` label. Container artifacts run via the linked-in `libcontainer` runtime. Bootable artifacts boot through `umf-vmm` against a disk image (transitional flags below) — the same path serves every bootable shape (classic or UKI, init-system or single-binary PID 1). Bare-metal artifacts (`FIRMWARE none`) are written to hardware rather than run here.
+Run a previously-built image. The target type is detected from the `org.imagilux.umf.type` label. Container images run via the linked-in `libcontainer` runtime. A **bootable image** (`type=bootable`) is auto-compiled to a disk (cached) and booted through `umf-vmm` — no `--disk` needed, with OVMF auto-discovered; the same path serves every bootable shape (classic or UKI, init-system or single-binary PID 1). A raw disk can still be booted directly with `--vmm` + `--disk`.
 
 Container:
 
@@ -95,13 +113,13 @@ Container:
 | `--keep-bundle` | Keep the prepared OCI bundle for inspection; path printed on exit. |
 | `--insecure-registry` / `--username` / `--password-stdin` | Pull-on-miss TLS / credentials. |
 
-VM (transitional — boot a sparse disk until VM artifacts land in the layout):
+Bootable / VM:
 
 | Flag | Purpose |
 |------|---------|
-| `--vmm <qemu\|ch>` | Backend: `qemu` (universal, mature) or `ch` (Cloud Hypervisor — Rust-native, faster boot, needs `--firmware`). |
-| `--disk <PATH>` | Sparse raw disk image to boot. |
-| `--firmware <PATH>` | OVMF / EDK II firmware override (required for `ch`). |
+| `--vmm <qemu\|ch>` | Backend: `qemu` (default; universal, mature) or `ch` (Cloud Hypervisor — Rust-native, faster boot, needs `--firmware`). |
+| `--disk <PATH>` | Boot a raw disk directly (skips auto-compile). |
+| `--firmware <PATH>` | OVMF / EDK II firmware override (required for `ch`; auto-discovered for `qemu` otherwise). |
 | `--memory <MIB>` / `--cpus <N>` | Guest RAM (default 1024) / vCPUs (default 2). |
 | `-p, --port-forward <HOST:GUEST[/udp]>` | User-mode networking port forward. Repeatable. |
 | `--graphic` | Graphical window instead of the default headless serial console. |
@@ -109,7 +127,8 @@ VM (transitional — boot a sparse disk until VM artifacts land in the layout):
 ```bash
 umf run local/app:1.0
 umf run -i local/app:1.0 /bin/sh
-umf run --vmm=qemu --disk ./disk.raw -p 8080:80 --memory 2048
+umf run local/appliance:1.0 -p 8080:80 --memory 2048   # bootable: auto-compile + boot
+umf run --vmm=qemu --disk ./disk.raw                    # boot a raw disk directly
 ```
 
 ## Image & layout management
@@ -118,7 +137,7 @@ umf run --vmm=qemu --disk ./disk.raw -p 8080:80 --memory 2048
 
 `umf images [--list] [--remove <REF>...] [--prune] [--format table|json]`
 
-Manage the on-disk layout. With no flag (or `--list`) it lists cached refs (REF / TYPE / SIZE / DIGEST). `--remove` drops refs (blobs untouched unless `--prune` is also passed); `--prune` GCs blobs unreachable from any surviving manifest. (This replaces the old `rmi` subcommand — every `images` action operates on the same layout.)
+Manage the on-disk layout. With no flag (or `--list`) it lists cached refs (REF / TYPE / SIZE / DIGEST). `--remove` drops refs (blobs untouched unless `--prune` is also passed); `--prune` GCs everything unreachable from a surviving manifest — blobs, the erofs lower-layer cache, and the bootable **block cache** (a compiled disk whose source image is gone). (This replaces the old `rmi` subcommand — every `images` action operates on the same layout.)
 
 ```bash
 umf images
@@ -145,9 +164,12 @@ umf push reg.example.com/app:1.0
 
 Round-trips with `skopeo copy oci-archive:` and `docker save` / `load`. Use `-` for stdout/stdin. The backbone of air-gapped transport (see [Examples → Air-gapped operation](examples.md#air-gapped-operation)). Without `--overwrite`, `load` errors fast on a colliding ref and leaves the layout untouched.
 
+`umf save --type=block <REF> -o <PATH>` exports a different artifact: the **compiled disk** of a bootable image, extracted from the block cache as a raw, `dd`-able image (the image must have been `umf compile`d or `umf run` first — `save` extracts, it doesn't project). Default `--type=oci-archive` is the tarball form above. A block has no OCI reference, so it is never pushed — `save --type=block` is the only way off the machine.
+
 ```bash
 umf save -o ./bundle.tar debian:bookworm local/app:1.0
 umf load -i ./bundle.tar --overwrite
+umf save --type=block local/appliance:1.0 -o ./disk.raw   # extract the compiled disk
 ```
 
 ## Introspection & operations

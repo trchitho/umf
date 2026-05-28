@@ -1,10 +1,10 @@
 //! L0 (FROM) artifact kinds and the target shape they imply.
 //!
 //! "L0" is the image at the bottom of the FROM chain — the image a build
-//! starts from. Its shape, together with the build's companion directives
-//! (most importantly `FIRMWARE`), determines the legal directive set, the RUN
+//! starts from. Its shape determines the legal directive set, the RUN
 //! execution backend, and the semantic role of FROM itself: a base image for
-//! container builds, or a kernel artifact for bootable builds.
+//! container builds, or a kernel artifact for bootable builds (a build is
+//! bootable precisely when its FROM resolves to a `type=kernel` artifact).
 //!
 //! This module is **pure types** — no IO. The matching IO path lives in
 //! `umf_builder::introspect`, which reads a manifest's config blob and maps
@@ -51,10 +51,10 @@ pub enum L0Kind {
 
     /// A component payload — kernel / rootfs / bootloader / firmware.
     ///
-    /// Only [`Payload::Kernel`] is a valid `FROM`, and only when the build's
-    /// companion directives indicate VM intent (presence of `FIRMWARE`). The
-    /// other payloads (rootfs, bootloader, firmware) are consumed by their
-    /// respective directives, not used as starting points.
+    /// Only [`Payload::Kernel`] is a valid `FROM` — and using it as the base is
+    /// exactly what makes a build bootable. The other payloads (rootfs,
+    /// bootloader, firmware) are consumed by their respective directives, not
+    /// used as starting points.
     Payload(Payload),
 
     /// Label present but value unrecognised.
@@ -67,7 +67,7 @@ pub enum L0Kind {
 /// The kind of component payload a non-startable L0 represents.
 ///
 /// Each variant corresponds to a downstream consumer:
-/// - [`Self::Kernel`] is consumed by `FROM` in VM builds (FIRMWARE present).
+/// - [`Self::Kernel`] is consumed by `FROM` in bootable builds.
 /// - [`Self::Rootfs`] is consumed by the `ROOTFS` directive.
 /// - [`Self::Bootloader`] is consumed by the `BOOTLOADER` directive.
 /// - [`Self::Firmware`] is reserved for future use (the builder currently ships
@@ -128,8 +128,8 @@ impl L0Kind {
 
     /// `true` if this kind is a kernel artifact (`org.imagilux.umf.type=kernel`).
     ///
-    /// Kernel artifacts are the one payload kind valid as `FROM`, but only
-    /// for bootable builds (FIRMWARE present).
+    /// Kernel artifacts are the one payload kind valid as `FROM`; using one as
+    /// the base is what makes a build bootable.
     pub fn is_kernel(&self) -> bool {
         matches!(self, Self::Payload(Payload::Kernel))
     }

@@ -10,7 +10,7 @@ The workflows below follow that progression: build the components, then assemble
 
 ### Building a base kernel
 
-A kernel is the output of an ordinary container build that writes the compiled `vmlinuz` and modules to its filesystem and labels itself as a kernel artifact. There is no special build mode — the build runs on a container runtime, same as any container build. Downstream VM builds consume the result via `FROM`, the same way they would any other OCI image.
+A kernel is the output of an ordinary container build that writes the compiled `vmlinuz` and modules to its filesystem and labels itself as a kernel artifact. There is no special build mode — the build runs on a container runtime, same as any container build. Downstream bootable builds consume the result via `FROM`, the same way they would any other OCI image.
 
 The standard shape sits on top of a published `kernel-build-env` that supplies the toolchain:
 
@@ -27,7 +27,7 @@ LABEL org.imagilux.umf.kernel.config=default
 
 `FROM imagilux/kernel-build-env:1.0` is a container-shaped UMF artifact carrying gcc/make and the kernel's required libs — a normal OCI image, resolved through the same `registry → cache → source` chain as everything else. `ADD ./config/default /.config` drops the kernel `.config` at the build's source-tree root for the script to pick up. `RUN /usr/local/bin/build-linux 7.0` fetches sources at the requested release, compiles, and writes `boot/vmlinuz-7.0` plus `lib/modules/7.0/` into the image.
 
-The `org.imagilux.umf.type=kernel` label is what makes the result a kernel artifact — downstream VM builds use it to validate `FROM` (see [L0 Introspection](specification.md#l0-introspection)).
+The `org.imagilux.umf.type=kernel` label is what makes the result a kernel artifact — downstream bootable builds use it to validate `FROM` (see [L0 Introspection](specification.md#l0-introspection)).
 
 Operators who don't want to trust a pre-published build env can `FROM scratch` instead and inline every step (toolchain ADD, source fetch, compile, install) — the build is still an ordinary container build, just longer. Both shapes produce the same kernel artifact.
 
@@ -37,7 +37,7 @@ Build and publish:
 umf build -t registry.example.com/kernels/linux:7.0 --push .
 ```
 
-Downstream VM builds reference the result via `FROM registry.example.com/kernels/linux:7.0`.
+Downstream bootable builds reference the result via `FROM registry.example.com/kernels/linux:7.0`.
 
 ### Building a kernel-build-env
 
@@ -119,7 +119,7 @@ LABEL org.imagilux.umf.bootloader.flavor=grub
 LABEL org.imagilux.umf.bootloader.version=2.12
 ```
 
-This is a container build that writes GRUB binaries and config into its filesystem, then labels itself a bootloader artifact. Downstream VM builds reference it via `BOOTLOADER <ref>` — the `BOOTLOADER` directive in *those* builds installs the binaries into the L0 boot partition.
+This is a container build that writes GRUB binaries and config into its filesystem, then labels itself a bootloader artifact. Downstream bootable builds reference it via `BOOTLOADER <ref>` — the `BOOTLOADER` directive in *those* builds records the bootloader in the boot manifest, and `umf compile` installs the binaries into the L0 boot partition when projecting the disk.
 
 The choice of `ROOTFS debian:bookworm` here isn't preferential — it just happens to ship `grub-mkconfig`. The same build with `ROOTFS fedora:42 / RUN dnf install -y grub2 / grub2-mkconfig` would publish an equally-valid GRUB artifact. UMF doesn't favour any distro; every ROOTFS value is just a slug the resolver looks up.
 
@@ -127,13 +127,12 @@ The choice of `ROOTFS debian:bookworm` here isn't preferential — it just happe
 
 ## Composing artifacts
 
-### Full VM image from custom components
+### Full bootable image from custom components
 
-Once your kernel and rootfs are published, a downstream VM build composes them by reference. `FROM` and `ROOTFS` resolution both hit the registry — no source rebuild, no upstream pull.
+Once your kernel and rootfs are published, a downstream bootable build composes them by reference. `FROM` and `ROOTFS` resolution both hit the registry — no source rebuild, no upstream pull.
 
 ```dockerfile
 FROM registry.example.com/kernels/linux:7.0
-FIRMWARE uefi
 BOOTLOADER systemd-boot
 ROOTFS myorg-base:1.0
 ENTRYPOINT systemd
@@ -151,7 +150,7 @@ HOSTNAME webserver
 TIMEZONE Europe/Paris
 ```
 
-`FROM` + `FIRMWARE uefi` is what marks this as a VM build: FROM resolves to a kernel artifact and the boot chain (BOOTLOADER, ROOTFS) is unlocked. `ENTRYPOINT systemd` selects the init system; the builder generates the appropriate initramfs implicitly at L3 — no separate INITRD directive. This is the payoff of OCI-native distribution: the heavy artifacts (kernel, rootfs) are built once per release and pulled by every downstream build.
+`FROM` resolving to a kernel artifact is what marks this as a **bootable** build: the boot chain (BOOTLOADER, ROOTFS) is unlocked. `ENTRYPOINT systemd` selects the init system; the builder generates the initramfs implicitly at L3 — no separate INITRD directive. `umf build` emits a plain OCI image (`type=bootable`); `umf compile` / `umf run` projects it to a disk later. This is the payoff of OCI-native distribution: the heavy artifacts (kernel, rootfs) are built once per release and pulled by every downstream build, and the bootable image is itself just another pushable OCI image.
 
 ---
 
@@ -161,11 +160,10 @@ The same component artifacts compose into different targets by varying the boot 
 
 ### Appliance — single binary as PID 1 (UKI)
 
-A binary-path ENTRYPOINT runs the executable directly as PID 1 via the kernel's `init=` — no init system, no initramfs. `BOOTLOADER none` makes it a UKI: UMF wraps the kernel + command line in a `systemd-stub` `.efi` the firmware boots directly. `FIRMWARE uefi` targets a VM here; use `FIRMWARE none` for bare metal. `FROM` still references the kernel artifact.
+A binary-path ENTRYPOINT runs the executable directly as PID 1 via the kernel's `init=` — no init system, no initramfs. `BOOTLOADER none` makes it a UKI: UMF wraps the kernel + command line in a `systemd-stub` `.efi` the firmware boots directly (assembled at compile time). `FROM` still references the kernel artifact; the same image boots as a VM (`umf run`, OVMF auto-supplied) or on bare metal (write the compiled disk to hardware).
 
 ```dockerfile
 FROM registry.example.com/kernels/linux:7.0
-FIRMWARE uefi          # VM (use `none` for bare metal)
 BOOTLOADER none        # UKI — no separate bootloader
 ROOTFS none
 ENTRYPOINT /myapp      # runs as PID 1 via init=/myapp
@@ -175,7 +173,7 @@ ADD myapp /myapp
 
 ### Container (degenerate case)
 
-Drop the boot chain entirely — no firmware, no bootloader. The result is an ordinary OCI container image; either supply an explicit ENTRYPOINT path or set `ENTRYPOINT none` to let the runtime provide PID 1.
+Drop the boot chain entirely — `FROM` a base image (or `scratch`), no BOOTLOADER. The result is an ordinary OCI container image; either supply an explicit ENTRYPOINT path or set `ENTRYPOINT none` to let the runtime provide PID 1.
 
 ```dockerfile
 FROM scratch
