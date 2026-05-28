@@ -101,8 +101,22 @@ fn apply_tar<R: Read>(source: R, target: &Path) -> io::Result<()> {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
         match classify(&path) {
-            Whiteout::Opaque(dir) => clear_dir(&safe_join(target, &dir)?)?,
-            Whiteout::Remove(victim) => remove_path(&safe_join(target, &victim)?)?,
+            Whiteout::Opaque(dir) => {
+                // `false`: the dir itself must be real — `clear_dir` reads
+                // through a final symlink, so a symlinked opaque target is
+                // skipped rather than followed out of `target`.
+                if let Some(p) = safe_descend(target, &dir, false)? {
+                    clear_dir(&p)?;
+                }
+            }
+            Whiteout::Remove(victim) => {
+                // `true`: the victim itself may be a symlink (a whiteout that
+                // replaces a symlink entry) — `remove_path` unlinks it directly
+                // without following it.
+                if let Some(p) = safe_descend(target, &victim, true)? {
+                    remove_path(&p)?;
+                }
+            }
             Whiteout::None => {
                 // `unpack_in` returns false when it refuses an unsafe path
                 // (absolute / traversal); we let it skip those silently.
@@ -137,15 +151,23 @@ fn classify(path: &Path) -> Whiteout {
     }
 }
 
-/// Join `rel` onto `base`, rejecting any component that could escape `base`
-/// (`..`, absolute prefixes, Windows prefixes). Whiteout targets come from
-/// untrusted image layers, so this guards the manual deletes that bypass tar's
-/// own `unpack_in` traversal checks.
-fn safe_join(base: &Path, rel: &Path) -> io::Result<PathBuf> {
-    let mut out = base.to_path_buf();
+/// Resolve a whiteout target *inside* `base`, refusing to traverse symlinks.
+///
+/// Whiteout deletes (`clear_dir` / `remove_path`) bypass tar's `unpack_in`
+/// traversal guard, so this is the containment boundary. It rejects
+/// `..`/absolute components, then walks the path component by component: if an
+/// **intermediate** component is a symlink (a layer can plant `evil -> /host`,
+/// and the OS would otherwise follow it during the delete), or a component
+/// doesn't exist, it returns `None` — the delete is skipped rather than allowed
+/// to escape `base`. `allow_final_symlink` lets the *last* component be a
+/// symlink: a `.wh.<name>` removing a symlink entry unlinks it directly without
+/// traversal, whereas an opaque-dir clear reads *through* a final symlink and so
+/// passes `false`.
+fn safe_descend(base: &Path, rel: &Path, allow_final_symlink: bool) -> io::Result<Option<PathBuf>> {
+    let mut normals = Vec::new();
     for comp in rel.components() {
         match comp {
-            Component::Normal(c) => out.push(c),
+            Component::Normal(c) => normals.push(c),
             Component::CurDir => {}
             other => {
                 return Err(io::Error::new(
@@ -155,7 +177,21 @@ fn safe_join(base: &Path, rel: &Path) -> io::Result<PathBuf> {
             }
         }
     }
-    Ok(out)
+    let mut cur = base.to_path_buf();
+    for (i, c) in normals.iter().enumerate() {
+        cur.push(c);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let is_final = i + 1 == normals.len();
+                return Ok((is_final && allow_final_symlink).then_some(cur));
+            }
+            Ok(_) => {}
+            // Nothing below an absent component to delete.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(cur))
 }
 
 /// Remove every entry inside `dir` (opaque-directory semantics). No-op when the
@@ -294,19 +330,93 @@ mod tests {
     }
 
     #[test]
-    fn safe_join_rejects_traversal() {
-        // The whiteout delete path bypasses tar's own `unpack_in` guard, so
-        // `safe_join` is the boundary: `..` and absolute paths must be refused.
-        // (A real malicious image carries such paths in raw tar headers; the
-        // safe `tar::Builder` won't even create them, so we test the guard
-        // directly.)
-        let base = Path::new("/tmp/umf-root");
-        assert!(safe_join(base, Path::new("../escape")).is_err());
-        assert!(safe_join(base, Path::new("a/../../escape")).is_err());
-        assert!(safe_join(base, Path::new("/etc/passwd")).is_err());
+    fn safe_descend_rejects_traversal_and_symlinks() {
+        let base = tempfile::tempdir().unwrap();
+        // `..` / absolute components are refused outright.
+        assert!(safe_descend(base.path(), Path::new("../escape"), false).is_err());
+        assert!(safe_descend(base.path(), Path::new("a/../../escape"), false).is_err());
+        assert!(safe_descend(base.path(), Path::new("/etc/passwd"), false).is_err());
+
+        // A clean, existing relative path resolves.
+        fs::create_dir_all(base.path().join("a")).unwrap();
+        fs::write(base.path().join("a/b"), b"x").unwrap();
         assert_eq!(
-            safe_join(base, Path::new("a/b")).expect("clean relative join"),
-            base.join("a").join("b"),
+            safe_descend(base.path(), Path::new("a/b"), true).unwrap(),
+            Some(base.path().join("a").join("b")),
+        );
+
+        // An absent path → None (nothing to delete).
+        assert_eq!(
+            safe_descend(base.path(), Path::new("a/missing"), true).unwrap(),
+            None
+        );
+
+        // An intermediate symlink → None (refuse to traverse it).
+        std::os::unix::fs::symlink("/tmp", base.path().join("link")).unwrap();
+        assert_eq!(
+            safe_descend(base.path(), Path::new("link/x"), true).unwrap(),
+            None
+        );
+        // A final symlink is allowed only when the caller will unlink it directly.
+        assert_eq!(
+            safe_descend(base.path(), Path::new("link"), true).unwrap(),
+            Some(base.path().join("link")),
+        );
+        assert_eq!(
+            safe_descend(base.path(), Path::new("link"), false).unwrap(),
+            None
+        );
+    }
+
+    /// Build a malicious layer: a symlink `evil -> <link_target>` followed by an
+    /// opaque marker under `evil/` (so `clear_dir` follows the symlink) — plus
+    /// a `.wh.<victim>` under `evil/` (so `remove_path` follows it).
+    fn symlink_whiteout_layer(link_target: &Path) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut out);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "evil", link_target).unwrap();
+
+            for marker in [".wh..wh..opq", ".wh.victim"] {
+                let mut m = tar::Header::new_gnu();
+                m.set_entry_type(tar::EntryType::Regular);
+                m.set_size(0);
+                m.set_mode(0o644);
+                m.set_cksum();
+                b.append_data(&mut m, format!("evil/{marker}"), std::io::empty())
+                    .unwrap();
+            }
+            b.finish().unwrap();
+        }
+        out
+    }
+
+    /// SECURITY: a whiteout whose path traverses a layer-planted symlink must
+    /// NOT delete files outside the target rootfs. A `.wh.` / opaque marker
+    /// under a symlinked directory would otherwise make `clear_dir`/`remove_path`
+    /// follow the symlink and delete host files.
+    #[test]
+    fn whiteout_through_symlink_does_not_escape_target() {
+        let sentinel = tempfile::tempdir().unwrap();
+        fs::write(sentinel.path().join("victim"), b"host data").unwrap();
+        fs::write(sentinel.path().join("bystander"), b"host data").unwrap();
+
+        let target = tempfile::tempdir().unwrap();
+        let layer = symlink_whiteout_layer(sentinel.path());
+        // Applying must not delete anything under the (out-of-tree) sentinel.
+        let _ = apply_layer(layer.as_slice(), target.path());
+
+        assert!(
+            sentinel.path().join("victim").exists(),
+            "whiteout escaped: host file under a symlinked dir was deleted"
+        );
+        assert!(
+            sentinel.path().join("bystander").exists(),
+            "opaque marker escaped: host dir contents were cleared"
         );
     }
 }

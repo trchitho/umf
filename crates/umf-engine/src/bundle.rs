@@ -523,19 +523,26 @@ fn unpack_layer_into(blob: &[u8], dst: &Path) -> Result<(), EngineError> {
         }
     }
 
-    // Apply opaques first (clear lower-stack content), then whiteouts.
+    // Apply opaques first (clear lower-stack content), then whiteouts. Resolve
+    // each target with `descend_no_symlink` so a layer-planted symlink in a
+    // parent component can't make the delete escape `dst` into the host (the
+    // `.join` + `is_dir`/`exists` here would otherwise follow it).
     for opaque in &opaques {
-        let target = dst.join(opaque);
-        if target.is_dir() {
-            for entry in fs::read_dir(&target)? {
-                let entry = entry?;
-                remove_path(&entry.path())?;
+        // `false`: the opaque dir must be real — `read_dir` follows a final
+        // symlink, so a symlinked opaque target is skipped, not cleared.
+        if let Some(target) = descend_no_symlink(dst, opaque, false)? {
+            if target.is_dir() {
+                for entry in fs::read_dir(&target)? {
+                    let entry = entry?;
+                    remove_path(&entry.path())?;
+                }
             }
         }
     }
     for whiteout in &whiteouts {
-        let target = dst.join(whiteout);
-        if target.exists() {
+        // `true`: the victim itself may be a symlink (a whiteout replacing a
+        // symlink entry) — `remove_path` unlinks it directly without following.
+        if let Some(target) = descend_no_symlink(dst, whiteout, true)? {
             remove_path(&target)?;
         }
     }
@@ -585,6 +592,48 @@ fn is_contained(path: &Path) -> bool {
     use std::path::Component;
     path.components()
         .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
+/// Resolve a whiteout target *inside* `dst`, refusing to traverse symlinks.
+///
+/// `is_contained` rejects `..`/absolute components, but a whiteout under a
+/// directory that an earlier layer entry made a *symlink* (`evil -> /host`)
+/// would still let `is_dir`/`exists`/`remove_*` follow it out of `dst` and
+/// delete host files. This walks the path component by component and returns
+/// `None` (skip the delete) if any **intermediate** component is a symlink, or
+/// any component is missing. `allow_final_symlink` permits the last component to
+/// be a symlink (a whiteout that unlinks a symlink entry directly); the opaque
+/// clear passes `false` because `read_dir` follows a final symlink.
+fn descend_no_symlink(
+    dst: &Path,
+    rel: &Path,
+    allow_final_symlink: bool,
+) -> Result<Option<PathBuf>, EngineError> {
+    use std::path::Component;
+    let mut normals = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(c) => normals.push(c),
+            Component::CurDir => {}
+            // `is_contained` already rejected these at collection time; treat
+            // defensively as "not safe to descend".
+            _ => return Ok(None),
+        }
+    }
+    let mut cur = dst.to_path_buf();
+    for (i, c) in normals.iter().enumerate() {
+        cur.push(c);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let is_final = i + 1 == normals.len();
+                return Ok((is_final && allow_final_symlink).then_some(cur));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(EngineError::from(e)),
+        }
+    }
+    Ok(Some(cur))
 }
 
 fn remove_path(p: &Path) -> Result<(), EngineError> {
@@ -1020,6 +1069,59 @@ mod tests {
         assert!(
             !dst.join("escape.txt").exists(),
             "traversal entry should not be written inside the rootfs either"
+        );
+    }
+
+    /// SECURITY: a whiteout whose path traverses a layer-planted symlink must
+    /// not delete files outside the rootfs (the delete must not follow the
+    /// symlink off-tree).
+    #[test]
+    fn whiteout_through_symlink_does_not_escape_rootfs() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use std::io::Write as _;
+
+        let sentinel = TempDir::new().expect("tempdir");
+        fs::write(sentinel.path().join("victim"), b"host").expect("write");
+        fs::write(sentinel.path().join("bystander"), b"host").expect("write");
+
+        // Malicious layer: symlink `evil` -> <sentinel>, then whiteout + opaque
+        // markers under `evil/` that would follow the symlink during the delete.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let mut h = tar::Header::new_gnu();
+            h.set_entry_type(tar::EntryType::Symlink);
+            h.set_size(0);
+            h.set_mode(0o777);
+            b.append_link(&mut h, "evil", sentinel.path())
+                .expect("symlink entry");
+            for marker in ["evil/.wh..wh..opq", "evil/.wh.victim"] {
+                let mut m = tar::Header::new_gnu();
+                m.set_entry_type(tar::EntryType::Regular);
+                m.set_size(0);
+                m.set_mode(0o644);
+                m.set_cksum();
+                b.append_data(&mut m, marker, std::io::empty())
+                    .expect("marker entry");
+            }
+            b.finish().expect("finish");
+        }
+        let mut blob = Vec::new();
+        let mut enc = GzEncoder::new(&mut blob, Compression::default());
+        enc.write_all(&tar_bytes).expect("gz");
+        enc.finish().expect("gz finish");
+
+        let dst = TempDir::new().expect("tempdir");
+        let _ = unpack_layer_into(&blob, dst.path());
+
+        assert!(
+            sentinel.path().join("victim").exists(),
+            "whiteout escaped: host file under a symlinked dir was deleted"
+        );
+        assert!(
+            sentinel.path().join("bystander").exists(),
+            "opaque escaped: host dir contents were cleared"
         );
     }
 

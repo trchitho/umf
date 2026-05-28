@@ -158,6 +158,17 @@ impl RegistryClient {
                 .pull_manifest_raw(reference, auth, ACCEPTED_MANIFEST_MEDIA_TYPES)
                 .await?;
 
+            // Integrity model: `oci-client` verifies `manifest_bytes` against
+            // the digest pinned in a `…@sha256:` reference or the registry's
+            // `Docker-Content-Digest` response header. Pulling by a mutable
+            // *tag* from a registry that sends neither leaves the manifest
+            // itself unanchored — this recompute is then only a self-check.
+            // Every blob the manifest references is still digest-verified
+            // (`pull_blob` + `write_blob_with_digest`), so the worst a hostile
+            // or MITM'd registry can do over an untrusted transport is serve a
+            // *different but internally-consistent* image for the tag. Defence:
+            // TLS (the default) prevents MITM, compliant registries send the
+            // header, and integrity-critical callers should pin by `@sha256:`.
             let computed = sha256_digest(&manifest_bytes);
             if computed != manifest_digest {
                 return Err(RegistryError::DigestMismatch {

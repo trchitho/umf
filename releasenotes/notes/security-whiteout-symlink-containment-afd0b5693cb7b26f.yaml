@@ -1,0 +1,16 @@
+---
+security:
+  - |
+    **Host-file deletion via OCI whiteouts through a symlinked directory
+    (MEDIUM).** When applying image layers — both in the disk projector
+    (``materialize_layers``, used by ``umf compile``) and the container build /
+    run engine (layer unpack, used by ``umf build`` / ``umf run``) — an OCI
+    whiteout (``.wh.<name>``) or opaque marker (``.wh..wh..opq``) whose path
+    descended through a directory that an earlier layer entry had made a
+    *symlink* (e.g. ``evil -> /etc``) caused the deletion to follow the symlink
+    out of the unpack root, deleting files **on the host**. The ``..``/absolute
+    component guard did not cover symlinked parents. The delete now walks the
+    path component by component and refuses to traverse any intermediate
+    symlink (the whiteout is skipped rather than followed off-tree); a whiteout
+    that unlinks a symlink entry directly is still applied. Regression tests in
+    both crates confirm an out-of-tree sentinel survives.

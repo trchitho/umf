@@ -112,6 +112,14 @@ impl BuildStaging {
 
     fn unpack_tar_into_staging<R: Read>(&self, source: R) -> Result<(), StagingError> {
         let mut archive = tar::Archive::new(source);
+        // `set_preserve_permissions(true)` keeps mode bits — **including
+        // setuid/setgid** — because a bootable rootfs legitimately needs them
+        // (`su`, `sudo`, `ping`, …). A consequence: a malicious ROOTFS artifact
+        // can introduce SUID-root binaries into the image. That is supply-chain
+        // trust in the ROOTFS reference, mitigated by the OCI digest model
+        // (pull verifies content against the digest), not a traversal flaw —
+        // `unpack` itself is traversal-safe (`tar` canonicalizes each entry's
+        // parent, refusing `..`/absolute/symlink escapes). xattrs are dropped.
         archive.set_preserve_permissions(true);
         archive.set_unpack_xattrs(false);
         archive
