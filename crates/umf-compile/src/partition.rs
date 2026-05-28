@@ -563,4 +563,149 @@ mod tests {
         .expect_err("must reject");
         assert!(matches!(err, CompileError::DiskTooSmall { .. }));
     }
+
+    #[test]
+    fn project_disk_writes_squashfs_rootfs_and_loader_entry() {
+        let dir = tempdir().expect("tempdir");
+        let rootfs = dir.path().join("rootfs");
+        fs::create_dir_all(rootfs.join("etc")).unwrap();
+        fs::write(rootfs.join("etc/os-release"), b"NAME=umf\n").unwrap();
+        let vmlinuz = dir.path().join("vmlinuz-7.0");
+        fs::write(&vmlinuz, b"fake-kernel-image").unwrap();
+        let mut efi = vec![b'M', b'Z', 0x90, 0x00];
+        efi.extend_from_slice(&[0u8; 252]);
+
+        let out = dir.path().join("disk.img");
+        let proj = project_disk(
+            &out,
+            &DiskInputs {
+                geometry: DiskGeometry {
+                    disk_size_bytes: 256 * 1024 * 1024,
+                    esp_size_bytes: 64 * 1024 * 1024,
+                },
+                rootfs_dir: &rootfs,
+                vmlinuz: &vmlinuz,
+                kernel_release: "7.0",
+                bootloader_efi: Some(&efi),
+                initrd: Some((&[0x1f, 0x8b, b'I', b'N'], "initramfs-7.0.img")),
+                architecture: Architecture::X86_64,
+                extra_cmdline: "",
+            },
+        )
+        .expect("project");
+
+        let bytes = fs::read(&out).expect("read disk");
+        assert_eq!(&bytes[510..512], &[0x55, 0xAA], "protective MBR");
+        assert_eq!(&bytes[512..520], b"EFI PART", "GPT signature");
+
+        // ROOTFS partition starts with the squashfs magic.
+        let start = proj.rootfs_start_bytes.expect("rootfs partition") as usize;
+        assert_eq!(
+            &bytes[start..start + 4],
+            &[0x68, 0x73, 0x71, 0x73],
+            "squashfs magic"
+        );
+
+        // ESP: bootloader at the fallback path + a loader entry referencing the
+        // kernel, initramfs, and squashfs root.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&out)
+            .expect("reopen");
+        let view = PartitionView::new(file, proj.esp_start_bytes, proj.esp_size_bytes);
+        let espfs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
+        let root = espfs.root_dir();
+
+        let boot = root
+            .open_dir("EFI")
+            .expect("EFI")
+            .open_dir("BOOT")
+            .expect("BOOT");
+        let mut bootx = boot
+            .open_file(Architecture::X86_64.uefi_fallback_filename())
+            .expect("bootloader on ESP");
+        let mut bbuf = Vec::new();
+        bootx.read_to_end(&mut bbuf).expect("read bootloader");
+        assert_eq!(&bbuf[..2], b"MZ");
+
+        let mut entry = root
+            .open_dir("loader")
+            .expect("loader")
+            .open_dir("entries")
+            .expect("entries")
+            .open_file("umf.conf")
+            .expect("umf.conf");
+        let mut econf = String::new();
+        entry.read_to_string(&mut econf).expect("read entry");
+        assert!(econf.contains("linux /vmlinuz-7.0"), "entry: {econf}");
+        assert!(
+            econf.contains("initrd /initramfs-7.0.img"),
+            "entry: {econf}"
+        );
+        assert!(econf.contains("rootfstype=squashfs"), "entry: {econf}");
+    }
+
+    #[test]
+    fn project_disk_bootloader_none_builds_a_uki() {
+        if !crate::uki::ukify_available() {
+            eprintln!("skipping UKI test: ukify (systemd-ukify) not installed");
+            return;
+        }
+        let dir = tempdir().expect("tempdir");
+        let rootfs = dir.path().join("rootfs");
+        fs::create_dir_all(&rootfs).unwrap();
+        let vmlinuz = dir.path().join("vmlinuz-7.0");
+        fs::write(&vmlinuz, b"fake-kernel-image").unwrap();
+
+        let out = dir.path().join("disk.img");
+        let proj = project_disk(
+            &out,
+            &DiskInputs {
+                geometry: DiskGeometry {
+                    disk_size_bytes: 256 * 1024 * 1024,
+                    esp_size_bytes: 64 * 1024 * 1024,
+                },
+                rootfs_dir: &rootfs,
+                vmlinuz: &vmlinuz,
+                kernel_release: "7.0",
+                bootloader_efi: None,
+                initrd: None,
+                architecture: Architecture::X86_64,
+                extra_cmdline: " init=/myapp",
+            },
+        )
+        .expect("project uki");
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&out)
+            .expect("reopen");
+        let view = PartitionView::new(file, proj.esp_start_bytes, proj.esp_size_bytes);
+        let espfs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
+        let root = espfs.root_dir();
+
+        // The UKI sits at the firmware fallback path; no loader/ tree.
+        assert!(
+            root.open_dir("loader").is_err(),
+            "UKI build must not write a loader/ tree"
+        );
+        let boot = root
+            .open_dir("EFI")
+            .expect("EFI")
+            .open_dir("BOOT")
+            .expect("BOOT");
+        let mut uki = boot
+            .open_file(Architecture::X86_64.uefi_fallback_filename())
+            .expect("UKI at fallback path");
+        let mut ubuf = Vec::new();
+        uki.read_to_end(&mut ubuf).expect("read uki");
+        assert_eq!(&ubuf[..2], b"MZ", "UKI must be a PE/EFI binary");
+        assert!(
+            ubuf.windows(b"init=/myapp".len())
+                .any(|w| w == b"init=/myapp"),
+            "UKI must embed init=/myapp in its cmdline"
+        );
+    }
 }

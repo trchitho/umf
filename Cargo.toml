@@ -21,6 +21,7 @@ umf-oci = { workspace = true }
 umf-engine = { workspace = true }
 umf-vmm = { workspace = true }
 umf-builder = { workspace = true }
+umf-compile = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 oci-client = { workspace = true }
 oci-spec = { workspace = true }

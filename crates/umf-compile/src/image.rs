@@ -1,0 +1,371 @@
+//! Image → block orchestration: project a bootable-OS OCI image resident in a
+//! layout into a disk, reading only the image — its layers plus the
+//! `org.imagilux.umf.*` boot manifest. No recipe, no second resolution.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use tempfile::TempDir;
+use tracing::info;
+use umf_core::architecture::Architecture;
+use umf_core::l0::L0Kind;
+use umf_core::label;
+use umf_oci::materialize::materialize_layers;
+use umf_oci::registry::{ImageLayout, RegistryError};
+
+use crate::error::CompileError;
+use crate::partition::{DiskGeometry, DiskInputs, DiskProjection, project_disk};
+
+/// Host directory the distros' `systemd` packages install the systemd-boot EFI
+/// binaries into. Probed when the boot manifest selects `systemd-boot` and no
+/// explicit bootloader override is given.
+const SYSTEMD_BOOT_HOST_DIR: &str = "/usr/lib/systemd/boot/efi";
+
+/// Outcome of compiling a bootable-OS image into a disk.
+#[derive(Debug, Clone)]
+pub struct CompileReport {
+    /// Manifest digest of the source image — the block-cache key.
+    pub source_digest: String,
+    /// Geometry + partition offsets of the produced disk.
+    pub projection: DiskProjection,
+    /// Entrypoint mode from the boot manifest (`systemd` / `openrc` /
+    /// `appliance` / `none`).
+    pub entrypoint: String,
+    /// Bootloader kind installed (`systemd-boot` / `none`).
+    pub bootloader: String,
+}
+
+/// Project the bootable-OS image `reference` (resident in `layout`) into a disk
+/// at `out`. Reads the boot manifest + the image's layers; gated on
+/// `org.imagilux.umf.type=bootable`.
+///
+/// `bootloader_override` supplies an explicit bootloader `.efi`; when `None` and
+/// the manifest names a classic bootloader, the host install is probed.
+pub fn compile_image(
+    layout: &ImageLayout,
+    reference: &str,
+    out: &Path,
+    geometry: DiskGeometry,
+    bootloader_override: Option<&Path>,
+) -> Result<CompileReport, CompileError> {
+    let entry = layout
+        .lookup_ref(reference)?
+        .ok_or_else(|| RegistryError::NotFound(reference.to_string()))?;
+
+    let manifest: Manifest = serde_json::from_slice(&layout.read_blob(&entry.digest)?)?;
+    if manifest.is_index() {
+        return Err(CompileError::ImageIndex(reference.to_string()));
+    }
+    let config: ConfigDoc = serde_json::from_slice(&layout.read_blob(&manifest.config.digest)?)?;
+    let labels = &config.config.labels;
+
+    // Gate: only `type=bootable` images project to a disk.
+    let kind = labels
+        .get(label::TYPE)
+        .map(String::as_str)
+        .unwrap_or("unknown");
+    if L0Kind::from_label(kind) != L0Kind::Bootable {
+        return Err(CompileError::NotBootable {
+            reference: reference.to_string(),
+            kind: kind.to_string(),
+        });
+    }
+
+    // Materialize the rootfs layer(s) (whiteout-aware) into a scratch dir.
+    let rootfs = TempDir::new()?;
+    let layer_digests: Vec<&str> = manifest.layers.iter().map(|d| d.digest.as_str()).collect();
+    materialize_layers(layout, &layer_digests, rootfs.path())?;
+
+    // Read the boot manifest.
+    let vmlinuz_rel = require_label(labels, label::KERNEL_VMLINUZ)?;
+    let kernel_release = require_label(labels, label::KERNEL_RELEASE)?;
+    let bootloader = labels
+        .get(label::BOOTLOADER)
+        .map(String::as_str)
+        .unwrap_or("systemd-boot");
+    let entrypoint = labels
+        .get(label::ENTRYPOINT)
+        .map(String::as_str)
+        .unwrap_or("systemd");
+    let extra_cmdline = labels
+        .get(label::KERNEL_CMDLINE)
+        .map(String::as_str)
+        .unwrap_or("");
+
+    let vmlinuz = rootfs.path().join(vmlinuz_rel.trim_start_matches('/'));
+
+    // The initramfs ships inside the image rootfs (init-system builds); read it
+    // back so the projector can copy it onto the ESP. Appliance builds omit the
+    // label and boot directly.
+    let initrd_bytes;
+    let initrd_name;
+    let initrd = match labels.get(label::INITRAMFS) {
+        Some(path) => {
+            initrd_bytes = std::fs::read(rootfs.path().join(path.trim_start_matches('/')))?;
+            initrd_name = Path::new(path).file_name().map_or_else(
+                || "initramfs.img".to_string(),
+                |n| n.to_string_lossy().into_owned(),
+            );
+            Some((initrd_bytes.as_slice(), initrd_name.as_str()))
+        }
+        None => None,
+    };
+
+    let architecture =
+        Architecture::from_arch_str(&config.architecture).unwrap_or_else(Architecture::host);
+
+    // Resolve the bootloader binary per the manifest's bootloader kind.
+    let bootloader_efi_bytes;
+    let bootloader_efi = match bootloader {
+        "none" => None,
+        "systemd-boot" => {
+            bootloader_efi_bytes = resolve_bootloader(architecture, bootloader_override)?;
+            Some(bootloader_efi_bytes.as_slice())
+        }
+        other => return Err(CompileError::UnsupportedBootloader(other.to_string())),
+    };
+
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    info!(
+        reference,
+        out = %out.display(),
+        bootloader,
+        entrypoint,
+        "compiling bootable image to disk"
+    );
+    let projection = project_disk(
+        out,
+        &DiskInputs {
+            geometry,
+            rootfs_dir: rootfs.path(),
+            vmlinuz: &vmlinuz,
+            kernel_release,
+            bootloader_efi,
+            initrd,
+            architecture,
+            extra_cmdline,
+        },
+    )?;
+
+    Ok(CompileReport {
+        source_digest: entry.digest,
+        projection,
+        entrypoint: entrypoint.to_string(),
+        bootloader: bootloader.to_string(),
+    })
+}
+
+fn require_label<'a>(
+    labels: &'a BTreeMap<String, String>,
+    key: &'static str,
+) -> Result<&'a str, CompileError> {
+    labels
+        .get(key)
+        .map(String::as_str)
+        .ok_or(CompileError::MissingLabel(key))
+}
+
+/// Resolve the systemd-boot `.efi`: the explicit override, else the host
+/// install under [`SYSTEMD_BOOT_HOST_DIR`].
+fn resolve_bootloader(
+    architecture: Architecture,
+    override_path: Option<&Path>,
+) -> Result<Vec<u8>, CompileError> {
+    let path = match override_path {
+        Some(p) => p.to_path_buf(),
+        None => PathBuf::from(SYSTEMD_BOOT_HOST_DIR).join(architecture.systemd_boot_filename()),
+    };
+    std::fs::read(&path).map_err(|_| CompileError::BootloaderUnavailable {
+        kind: "systemd-boot".to_string(),
+        tried: path.display().to_string(),
+    })
+}
+
+// ── Minimal OCI manifest / config shapes (label + layer extraction only) ─────
+
+#[derive(Debug, Default, Deserialize)]
+struct Manifest {
+    #[serde(rename = "mediaType", default)]
+    media_type: String,
+    #[serde(default)]
+    config: Descriptor,
+    #[serde(default)]
+    layers: Vec<Descriptor>,
+}
+
+impl Manifest {
+    fn is_index(&self) -> bool {
+        self.media_type.contains("image.index") || self.media_type.contains("manifest.list")
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct Descriptor {
+    #[serde(default)]
+    digest: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ConfigDoc {
+    #[serde(default)]
+    architecture: String,
+    #[serde(default)]
+    config: ConfigSection,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ConfigSection {
+    #[serde(default, rename = "Labels")]
+    labels: BTreeMap<String, String>,
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::partition::PartitionView;
+    use fatfs::{FileSystem, FsOptions};
+    use std::fs::OpenOptions;
+    use std::io::Read;
+    use tempfile::tempdir;
+    use umf_oci::image::{ContainerConfig, ImageConfig, LayerSource, emit_image};
+
+    fn fake_efi() -> Vec<u8> {
+        let mut b = vec![b'M', b'Z', 0x90, 0x00];
+        b.extend_from_slice(&[0u8; 252]);
+        b
+    }
+
+    fn small_geometry() -> DiskGeometry {
+        DiskGeometry {
+            disk_size_bytes: 256 * 1024 * 1024,
+            esp_size_bytes: 64 * 1024 * 1024,
+        }
+    }
+
+    /// Emit a bootable-OS image into `layout`: a rootfs layer carrying
+    /// `boot/vmlinuz-<rel>` plus the `type=bootable` boot manifest.
+    fn emit_bootable(layout: &ImageLayout, reference: &str, release: &str) {
+        let rootfs = tempdir().expect("rootfs dir");
+        let boot = rootfs.path().join("boot");
+        std::fs::create_dir_all(&boot).unwrap();
+        std::fs::write(
+            boot.join(format!("vmlinuz-{release}")),
+            b"fake-kernel-image",
+        )
+        .unwrap();
+
+        let mut labels = BTreeMap::new();
+        labels.insert(label::TYPE.to_string(), "bootable".to_string());
+        labels.insert(label::ENTRYPOINT.to_string(), "appliance".to_string());
+        labels.insert(label::KERNEL_RELEASE.to_string(), release.to_string());
+        labels.insert(
+            label::KERNEL_VMLINUZ.to_string(),
+            format!("/boot/vmlinuz-{release}"),
+        );
+        labels.insert(label::KERNEL_CMDLINE.to_string(), "init=/myapp".to_string());
+        labels.insert(label::ROOTFS_FS.to_string(), "squashfs".to_string());
+        labels.insert(label::BOOTLOADER.to_string(), "systemd-boot".to_string());
+
+        let layer = LayerSource::from_directory(rootfs.path()).expect("layer");
+        let config = ImageConfig {
+            architecture: "amd64".to_string(),
+            os: "linux".to_string(),
+            umf_type: L0Kind::Bootable,
+            container: ContainerConfig {
+                labels,
+                ..ContainerConfig::default()
+            },
+            ..ImageConfig::default()
+        };
+        emit_image(layout, &[layer], &config, reference).expect("emit");
+    }
+
+    #[test]
+    fn compile_image_projects_a_bootable_disk() {
+        let dir = tempdir().expect("dir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let reference = "example.invalid/bootable:test";
+        emit_bootable(&layout, reference, "7.0");
+
+        let efi = dir.path().join("fake.efi");
+        std::fs::write(&efi, fake_efi()).unwrap();
+        let out = dir.path().join("disk.img");
+
+        let report =
+            compile_image(&layout, reference, &out, small_geometry(), Some(&efi)).expect("compile");
+
+        assert_eq!(report.bootloader, "systemd-boot");
+        assert_eq!(report.entrypoint, "appliance");
+        assert!(!report.source_digest.is_empty());
+
+        let bytes = std::fs::read(&out).expect("read disk");
+        assert_eq!(&bytes[510..512], &[0x55, 0xAA], "protective MBR missing");
+        assert_eq!(&bytes[512..520], b"EFI PART", "GPT signature missing");
+
+        // The kernel landed on the ESP.
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&out)
+            .expect("reopen");
+        let view = PartitionView::new(
+            file,
+            report.projection.esp_start_bytes,
+            report.projection.esp_size_bytes,
+        );
+        let fs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
+        let mut vmlinuz = fs
+            .root_dir()
+            .open_file("vmlinuz-7.0")
+            .expect("vmlinuz on ESP");
+        let mut vbuf = Vec::new();
+        vmlinuz.read_to_end(&mut vbuf).expect("read vmlinuz");
+        assert_eq!(vbuf, b"fake-kernel-image");
+    }
+
+    #[test]
+    fn compile_image_rejects_non_bootable() {
+        let dir = tempdir().expect("dir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let reference = "example.invalid/container:test";
+
+        let mut labels = BTreeMap::new();
+        labels.insert(label::TYPE.to_string(), "container".to_string());
+        let config = ImageConfig {
+            umf_type: L0Kind::Container,
+            container: ContainerConfig {
+                labels,
+                ..ContainerConfig::default()
+            },
+            ..ImageConfig::default()
+        };
+        emit_image(&layout, &[], &config, reference).expect("emit");
+
+        let out = dir.path().join("disk.img");
+        let err = compile_image(&layout, reference, &out, small_geometry(), None).unwrap_err();
+        assert!(
+            matches!(err, CompileError::NotBootable { .. }),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn compile_image_missing_reference_is_an_error() {
+        let dir = tempdir().expect("dir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let out = dir.path().join("disk.img");
+        let err = compile_image(
+            &layout,
+            "example.invalid/absent:1",
+            &out,
+            small_geometry(),
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CompileError::Oci(_)), "got {err:?}");
+    }
+}

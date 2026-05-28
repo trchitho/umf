@@ -1,0 +1,22 @@
+---
+features:
+  - |
+    New ``umf compile`` command — the projection half of the build/compile
+    split. It takes a bootable-OS image (``org.imagilux.umf.type=bootable``)
+    resident in the local layout and projects it into a bootable disk image,
+    reading only the image: its layers are materialized into a rootfs and its
+    ``org.imagilux.umf.*`` boot manifest drives the GPT/ESP/UKI/squashfs disk
+    shaping. No recipe and no second component resolution are needed.
+
+    The block is local-only. ``-o PATH`` writes a raw, ``dd``-able disk; with no
+    ``-o`` the block is written to a content-addressed sidecar in the layout's
+    block cache (keyed on the source image digest + geometry, so a repeat
+    compile is a cache hit). A block is never an OCI artifact and is never
+    pushed. Geometry is set with ``--disk-size`` / ``--esp-size``; the
+    systemd-boot binary is taken from ``--bootloader-path`` or, failing that,
+    probed from the host install.
+  - |
+    The projector grew an image→block entry point (``umf_compile::compile_image``)
+    layered on ``umf-oci``'s ``materialize_layers``; ``compile`` refuses any
+    image that isn't ``type=bootable`` (containers and bare ``type=kernel``
+    components can't be projected to a disk).

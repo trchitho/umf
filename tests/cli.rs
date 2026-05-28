@@ -1202,3 +1202,75 @@ fn build_bootable_produces_an_image() {
 // `crates/umf-builder/tests/engine_build_smoke.rs` (gated on
 // `UMF_ENGINE_SMOKE=1` because the umf-engine path needs network +
 // CAP_SYS_ADMIN for the overlay mount).
+
+#[test]
+fn compile_projects_a_bootable_image_to_a_disk() {
+    // Full build/compile loop: `umf build` a bootable image to OCI, then
+    // `umf compile` it into a disk. A fake systemd-boot binary is supplied via
+    // --bootloader-path so the projection runs offline.
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let kernel_tar = scratch.path().join("kernel.tar");
+    std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
+    let layout_dir = scratch.path().join("layout");
+    let tag = "example.invalid/bootable:compile";
+
+    umf()
+        .args([
+            "build",
+            "--tag",
+            tag,
+            "--from-kernel-path",
+            kernel_tar.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+            fixture("vm_minimal.umf").to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+
+    let efi = scratch.path().join("fake.efi");
+    let mut efi_bytes = vec![b'M', b'Z', 0x90, 0x00];
+    efi_bytes.extend_from_slice(&[0u8; 252]);
+    std::fs::write(&efi, &efi_bytes).expect("seed efi");
+
+    let disk = scratch.path().join("disk.img");
+    umf()
+        .args([
+            "compile",
+            tag,
+            "-o",
+            disk.to_str().unwrap(),
+            "--bootloader-path",
+            efi.to_str().unwrap(),
+            "--disk-size",
+            "268435456",
+            "--esp-size",
+            "67108864",
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .success()
+        .stdout(contains("Compiled"))
+        .stdout(contains("bootloader: systemd-boot"));
+
+    let bytes = std::fs::read(&disk).expect("read disk");
+    assert_eq!(&bytes[510..512], &[0x55, 0xAA], "protective MBR missing");
+    assert_eq!(&bytes[512..520], b"EFI PART", "GPT signature missing");
+}
+
+#[test]
+fn compile_missing_image_reports_not_in_layout() {
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let layout_dir = scratch.path().join("layout");
+    umf()
+        .args([
+            "compile",
+            "example.invalid/absent:1",
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(contains("not in the local layout"));
+}

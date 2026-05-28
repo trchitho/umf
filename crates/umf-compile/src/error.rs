@@ -28,6 +28,55 @@ pub enum CompileError {
         required: u64,
     },
 
+    /// The image isn't a bootable-OS image. Only `org.imagilux.umf.type=
+    /// bootable` images project to a disk; containers and bare kernels don't.
+    #[error(
+        "{reference} is `type={kind}` — only `type=bootable` images can be compiled to a disk \
+         (`umf build` a recipe whose FROM resolves to a kernel to produce one)"
+    )]
+    NotBootable {
+        /// The image reference that was rejected.
+        reference: String,
+        /// The `org.imagilux.umf.type` value found (or `unknown`).
+        kind: String,
+    },
+
+    /// The image is missing a boot-manifest label the projector needs.
+    #[error("bootable image is missing the `{0}` boot-manifest label")]
+    MissingLabel(&'static str),
+
+    /// The reference resolves to a multi-arch image index, not a single image.
+    #[error("{0} resolves to an image index — pull a single-platform image first")]
+    ImageIndex(String),
+
+    /// The boot manifest names a bootloader the projector can't install.
+    #[error("BOOTLOADER {0} is not supported by the projector (systemd-boot and none are)")]
+    UnsupportedBootloader(String),
+
+    /// A classic bootloader is required but no binary could be found.
+    #[error(
+        "BOOTLOADER {kind} needs a bootloader binary; none at `{tried}` — install systemd-boot \
+         or pass --bootloader-path"
+    )]
+    BootloaderUnavailable {
+        /// The bootloader kind from the manifest.
+        kind: String,
+        /// The host path that was probed.
+        tried: String,
+    },
+
+    /// Decoding the image manifest or config JSON failed.
+    #[error("decoding image json: {0}")]
+    Json(#[from] serde_json::Error),
+
+    /// Materializing the image's layers into a rootfs failed.
+    #[error("materialize rootfs: {0}")]
+    Materialize(#[from] umf_oci::materialize::MaterializeError),
+
+    /// Reading the image manifest / config / layers from the layout failed.
+    #[error("oci layout: {0}")]
+    Oci(#[from] umf_oci::registry::RegistryError),
+
     /// ROOTFS partition (squashfs) emit error.
     #[error("rootfs filesystem: {0}")]
     Filesystem(#[from] FilesystemError),

@@ -11,9 +11,12 @@ description = "UMF disk projector — project a bootable-OS OCI image into a blo
 
 [dependencies]
 umf-core = { workspace = true }
+umf-oci = { workspace = true }
 backhand = { workspace = true }
 fatfs = { workspace = true }
 gpt = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }

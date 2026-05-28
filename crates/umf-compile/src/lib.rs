@@ -13,8 +13,10 @@
 
 pub mod error;
 pub mod filesystem;
+pub mod image;
 pub mod partition;
 pub mod uki;
 
 pub use error::CompileError;
+pub use image::{CompileReport, compile_image};
 pub use partition::{DiskGeometry, DiskInputs, DiskProjection, project_disk, validate_geometry};

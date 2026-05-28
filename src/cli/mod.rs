@@ -12,6 +12,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 mod archive;
 mod bench;
 mod build;
+mod compile;
 mod debug;
 mod doctor;
 mod images;
@@ -171,6 +172,30 @@ enum Command {
         /// printing). Use with any `--metrics` mode except `none`.
         #[arg(long, value_name = "PATH")]
         metrics_output: Option<PathBuf>,
+    },
+    /// Project a bootable-OS image into a local disk image (block). `build`
+    /// produces a plain OCI image; `compile` links it into a bootable disk by
+    /// reading the `org.imagilux.umf.*` boot manifest. The block is local-only:
+    /// written to `-o PATH`, or a content-addressed sidecar in the layout's
+    /// block cache — never an OCI artifact, never pushed.
+    Compile {
+        /// Reference of a bootable-OS image (`type=bootable`) resident in the
+        /// local layout. `umf build` or `umf pull` it first.
+        reference: String,
+        /// Write the raw disk image to this path. When omitted, the block is
+        /// written to a content-addressed sidecar in the layout block cache.
+        #[arg(short = 'o', long = "output", value_name = "PATH")]
+        output: Option<PathBuf>,
+        /// Total disk image size in bytes. Default 2 GiB (sparse).
+        #[arg(long, value_name = "BYTES")]
+        disk_size: Option<u64>,
+        /// EFI System Partition size in bytes. Default 500 MiB (per spec).
+        #[arg(long, value_name = "BYTES")]
+        esp_size: Option<u64>,
+        /// Explicit path to a bootloader `.efi` (systemd-boot) to install on
+        /// the ESP, overriding the host probe. Ignored for UKI (BOOTLOADER none).
+        #[arg(long, value_name = "PATH")]
+        bootloader_path: Option<PathBuf>,
     },
     /// Execute a previously-built image. The target type is detected from
     /// the image's `org.imagilux.umf.type` label: container artifacts run
@@ -609,6 +634,26 @@ pub fn run() -> ExitCode {
             staging_keep: staging_keep.as_deref(),
             metrics,
             metrics_output: metrics_output.as_deref(),
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("error: {err}");
+                ExitCode::FAILURE
+            }
+        },
+        Command::Compile {
+            reference,
+            output,
+            disk_size,
+            esp_size,
+            bootloader_path,
+        } => match compile::run_compile(compile::CompileArgs {
+            reference: &reference,
+            output: output.as_deref(),
+            disk_size,
+            esp_size,
+            bootloader_path: bootloader_path.as_deref(),
+            layout_dir_override,
         }) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
