@@ -138,9 +138,19 @@ pub fn from_validation_error<E: ValidationError>(
 ) -> Diagnostic {
     let sub_span = match err.offset() {
         Some(offset) if offset < raw.len() => {
-            let absolute_start = token_span.start + offset;
-            // Try to point at exactly the char at that offset.
-            let ch_len = raw[offset..].chars().next().map_or(1, char::len_utf8);
+            // `offset` is a *byte* offset reported by a newtype validator; for a
+            // word carrying non-ASCII bytes (UMF treats UTF-8 as opaque word
+            // payload) it can land inside a multi-byte sequence. Snap down to the
+            // enclosing char boundary so the slice below can never panic — a
+            // parser must not crash on malformed input. (Byte 0 is always a
+            // boundary, so this terminates.)
+            let mut start = offset;
+            while !raw.is_char_boundary(start) {
+                start -= 1;
+            }
+            let absolute_start = token_span.start + start;
+            // Point at exactly the char at that offset.
+            let ch_len = raw[start..].chars().next().map_or(1, char::len_utf8);
             let absolute_end = (absolute_start + ch_len).min(token_span.end);
             Span::new(absolute_start, absolute_end)
         }

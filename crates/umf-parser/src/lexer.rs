@@ -205,7 +205,7 @@ impl<'a> Lexer<'a> {
                             format!("unexpected character `{}`", c as char),
                             Annotation::new(span, "not allowed here"),
                         )
-                        .with_hint("UMF accepts printable ASCII; control characters and high-bit bytes outside quoted strings are rejected"),
+                        .with_hint("control characters are not allowed here; printable text (including UTF-8) is accepted within words, and arbitrary bytes inside quoted strings"),
                     );
                     self.pos += 1;
                 }

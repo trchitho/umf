@@ -714,3 +714,28 @@ fn bootloader_none_parses() {
         .any(|d| matches!(d, Directive::Bootloader(b) if matches!(b.kind, BootloaderKind::None)));
     assert!(has_bootloader, "BOOTLOADER none should be parsed");
 }
+
+#[test]
+fn multibyte_utf8_in_failing_directive_does_not_panic() {
+    // Regression: a non-ASCII byte inside a word that fails newtype validation
+    // makes the validator report a *byte* offset that can land inside a
+    // multi-byte UTF-8 sequence. Diagnostic construction must snap to a char
+    // boundary instead of panicking on a non-boundary `&str` slice — a parser
+    // must never crash on malformed input. `FROM café` is the original
+    // reproducer (the offset lands inside 'é').
+    assert!(
+        parse("FROM café\n").is_err(),
+        "non-ASCII OCI reference should yield diagnostics, not panic"
+    );
+
+    // Other directives carrying non-ASCII bytes — none may panic, regardless of
+    // whether they parse or error.
+    for src in [
+        "FROM scratch\nHOSTNAME nö\n",
+        "FROM scratch\nLABEL clé=value\n",
+        "FROM scratch\nENV clé=value\n",
+        "RUN café\n",
+    ] {
+        let _ = parse(src);
+    }
+}

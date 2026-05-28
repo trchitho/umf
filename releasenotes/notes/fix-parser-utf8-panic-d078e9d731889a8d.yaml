@@ -1,0 +1,11 @@
+---
+security:
+  - |
+    **Parser no longer panics on multi-byte UTF-8 in a failing directive.**
+    When a directive argument carrying a non-ASCII byte failed newtype
+    validation, diagnostic construction sliced the argument string at a
+    validator-reported byte offset that could land inside a multi-byte UTF-8
+    sequence, panicking the process (e.g. ``FROM café``). The offset is now
+    snapped to the enclosing character boundary, so ``umf parse`` / ``umf build``
+    — and any tooling built on ``umf-parser`` — reports diagnostics instead of
+    crashing on malformed input.
