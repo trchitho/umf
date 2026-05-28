@@ -39,12 +39,24 @@ use oci_client::secrets::RegistryAuth;
 /// Username + password pair supplied out-of-band (e.g. CLI flags).
 ///
 /// Highest-priority input to [`resolve_auth_for`].
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct CredentialOverride {
     /// Explicit username; `None` means "fall through to the next layer".
     pub username: Option<String>,
     /// Explicit password; `None` means "fall through to the next layer".
     pub password: Option<String>,
+}
+
+// Manual `Debug` that never prints the password value — only whether one is
+// present — so an accidental `{:?}` / `dbg!` / tracing field / panic can't leak
+// the credential. (The username is not secret and is kept for diagnostics.)
+impl std::fmt::Debug for CredentialOverride {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialOverride")
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
 }
 
 impl CredentialOverride {
@@ -444,6 +456,27 @@ mod tests {
         assert_eq!(
             pick_auth_key(&config, Some("registry.example.com")),
             Some("https://registry.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn credential_override_debug_redacts_password() {
+        let creds = CredentialOverride {
+            username: Some("alice".to_string()),
+            password: Some("super-secret-token".to_string()),
+        };
+        let rendered = format!("{creds:?}");
+        assert!(
+            !rendered.contains("super-secret-token"),
+            "password value must never appear in Debug output: {rendered}"
+        );
+        assert!(
+            rendered.contains("redacted"),
+            "should mark the password redacted"
+        );
+        assert!(
+            rendered.contains("alice"),
+            "username is not secret and should remain for diagnostics"
         );
     }
 }

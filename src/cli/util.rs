@@ -175,6 +175,12 @@ pub(crate) fn credential_override(
 pub(crate) fn registry_client_for(reference: &Reference, insecure: bool) -> RegistryClient {
     let registry = reference.registry().to_string();
     let cfg = if insecure {
+        eprintln!(
+            "warning: --insecure-registry sends traffic to {registry} over plain HTTP — any \
+             credentials and image data cross the wire unencrypted (a `Basic` auth header is \
+             base64, not encryption). Prefer HTTPS; use --insecure-registry only anonymously or \
+             over a trusted link."
+        );
         ClientConfig {
             protocol: ClientProtocol::HttpsExcept(vec![registry]),
             ..Default::default()
