@@ -152,12 +152,31 @@ fn run_help_lists_vm_flags() {
 }
 
 #[test]
-fn run_vmm_without_disk_errors_helpfully() {
+fn run_vmm_on_container_without_disk_errors_helpfully() {
+    // `--vmm` on a container (no `--disk`, not a bootable image) is a user
+    // error — a container can't boot in a VM. A bootable image, by contrast,
+    // auto-compiles and boots without `--disk`.
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+    let ref_name = "example.invalid/fake-container:vmm";
+    let cfg = ImageConfig {
+        umf_type: L0Kind::Container,
+        container: ContainerConfig::default(),
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit fake container");
+
     umf()
-        .args(["run", "--vmm=qemu", "fake-ref"])
+        .args(["run", "--vmm=qemu", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg(ref_name)
         .assert()
         .failure()
-        .stderr(contains("--vmm requires --disk"));
+        .stderr(contains("bootable-OS image"));
 }
 
 #[test]
@@ -673,12 +692,13 @@ fn inspect_json_format_produces_parseable_output() {
     );
 }
 
-/// `umf run` against a bootable-typed artifact should refuse with a clear
-/// "bootable artifact" diagnostic and point at `umf compile`. No network
-/// involved: we stage a fake image directly in a temp layout so the test runs
-/// unconditionally.
+/// `umf run` against a bootable image auto-compiles it (the build→compile→run
+/// fusion) instead of rejecting the target. This fake image carries `type=
+/// bootable` but no boot manifest, so the auto-compile fails at the missing
+/// kernel label — which still proves `run` dispatched into the projector rather
+/// than refusing. No network: the image is staged directly in a temp layout.
 #[test]
-fn run_rejects_bootable_artifact_with_helpful_diagnostic() {
+fn run_bootable_image_auto_compiles() {
     use umf_core::l0::L0Kind;
     use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
     use umf_oci::registry::ImageLayout;
@@ -700,8 +720,8 @@ fn run_rejects_bootable_artifact_with_helpful_diagnostic() {
         .arg(ref_name)
         .assert()
         .failure()
-        .stderr(contains("bootable artifact"))
-        .stderr(contains("umf compile"));
+        .stderr(contains("compile"))
+        .stderr(contains("boot-manifest label"));
 }
 
 /// Full CLI end-to-end: `umf build` a tiny recipe, then `umf run` the

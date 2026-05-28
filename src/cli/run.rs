@@ -2,7 +2,7 @@
 //! run via the linked-in libcontainer runtime; VM artifacts dispatch
 //! to a `umf-vmm` backend (`--vmm=qemu|ch` + `--disk`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use oci_client::Reference;
 use thiserror::Error;
@@ -49,9 +49,7 @@ pub(crate) enum CliRunError {
     NotRunnableComponent { reference: String, kind: String },
     #[error("unknown --vmm backend `{0}` (supported: qemu, ch)")]
     UnknownVmmBackend(String),
-    #[error(
-        "--vmm requires --disk PATH (VM artifacts in the OCI layout are tracked as a follow-up)"
-    )]
+    #[error("--vmm needs either a bootable-OS image reference or an explicit --disk PATH")]
     VmmWithoutDisk,
     #[error("--disk only meaningful with --vmm=<backend>")]
     DiskWithoutVmm,
@@ -59,6 +57,13 @@ pub(crate) enum CliRunError {
     BadPortForward { spec: String, reason: String },
     #[error("vmm: {0}")]
     Vmm(#[from] umf_vmm::VmError),
+    #[error("compile: {0}")]
+    Compile(#[from] umf_compile::CompileError),
+    #[error(
+        "no OVMF/UEFI firmware found at the usual host paths — install OVMF (e.g. the `ovmf` \
+         package) or pass --firmware PATH to boot this image"
+    )]
+    NoOvmfFirmware,
 }
 
 impl From<CredentialError> for CliRunError {
@@ -101,18 +106,19 @@ pub(crate) struct RunArgs<'a> {
 pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
     // Fast paths: --vmm without --disk (and vice versa) are user errors
     // worth surfacing before we touch the filesystem.
-    match (args.vmm, args.disk) {
-        (Some(backend), None) if backend != "container" => {
-            return Err(CliRunError::VmmWithoutDisk);
-        }
-        (None, Some(_)) => return Err(CliRunError::DiskWithoutVmm),
-        _ => {}
+    // --disk without --vmm is meaningless — a raw disk needs a backend to boot.
+    if args.disk.is_some() && args.vmm.is_none() {
+        return Err(CliRunError::DiskWithoutVmm);
     }
-
-    // VM-target dispatch: explicit `--vmm` + `--disk` shortcut. Skips
-    // OCI introspect entirely — disk images aren't OCI-cataloged yet.
+    // Explicit raw-disk boot: `--vmm` + `--disk` shortcut. Skips OCI introspect
+    // entirely — a raw disk path isn't OCI-cataloged.
     if let (Some(backend), Some(disk)) = (args.vmm, args.disk) {
-        return run_vm(backend, disk, &args);
+        return run_vm(
+            backend,
+            disk.to_path_buf(),
+            args.firmware.map(Path::to_path_buf),
+            &args,
+        );
     }
 
     let layout_dir = match args.layout_dir_override {
@@ -144,6 +150,17 @@ pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
 
     // Now the image is in the layout. Introspect to find the target type.
     let profile = umf_builder::introspect::introspect(&layout, args.reference)?;
+
+    // Bootable-OS image: project it to a disk (cached) and boot it in a VM —
+    // no `--disk` needed. `run` auto-compiles on demand, the inverse of `build`.
+    if matches!(profile.kind, umf_core::l0::L0Kind::Bootable) {
+        return run_bootable(&layout, args.reference, &profile.manifest_digest, &args);
+    }
+    // `--vmm` is only meaningful for a bootable image or an explicit `--disk`;
+    // on a container it's a user error.
+    if args.vmm.is_some() {
+        return Err(CliRunError::VmmWithoutDisk);
+    }
     dispatch_runnable(args.reference, &profile.kind)?;
 
     let options = umf_engine::RunOptions {
@@ -183,7 +200,12 @@ pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
 /// Hypervisor) are wired in; the trait abstraction in `umf-vmm`
 /// keeps the dispatch site free of backend-specific code beyond
 /// the constructor selection.
-fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunError> {
+fn run_vm(
+    backend: &str,
+    disk: PathBuf,
+    firmware: Option<PathBuf>,
+    args: &RunArgs<'_>,
+) -> Result<i32, CliRunError> {
     use umf_vmm::{
         BootSource, ControlMode, DisplayMode, SerialMode, VmRuntime, VmSpec,
         backends::{cloud_hypervisor::CloudHypervisorRuntime, qemu::QemuRuntime},
@@ -196,8 +218,8 @@ fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunE
 
     let spec = VmSpec {
         boot: BootSource::Disk {
-            path: disk.to_path_buf(),
-            firmware: args.firmware.map(Path::to_path_buf),
+            path: disk.clone(),
+            firmware,
         },
         memory_mib: args.memory.unwrap_or(1024),
         cpus: args.cpus.unwrap_or(2),
@@ -254,6 +276,62 @@ fn run_vm(backend: &str, disk: &Path, args: &RunArgs<'_>) -> Result<i32, CliRunE
             Err(e)
         }
     }
+}
+
+/// Bootable-OS run: project the image to a disk (cached) via the `umf-compile`
+/// projector, then boot the disk in a VM. The fused equivalent of
+/// `umf compile <ref>` followed by `umf run --vmm=qemu --disk <block>`.
+fn run_bootable(
+    layout: &ImageLayout,
+    reference: &str,
+    image_digest: &str,
+    args: &RunArgs<'_>,
+) -> Result<i32, CliRunError> {
+    use umf_compile::DiskGeometry;
+
+    // Default geometry, matching `umf compile`. The block is sparse and
+    // content-addressed on (image digest + geometry), so a repeat `run` of the
+    // same image reuses the cached block.
+    let geometry = DiskGeometry {
+        disk_size_bytes: 2 * 1024 * 1024 * 1024,
+        esp_size_bytes: 500 * 1024 * 1024,
+    };
+    let variant = format!(
+        "{:016x}{:016x}",
+        geometry.disk_size_bytes, geometry.esp_size_bytes
+    );
+    let block = layout.block_cache_path(image_digest, &variant)?;
+    if block.is_file() {
+        info!(block = %block.display(), "bootable block cache hit");
+    } else {
+        info!(reference, "compiling bootable image before boot");
+        umf_compile::compile_image(layout, reference, &block, geometry, None)?;
+    }
+    println!("Compiled {reference} -> {} ; booting…", block.display());
+
+    // UEFI firmware: the `--firmware` override, else an OVMF blob discovered on
+    // the host. QEMU defaults to SeaBIOS, which can't boot a UEFI/GPT disk.
+    let firmware = match args.firmware {
+        Some(p) => p.to_path_buf(),
+        None => find_ovmf_firmware().ok_or(CliRunError::NoOvmfFirmware)?,
+    };
+    let backend = args.vmm.unwrap_or("qemu");
+    run_vm(backend, block, Some(firmware), args)
+}
+
+/// Probe the well-known host paths for a single-file OVMF/UEFI firmware blob
+/// usable with QEMU's `-bios`, returning the first that exists. (Split
+/// CODE/VARS pflash layouts aren't wired into the spawn path yet — those hosts
+/// pass `--firmware` explicitly.)
+fn find_ovmf_firmware() -> Option<PathBuf> {
+    const CANDIDATES: &[&str] = &[
+        "/usr/share/OVMF/OVMF.fd",
+        "/usr/share/qemu/OVMF.fd",
+        "/usr/share/edk2/ovmf/OVMF.fd",
+        "/usr/share/edk2-ovmf/OVMF.fd",
+        "/usr/share/ovmf/OVMF.fd",
+    ];
+    CANDIDATES.iter().map(PathBuf::from).find(|p| p.is_file())
 }
 
 /// Parse `host:guest` or `host:guest/proto` (proto in {tcp, udp},

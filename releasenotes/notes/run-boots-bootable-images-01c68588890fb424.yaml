@@ -1,0 +1,20 @@
+---
+features:
+  - |
+    ``umf run`` is now label-polymorphic for bootable images. Pointed at a
+    ``type=bootable`` image, it projects the image to a disk on demand (via the
+    ``umf compile`` projector, into the content-addressed block cache so a
+    repeat run reuses the disk) and boots it in a VM — no ``--disk`` needed and
+    no separate ``umf compile`` step. This is the inverse of ``build``: build
+    emits the OCI image, run projects + boots it. Container images continue to
+    run via the in-process libcontainer runtime exactly as before.
+
+    UEFI firmware is resolved automatically: ``--firmware PATH`` if given, else
+    a host OVMF blob is discovered (QEMU defaults to SeaBIOS, which can't boot a
+    UEFI/GPT disk). The VMM backend defaults to ``qemu`` and can be selected
+    with ``--vmm``.
+upgrade:
+  - |
+    ``umf run --vmm`` no longer requires ``--disk`` — a bootable image reference
+    is sufficient (it is auto-compiled). ``--vmm`` on a container, with no
+    ``--disk``, is still rejected (a container can't boot in a VM).
