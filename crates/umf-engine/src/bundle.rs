@@ -30,11 +30,10 @@
 //! - **Cache reuse.** Each call re-unpacks the layers into a fresh
 //!   tempdir. Caching is a future optimisation.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use flate2::read::GzDecoder;
 use oci_client::manifest::{OciImageManifest, OciManifest};
 use oci_spec::runtime::{
     Capability, LinuxBuilder, LinuxCapabilitiesBuilder, LinuxIdMappingBuilder,
@@ -480,170 +479,14 @@ fn unpack_layers_into(
 
 /// Unpack `blob` (a gzipped tar) into `dst`, applying OCI whiteouts.
 ///
-/// Whiteout rules per the image-spec layer-filesystem changes section:
-///
-/// - `.wh.<name>` in a directory ⇒ delete `<name>` from the lower stack.
-/// - `.wh..wh..opq` in a directory ⇒ this directory becomes "opaque":
-///   discard all lower entries in this directory before unpacking the
-///   rest of the layer's entries for it.
-///
-/// Both markers themselves are *not* written to disk.
+/// Delegates to `umf_oci::materialize::apply_layer` — the single,
+/// containment-checked implementation of OCI layer extraction and whiteout
+/// handling (`.wh.<name>` removals and `.wh..wh..opq` opaque-directory clears),
+/// shared with the `umf compile` projection path so the two can no longer drift
+/// (a containment fix lands in exactly one place). This crate keeps only the
+/// media-type gate, in [`unpack_layers_into`].
 fn unpack_layer_into(blob: &[u8], dst: &Path) -> Result<(), EngineError> {
-    // First pass: collect whiteout markers so we can apply them before
-    // unpacking the layer's normal entries. Two-pass keeps the logic
-    // simple and avoids order-of-iteration surprises.
-    let mut whiteouts: Vec<PathBuf> = Vec::new();
-    let mut opaques: BTreeSet<PathBuf> = BTreeSet::new();
-    {
-        let mut archive = tar::Archive::new(GzDecoder::new(blob));
-        for entry in archive.entries()? {
-            let entry = entry?;
-            let raw_path = entry.path()?;
-            if !is_contained(&raw_path) {
-                tracing::warn!(
-                    path = %raw_path.display(),
-                    "skipping layer entry whose path escapes the rootfs"
-                );
-                continue;
-            }
-            let Some(name) = raw_path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if name == ".wh..wh..opq" {
-                if let Some(parent) = raw_path.parent() {
-                    opaques.insert(parent.to_path_buf());
-                }
-            } else if let Some(stripped) = name.strip_prefix(".wh.") {
-                if let Some(parent) = raw_path.parent() {
-                    whiteouts.push(parent.join(stripped));
-                } else {
-                    whiteouts.push(PathBuf::from(stripped));
-                }
-            }
-        }
-    }
-
-    // Apply opaques first (clear lower-stack content), then whiteouts. Resolve
-    // each target with `descend_no_symlink` so a layer-planted symlink in a
-    // parent component can't make the delete escape `dst` into the host (the
-    // `.join` + `is_dir`/`exists` here would otherwise follow it).
-    for opaque in &opaques {
-        // `false`: the opaque dir must be real — `read_dir` follows a final
-        // symlink, so a symlinked opaque target is skipped, not cleared.
-        if let Some(target) = descend_no_symlink(dst, opaque, false)? {
-            if target.is_dir() {
-                for entry in fs::read_dir(&target)? {
-                    let entry = entry?;
-                    remove_path(&entry.path())?;
-                }
-            }
-        }
-    }
-    for whiteout in &whiteouts {
-        // `true`: the victim itself may be a symlink (a whiteout replacing a
-        // symlink entry) — `remove_path` unlinks it directly without following.
-        if let Some(target) = descend_no_symlink(dst, whiteout, true)? {
-            remove_path(&target)?;
-        }
-    }
-
-    // Second pass: unpack the layer's regular entries, skipping whiteout
-    // markers themselves.
-    let mut archive = tar::Archive::new(GzDecoder::new(blob));
-    archive.set_preserve_permissions(true);
-    archive.set_preserve_mtime(true);
-    archive.set_overwrite(true);
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let raw_path = entry.path()?.into_owned();
-        if !is_contained(&raw_path) {
-            // Already warned in the whiteout pass; never write outside dst.
-            continue;
-        }
-        let Some(name) = raw_path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if name == ".wh..wh..opq" || name.starts_with(".wh.") {
-            continue;
-        }
-        // `unpack_in` resolves the entry path against `dst`, refusing (and
-        // returning `Ok(false)`) any entry that would escape it — the
-        // traversal-safe counterpart to `unpack`, which the `tar` crate
-        // documents as performing no such check. It also creates the
-        // needed intermediate directories under `dst`. The `is_contained`
-        // gate above is belt-and-suspenders for the same property.
-        if !entry.unpack_in(dst)? {
-            tracing::warn!(
-                path = %raw_path.display(),
-                "tar refused to unpack layer entry (path escaped rootfs)"
-            );
-        }
-    }
-
-    Ok(())
-}
-
-/// Reject paths that would escape the unpack root. OCI layer tarballs are
-/// untrusted input (pulled from a registry), so every path we derive from
-/// one — whether to write a file or to apply a whiteout removal under
-/// `dst` — must be a pure relative descent: no `..` parent-escapes, no
-/// absolute root, no platform prefix.
-fn is_contained(path: &Path) -> bool {
-    use std::path::Component;
-    path.components()
-        .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-}
-
-/// Resolve a whiteout target *inside* `dst`, refusing to traverse symlinks.
-///
-/// `is_contained` rejects `..`/absolute components, but a whiteout under a
-/// directory that an earlier layer entry made a *symlink* (`evil -> /host`)
-/// would still let `is_dir`/`exists`/`remove_*` follow it out of `dst` and
-/// delete host files. This walks the path component by component and returns
-/// `None` (skip the delete) if any **intermediate** component is a symlink, or
-/// any component is missing. `allow_final_symlink` permits the last component to
-/// be a symlink (a whiteout that unlinks a symlink entry directly); the opaque
-/// clear passes `false` because `read_dir` follows a final symlink.
-fn descend_no_symlink(
-    dst: &Path,
-    rel: &Path,
-    allow_final_symlink: bool,
-) -> Result<Option<PathBuf>, EngineError> {
-    use std::path::Component;
-    let mut normals = Vec::new();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(c) => normals.push(c),
-            Component::CurDir => {}
-            // `is_contained` already rejected these at collection time; treat
-            // defensively as "not safe to descend".
-            _ => return Ok(None),
-        }
-    }
-    let mut cur = dst.to_path_buf();
-    for (i, c) in normals.iter().enumerate() {
-        cur.push(c);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                let is_final = i + 1 == normals.len();
-                return Ok((is_final && allow_final_symlink).then_some(cur));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(EngineError::from(e)),
-        }
-    }
-    Ok(Some(cur))
-}
-
-fn remove_path(p: &Path) -> Result<(), EngineError> {
-    let meta = fs::symlink_metadata(p)?;
-    if meta.is_dir() {
-        fs::remove_dir_all(p)?;
-    } else {
-        fs::remove_file(p)?;
-    }
-    Ok(())
+    umf_oci::materialize::apply_layer(blob, dst).map_err(EngineError::from)
 }
 
 // ── OCI runtime spec construction ───────────────────────────────────────────
@@ -987,15 +830,6 @@ mod tests {
         enc.write_all(&tar_bytes).expect("gz write");
         enc.finish().expect("gz finish");
         out
-    }
-
-    #[test]
-    fn is_contained_rejects_escapes() {
-        assert!(is_contained(Path::new("usr/local/bin/hi")));
-        assert!(is_contained(Path::new("./etc/foo")));
-        assert!(!is_contained(Path::new("../escape.txt")));
-        assert!(!is_contained(Path::new("foo/../../escape")));
-        assert!(!is_contained(Path::new("/etc/passwd")));
     }
 
     #[test]

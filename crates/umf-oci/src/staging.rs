@@ -94,7 +94,7 @@ impl BuildStaging {
         // dispatch to GzDecoder when the archive is gzipped.
         let mut reader = std::io::BufReader::new(source);
         let mut peek = [0u8; 2];
-        let peeked = read_exact_or_eof(&mut reader, &mut peek)?;
+        let peeked = crate::materialize::read_full(&mut reader, &mut peek)?;
         let gzipped = peeked == 2 && peek == [0x1f, 0x8b];
 
         // We can't easily put the peeked bytes back into the BufReader — work
@@ -126,19 +126,6 @@ impl BuildStaging {
             .unpack(self.dir.path())
             .map_err(StagingError::Unpack)
     }
-}
-
-fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match reader.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────────

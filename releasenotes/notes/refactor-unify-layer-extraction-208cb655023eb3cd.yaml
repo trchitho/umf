@@ -1,0 +1,16 @@
+---
+security:
+  - |
+    **Unified OCI layer extraction onto a single containment-checked
+    implementation.** The container engine (``umf-engine``) previously carried
+    its own copy of the layer-unpacking + whiteout (``.wh.``/``.wh..wh..opq``)
+    machinery, separate from the one in ``umf-oci`` used by the ``umf compile``
+    projection path. The two had already begun to diverge (different handling of
+    malformed path components, and a two-pass vs one-pass merge order). The
+    engine now delegates to ``umf_oci::materialize::apply_layer``, so every
+    symlink-containment guard for untrusted registry tarballs lives in exactly
+    one place and a fix can no longer be applied to one path but forgotten on
+    the other. No change to the security guarantees — the adversarial
+    symlink-escape / path-traversal regression tests pass against the unified
+    implementation — and base-layer unpacking no longer decompresses each layer
+    twice.

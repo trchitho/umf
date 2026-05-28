@@ -216,8 +216,9 @@ fn remove_path(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Read until `buf` is full or EOF; returns bytes filled.
-fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
+/// Read until `buf` is full or EOF; returns bytes filled. Shared with
+/// [`crate::staging`], which uses it for the same gzip-magic peek.
+pub(crate) fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     let mut filled = 0;
     while filled < buf.len() {
         match reader.read(&mut buf[filled..]) {
