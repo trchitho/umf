@@ -1,0 +1,13 @@
+---
+fixes:
+  - |
+    **Container builds no longer produce incorrect images on a partial cache
+    hit.** When an earlier step in a stage was served from the layer cache but a
+    later ``RUN`` missed, that ``RUN`` executed against an overlay whose lower
+    stack was missing the cache-adopted layers — it saw only the base image, not
+    the cumulative filesystem — and the wrong result was then cached under a
+    legitimate key. The builder now detects this hazard and rebuilds the stage
+    with cache *lookups* disabled, so every step re-executes against the correct
+    filesystem; layer stores stay enabled, so the cache repopulates and the next
+    identical build is once again an all-hit fast path. The common
+    edit-a-late-step rebuild is the case this fixes.

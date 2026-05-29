@@ -69,6 +69,13 @@ pub(crate) struct BuildState {
     /// layer once the init system is known. Empty for stages without
     /// `ENABLE`/`DISABLE`.
     pub(crate) pending_units: Vec<UnitAction>,
+    /// Set once any step has been satisfied from the cache via
+    /// [`Self::adopt_cached_layer`]. An adopted layer is recorded in
+    /// `new_layers` but has no `upper_guards` entry, so the overlay lower
+    /// stack no longer reflects it — a subsequent `RUN` would execute against
+    /// an incomplete filesystem. `build_one_stage` checks this to detect a
+    /// partial-hit hazard and rebuild the stage without cache lookups.
+    pub(crate) adopted_from_cache: bool,
 }
 
 impl BuildState {
@@ -87,6 +94,7 @@ impl BuildState {
             current_shell: vec!["/bin/sh".to_string(), "-c".to_string()],
             init_system: None,
             pending_units: Vec::new(),
+            adopted_from_cache: false,
         }
     }
 
@@ -163,16 +171,17 @@ impl BuildState {
     /// the lower-layer data is already present in the cumulative
     /// layout layer chain.
     ///
-    /// (Strictly speaking, dropping `upper_guards` means subsequent
-    /// RUN steps within the same build won't see this layer's
-    /// contents in their overlay's lower stack — they will however
-    /// see the *base* image's contents. For the rebuild-with-cache
-    /// scenario this is fine: a no-change rebuild has all subsequent
-    /// steps cache-hit too, so they never look at the overlay. The
-    /// PARTIAL cache miss case is a known limitation tracked as a
-    /// follow-up; the cache invalidates conservatively in any case
-    /// where parent state shifts.)
+    /// Dropping `upper_guards` means subsequent RUN steps within the same
+    /// build won't see this layer's contents in their overlay lower stack —
+    /// only the *base* image's. For a no-change rebuild that's fine (every
+    /// subsequent step is a cache hit too, so none mounts an overlay). The
+    /// partial-hit case — a later RUN *misses* after an earlier step was
+    /// adopted — would otherwise execute against an incomplete filesystem;
+    /// [`Self::adopted_from_cache`] flags that this has happened so
+    /// `build_one_stage` can rebuild the stage with cache lookups disabled
+    /// (every step re-executes, repopulating `upper_guards` correctly).
     pub(crate) fn adopt_cached_layer(&mut self, layer: LayerSource, history_line: String) {
+        self.adopted_from_cache = true;
         self.new_layers.push(layer);
         self.image_config.history.push(HistoryEntry {
             created: Some(now_rfc3339()),
@@ -220,5 +229,33 @@ pub(crate) mod test_support {
             .last()
             .expect("at least one upper guard")
             .path()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adopt_cached_layer_flags_partial_hit_hazard() {
+        let mut state = test_support::empty_state();
+        assert!(!state.adopted_from_cache, "fresh state has adopted nothing");
+
+        let td = tempfile::tempdir().expect("tempdir");
+        std::fs::write(td.path().join("f"), b"x").expect("write");
+        let layer = LayerSource::from_directory(td.path()).expect("layer from dir");
+
+        state.adopt_cached_layer(layer, "RUN cached".to_string());
+
+        assert!(
+            state.adopted_from_cache,
+            "adopting a cached layer must set the partial-hit hazard flag"
+        );
+        // The adopted layer is recorded in the chain but has NO upper-dir guard
+        // — exactly the asymmetry that makes a later RUN's overlay incomplete,
+        // which `build_one_stage` detects via this flag and rebuilds around.
+        assert_eq!(state.new_layers.len(), 1);
+        assert!(state.upper_guards.is_empty());
     }
 }

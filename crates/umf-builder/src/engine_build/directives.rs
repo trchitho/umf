@@ -94,6 +94,18 @@ fn truncate_for_prompt(s: &str, max: usize) -> String {
     }
 }
 
+/// Outcome of applying one directive.
+pub(crate) enum StepFlow {
+    /// Directive applied; proceed to the next step.
+    Continue,
+    /// A `RUN` missed the cache *after* an earlier step in the stage was
+    /// adopted from cache, so the overlay lower stack is missing layers and
+    /// executing here would build against an incomplete filesystem. The caller
+    /// must discard this attempt and rebuild the stage with cache lookups
+    /// disabled so every step re-executes and `upper_guards` is complete.
+    RebuildWithoutCache,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_directive(
     state: &mut BuildState,
@@ -106,41 +118,59 @@ pub(crate) fn apply_directive(
     cache: &StepCache,
     produced: &BTreeMap<String, String>,
     secrets: &ResolvedSecrets,
-) -> Result<(), EngineBuildError> {
+    lookup_cache: bool,
+) -> Result<StepFlow, EngineBuildError> {
     match directive {
-        Directive::Run(run) => {
-            apply_run(state, run, bundle, runtime, step_n, layout, cache, secrets)
-        }
-        Directive::Add(add) => apply_add(state, add, context_dir, layout, cache, produced),
+        Directive::Run(run) => apply_run(
+            state,
+            run,
+            bundle,
+            runtime,
+            step_n,
+            layout,
+            cache,
+            secrets,
+            lookup_cache,
+        ),
+        Directive::Add(add) => apply_add(
+            state,
+            add,
+            context_dir,
+            layout,
+            cache,
+            produced,
+            lookup_cache,
+        )
+        .map(|()| StepFlow::Continue),
         Directive::Workdir(wd) => {
             apply_workdir(state, wd);
-            Ok(())
+            Ok(StepFlow::Continue)
         }
         Directive::User(u) => {
             apply_user(state, u);
-            Ok(())
+            Ok(StepFlow::Continue)
         }
         Directive::Env(e) => {
             apply_env(state, e);
-            Ok(())
+            Ok(StepFlow::Continue)
         }
         Directive::Arg(_) => {
             // ARG sets a build-time variable; in this revision we don't
             // expand `${VAR}` in RUN commands, so ARG is effectively a
             // no-op beyond appearing in history. Future enhancement:
             // track ARGs and substitute them in shell-form RUN.
-            state.push_metadata_history("ARG (no-op in #76)".to_string());
-            Ok(())
+            state.push_metadata_history("ARG (no-op)".to_string());
+            Ok(StepFlow::Continue)
         }
         Directive::Shell(s) => {
             apply_shell(state, s);
-            Ok(())
+            Ok(StepFlow::Continue)
         }
         Directive::Label(l) => {
             apply_label(state, l);
-            Ok(())
+            Ok(StepFlow::Continue)
         }
-        Directive::Entrypoint(ep) => apply_entrypoint(state, &ep.init),
+        Directive::Entrypoint(ep) => apply_entrypoint(state, &ep.init).map(|()| StepFlow::Continue),
         // Container-target rejections.
         Directive::Bootloader(_) => Err(EngineBuildError::BootChainDirective {
             directive: "BOOTLOADER",
@@ -148,22 +178,21 @@ pub(crate) fn apply_directive(
         Directive::Rootfs(_) => Err(EngineBuildError::BootChainDirective {
             directive: "ROOTFS",
         }),
-        // UMF-native semantics — implemented in #78.
         Directive::Expose(e) => {
             apply_expose(state, e);
-            Ok(())
+            Ok(StepFlow::Continue)
         }
         Directive::Enable(e) => {
             apply_enable(state, e);
-            Ok(())
+            Ok(StepFlow::Continue)
         }
         Directive::Disable(d) => {
             apply_disable(state, d);
-            Ok(())
+            Ok(StepFlow::Continue)
         }
-        Directive::Hostname(h) => apply_hostname(state, h),
-        Directive::Locale(l) => apply_locale(state, l),
-        Directive::Timezone(t) => apply_timezone(state, t),
+        Directive::Hostname(h) => apply_hostname(state, h).map(|()| StepFlow::Continue),
+        Directive::Locale(l) => apply_locale(state, l).map(|()| StepFlow::Continue),
+        Directive::Timezone(t) => apply_timezone(state, t).map(|()| StepFlow::Continue),
     }
 }
 
@@ -177,7 +206,8 @@ fn apply_run(
     layout: &ImageLayout,
     cache: &StepCache,
     secrets: &ResolvedSecrets,
-) -> Result<(), EngineBuildError> {
+    lookup_cache: bool,
+) -> Result<StepFlow, EngineBuildError> {
     // Build argv: exec form → as-is; shell form → current_shell + command.
     let (argv, history_summary) = match &run.command {
         RunCommand::Shell(spanned) => {
@@ -236,7 +266,8 @@ fn apply_run(
         user.as_deref(),
         &referenced_secret_ids,
     );
-    if let Some(entry) = cache.lookup(&key)
+    if lookup_cache
+        && let Some(entry) = cache.lookup(&key)
         && let Some(reused) = layer_from_cache(layout, &entry)?
     {
         info!(
@@ -244,7 +275,17 @@ fn apply_run(
             "engine build: RUN cache hit (skipping execution)"
         );
         state.adopt_cached_layer(reused, entry.history_line);
-        return Ok(());
+        return Ok(StepFlow::Continue);
+    }
+
+    // Cache miss (or lookups disabled for this attempt). If an earlier step in
+    // this stage was satisfied from cache, its layer is in `new_layers` but not
+    // in `upper_guards`, so the overlay below would be missing it — executing
+    // here would build against an incomplete filesystem and silently cache the
+    // wrong result. Bail; `build_one_stage` rebuilds the stage without cache
+    // lookups so every step re-executes against a correct overlay.
+    if state.adopted_from_cache {
+        return Ok(StepFlow::RebuildWithoutCache);
     }
 
     // Set up the overlay (stacked lowers = previous uppers + the base
@@ -288,6 +329,8 @@ fn apply_run(
 
     let upper = overlay.persist_upper()?;
     let layer = state.push_new_layer(upper, history_summary.clone())?;
+    // Store unconditionally (even on a cache-lookups-disabled rebuild) so the
+    // cache repopulates and the next identical build is an all-hit fast path.
     cache.store(
         &key,
         &CachedStep {
@@ -297,7 +340,7 @@ fn apply_run(
             history_line: history_summary,
         },
     )?;
-    Ok(())
+    Ok(StepFlow::Continue)
 }
 
 fn apply_add(
@@ -307,6 +350,7 @@ fn apply_add(
     layout: &ImageLayout,
     cache: &StepCache,
     produced: &BTreeMap<String, String>,
+    lookup_cache: bool,
 ) -> Result<(), EngineBuildError> {
     // Reject URL sources for #76; they land in a follow-up.
     let src_path_str = match &add.source {
@@ -329,6 +373,7 @@ fn apply_add(
             layout,
             cache,
             produced,
+            lookup_cache,
         );
     }
 
@@ -348,7 +393,8 @@ fn apply_add(
     let src_digest = add_source_digest(&src_abs)?;
     let parent = parent_state_hash(state);
     let key = add_cache_key(&parent, &src_digest, &dst);
-    if let Some(entry) = cache.lookup(&key)
+    if lookup_cache
+        && let Some(entry) = cache.lookup(&key)
         && let Some(reused) = layer_from_cache(layout, &entry)?
     {
         info!("engine build: ADD cache hit (skipping copy)");
@@ -402,6 +448,7 @@ fn apply_add(
 /// Cache key folds in the producing stage's manifest digest plus the
 /// requested source path inside it — so changes to the upstream stage
 /// invalidate downstream consumers naturally.
+#[allow(clippy::too_many_arguments)]
 fn apply_add_from_stage(
     state: &mut BuildState,
     src_path_str: &str,
@@ -410,6 +457,7 @@ fn apply_add_from_stage(
     layout: &ImageLayout,
     cache: &StepCache,
     produced: &BTreeMap<String, String>,
+    lookup_cache: bool,
 ) -> Result<(), EngineBuildError> {
     let history_line = format!("ADD --from={from_stage} {src_path_str} {dst}");
 
@@ -430,7 +478,8 @@ fn apply_add_from_stage(
     // layer blob.
     let parent = parent_state_hash(state);
     let key = cross_stage_add_cache_key(&parent, &producer_manifest_digest, src_path_str, dst);
-    if let Some(entry) = cache.lookup(&key)
+    if lookup_cache
+        && let Some(entry) = cache.lookup(&key)
         && let Some(reused) = layer_from_cache(layout, &entry)?
     {
         info!("engine build: ADD --from cache hit (skipping copy)");

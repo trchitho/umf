@@ -49,7 +49,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use tracing::info;
+use tracing::{debug, info};
 use umf_core::ast::{Ast, Directive, FromSource};
 use umf_engine::backends::LibcontainerRuntime;
 use umf_engine::bundle::{Bundle, BundleOptions, LayerStrategy};
@@ -71,7 +71,7 @@ mod util;
 
 use base_image::{pull_into_layout, resolve_base_image};
 use cache::StepCache;
-use directives::{apply_directive, classify_directive, describe_directive};
+use directives::{StepFlow, apply_directive, classify_directive, describe_directive};
 use secrets::{ResolvedSecrets, resolve_secrets};
 use state::BuildState;
 use units::materialise_pending_units;
@@ -436,8 +436,6 @@ async fn build_one_stage(
     info!(from = %from_ref_str, stage_ref = %stage_ref, "engine build: stage starting");
     let canonical_from = pull_into_layout(layout, &from_ref_str).await?;
 
-    let base = resolve_base_image(layout, &canonical_from)?;
-
     let bundle_opts = BundleOptions {
         hostname: "umf-build".to_string(),
         rootless: false,
@@ -445,54 +443,80 @@ async fn build_one_stage(
         host_gid: 0,
         layer_strategy: LayerStrategy::from_env(),
     };
-    let mut bundle = Bundle::from_image(layout, &canonical_from, &bundle_opts)?;
-
-    let mut state = BuildState::new(base);
-    let mut step_n: u32 = 0;
     let step_total = u32::try_from(stage.directives.len()).unwrap_or(u32::MAX);
 
-    for directive in &stage.directives {
-        step_n += 1;
-        if let Some(h) = hook {
-            let info = umf_engine::StepInfo {
-                stage_index,
-                stage_total,
-                step_index: step_n,
-                step_total,
-                kind: classify_directive(directive),
-                description: describe_directive(directive),
-            };
-            if matches!(h.before_step(&info), umf_engine::HookAction::Abort) {
-                return Err(EngineBuildError::Engine(EngineError::BuildAborted {
+    // Build the stage with the step cache enabled. If a RUN misses the cache
+    // after an earlier step was adopted from it, the overlay lower stack is
+    // incomplete (see `BuildState::adopted_from_cache`); we discard the attempt
+    // and rebuild with cache *lookups* disabled so every step re-executes
+    // against a correct overlay. Stores stay on, so the cache repopulates and
+    // the next identical build is an all-hit fast path. At most one rebuild.
+    let mut lookup_cache = true;
+    let mut state = loop {
+        let base = resolve_base_image(layout, &canonical_from)?;
+        let mut bundle = Bundle::from_image(layout, &canonical_from, &bundle_opts)?;
+        let mut state = BuildState::new(base);
+        let mut rebuild_without_cache = false;
+        let mut step_n: u32 = 0;
+
+        for directive in &stage.directives {
+            step_n += 1;
+            if let Some(h) = hook {
+                let info = umf_engine::StepInfo {
                     stage_index,
+                    stage_total,
                     step_index: step_n,
-                }));
+                    step_total,
+                    kind: classify_directive(directive),
+                    description: describe_directive(directive),
+                };
+                if matches!(h.before_step(&info), umf_engine::HookAction::Abort) {
+                    return Err(EngineBuildError::Engine(EngineError::BuildAborted {
+                        stage_index,
+                        step_index: step_n,
+                    }));
+                }
+            }
+            let flow = apply_directive(
+                &mut state,
+                directive,
+                context_dir,
+                &mut bundle,
+                runtime,
+                step_n,
+                layout,
+                cache,
+                produced,
+                secrets,
+                lookup_cache,
+            )?;
+            if matches!(flow, StepFlow::RebuildWithoutCache) {
+                rebuild_without_cache = true;
+                break;
+            }
+            if let Some(h) = hook {
+                let info = umf_engine::StepInfo {
+                    stage_index,
+                    stage_total,
+                    step_index: step_n,
+                    step_total,
+                    kind: classify_directive(directive),
+                    description: describe_directive(directive),
+                };
+                h.after_step(&info);
             }
         }
-        apply_directive(
-            &mut state,
-            directive,
-            context_dir,
-            &mut bundle,
-            runtime,
-            step_n,
-            layout,
-            cache,
-            produced,
-            secrets,
-        )?;
-        if let Some(h) = hook {
-            let info = umf_engine::StepInfo {
-                stage_index,
-                stage_total,
-                step_index: step_n,
-                step_total,
-                kind: classify_directive(directive),
-                description: describe_directive(directive),
-            };
-            h.after_step(&info);
+
+        if rebuild_without_cache {
+            debug!(
+                stage_ref = %stage_ref,
+                "engine build: partial cache hit would build on an incomplete overlay; rebuilding stage without cache lookups"
+            );
+            lookup_cache = false;
+            continue;
         }
-    }
+        break state;
+    };
 
     // Materialise any queued ENABLE/DISABLE actions as a final
     // synthesised layer — done now so the init-system check has the
