@@ -141,7 +141,7 @@ jobs:
       - name: Upload artifact
         # Each target's archive lands in its own workflow artifact so
         # the publish job can collect them all without name conflicts.
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: umf-${{ matrix.target }}
           path: |
@@ -164,7 +164,7 @@ jobs:
           fi
 
       - name: Download build artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v7
         with:
           # No name filter = download every artifact from this run.
           path: artifacts
@@ -185,7 +185,7 @@ jobs:
           ls -la assets/
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.tag.outputs.tag_name }}
           name: ${{ steps.tag.outputs.tag_name }}
