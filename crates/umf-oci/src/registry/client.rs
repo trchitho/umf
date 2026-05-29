@@ -17,6 +17,7 @@
 
 use std::future::Future;
 use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use http::HeaderValue;
 use oci_client::Reference;
@@ -44,6 +45,73 @@ pub const ACCEPTED_MANIFEST_MEDIA_TYPES: &[&str] = &[
     IMAGE_MANIFEST_MEDIA_TYPE,
     IMAGE_MANIFEST_LIST_MEDIA_TYPE,
 ];
+
+/// Hard per-blob ceiling for a single pulled blob. A hostile or MITM'd registry
+/// can advertise a tiny `size` in the manifest and then stream unbounded bytes;
+/// 8 GiB comfortably exceeds any real layer/config blob while bounding the
+/// worst-case memory a single blob can consume.
+const MAX_BLOB_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+/// Byte ceiling to enforce while pulling a blob of declared `size`: the smaller
+/// of the declared size and [`MAX_BLOB_BYTES`]. A non-positive declared size
+/// (absent / bogus) falls back to the hard ceiling.
+fn blob_byte_cap(declared_size: i64) -> u64 {
+    let declared = u64::try_from(declared_size).unwrap_or(0);
+    if declared == 0 {
+        MAX_BLOB_BYTES
+    } else {
+        declared.min(MAX_BLOB_BYTES)
+    }
+}
+
+/// A [`tokio::io::AsyncWrite`] that appends into an in-memory buffer but fails
+/// the moment more than `cap` bytes are written — so an over-sized or
+/// over-streaming blob is rejected *before* the rest is buffered, rather than
+/// growing the buffer unboundedly to OOM.
+struct CappedBuf {
+    buf: Vec<u8>,
+    cap: u64,
+}
+
+impl CappedBuf {
+    fn with_cap(cap: u64) -> Self {
+        // Pre-allocate modestly — never the (attacker-controlled) declared size.
+        let initial = cap.min(8 * 1024 * 1024) as usize;
+        Self {
+            buf: Vec::with_capacity(initial),
+            cap,
+        }
+    }
+
+    fn into_inner(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl tokio::io::AsyncWrite for CappedBuf {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        if self.buf.len() as u64 + data.len() as u64 > self.cap {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("blob exceeds its {}-byte size ceiling", self.cap),
+            )));
+        }
+        self.buf.extend_from_slice(data);
+        Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
 
 /// High-level OCI registry client.
 ///
@@ -260,14 +328,19 @@ impl RegistryClient {
             .auth(reference, auth, oci_client::RegistryOperation::Pull)
             .await?;
 
-        // oci-client's `pull_blob` streams to an AsyncWrite. Stage to a temp
-        // file in the layout's blobs dir, then rename into place via the
-        // layout API so we get digest verification + atomic placement.
-        let mut buf = Vec::with_capacity(descriptor.size.max(0) as usize);
+        // Stream the blob through a capped sink: a hostile or MITM'd registry
+        // can advertise a tiny `size` and then stream unbounded bytes, which the
+        // previous `Vec::with_capacity(size)` + `pull_blob` buffered straight to
+        // OOM (the declared size was never enforced as a ceiling on bytes
+        // actually read). Cap at the smaller of the declared size and
+        // `MAX_BLOB_BYTES` and abort the instant the stream exceeds it.
+        // `write_blob_with_digest` still verifies the content against its digest
+        // on the way into the cache, so integrity is unchanged.
+        let mut sink = CappedBuf::with_cap(blob_byte_cap(descriptor.size));
         self.inner
-            .pull_blob(reference, descriptor, &mut buf)
+            .pull_blob(reference, descriptor, &mut sink)
             .await?;
-        layout.write_blob_with_digest(&buf, &descriptor.digest)
+        layout.write_blob_with_digest(&sink.into_inner(), &descriptor.digest)
     }
 
     fn push_manifest_tree<'a>(
@@ -355,6 +428,28 @@ mod tests {
     #[test]
     fn registry_client_is_constructible() {
         let _c = RegistryClient::new();
+    }
+
+    #[test]
+    fn blob_byte_cap_clamps_declared_size() {
+        // Bogus / absent declared sizes fall back to the hard ceiling.
+        assert_eq!(blob_byte_cap(-1), MAX_BLOB_BYTES);
+        assert_eq!(blob_byte_cap(0), MAX_BLOB_BYTES);
+        assert_eq!(blob_byte_cap(i64::MAX), MAX_BLOB_BYTES);
+        // A sane declared size is honoured as the ceiling.
+        assert_eq!(blob_byte_cap(4096), 4096);
+    }
+
+    #[tokio::test]
+    async fn capped_buf_rejects_overflow() {
+        use tokio::io::AsyncWriteExt as _;
+        let mut sink = CappedBuf::with_cap(4);
+        sink.write_all(b"ok").await.expect("under cap");
+        // A registry that streams past the declared ceiling is rejected before
+        // the buffer grows further — this is the DoS guard.
+        let err = sink.write_all(b"toolong").await.expect_err("over cap");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(sink.into_inner().len() <= 4);
     }
 
     #[test]

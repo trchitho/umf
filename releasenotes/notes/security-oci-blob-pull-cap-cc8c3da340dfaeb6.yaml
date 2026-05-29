@@ -1,0 +1,11 @@
+---
+security:
+  - |
+    **`umf pull` / `umf build` now cap the bytes read for a single blob.** The
+    registry pull path buffered each blob into an unbounded ``Vec`` and never
+    enforced the manifest's declared ``size`` as a ceiling on bytes actually
+    read, so a hostile or MITM'd registry could advertise a tiny size and stream
+    gigabytes — exhausting memory (OOM) before the digest check ran. Blobs are
+    now streamed through a capped sink that aborts the moment the stream exceeds
+    the smaller of the declared size and an 8 GiB hard ceiling. Content is still
+    verified against its digest on the way into the layout cache.
