@@ -675,7 +675,7 @@ fn standard_mounts() -> Result<Vec<oci_spec::runtime::Mount>, EngineError> {
             .build()
             .map_err(spec_build_error)
     }
-    Ok(vec![
+    let mut mounts = vec![
         mount("/proc", "proc", "proc", &[])?,
         mount(
             "/dev",
@@ -713,7 +713,34 @@ fn standard_mounts() -> Result<Vec<oci_spec::runtime::Mount>, EngineError> {
             "/sys",
             &["rbind", "nosuid", "noexec", "nodev", "ro"],
         )?,
-    ])
+    ];
+
+    // Bind the host's DNS config so RUN steps can resolve names through the
+    // NAT'd egress `umf-networking` wires into the container netns. This is a
+    // read-only ephemeral mount — it is never captured into a layer. We prefer
+    // systemd-resolved's real upstream list over `/etc/resolv.conf`, which on a
+    // resolved host is just the `127.0.0.53` stub — loopback, and so the
+    // container netns's *own* (empty) loopback, not the host's.
+    if let Some(src) = host_resolv_conf() {
+        // Type *must* be `"bind"` (not `"none"`): libcontainer only creates a
+        // missing destination as a regular *file* when the mount type is
+        // literally `"bind"` — otherwise it `mkdir`s the destination, and then
+        // bind-mounting a file onto a directory fails with `ENOTDIR`. Base
+        // images such as `debian:slim` ship no `/etc/resolv.conf`, so the
+        // runtime does create it here.
+        mounts.push(mount("/etc/resolv.conf", "bind", src, &["bind", "ro"])?);
+    }
+
+    Ok(mounts)
+}
+
+/// Best host `resolv.conf` to surface inside the container: systemd-resolved's
+/// real-upstream file if present, else the system one. `None` if neither
+/// exists (the build simply gets no DNS, as before).
+fn host_resolv_conf() -> Option<&'static str> {
+    ["/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
 }
 
 // ── Minimal image-config shape we read ──────────────────────────────────────

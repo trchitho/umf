@@ -69,6 +69,7 @@ umf-parser = { path = "crates/umf-parser", version = "2.5.0" }
 umf-oci = { path = "crates/umf-oci", version = "2.5.0" }
 umf-engine = { path = "crates/umf-engine", version = "2.5.0" }
 umf-vmm = { path = "crates/umf-vmm", version = "2.5.0" }
+umf-networking = { path = "crates/umf-networking", version = "2.5.0" }
 umf-builder = { path = "crates/umf-builder", version = "2.5.0" }
 umf-compile = { path = "crates/umf-compile", version = "2.5.0" }
 ariadne = "0.5"
@@ -93,6 +94,17 @@ oci-spec = { version = "0.9", features = ["runtime"] }
 # for rootless mapping defaults. Avoids an unsafe-extern block.
 nix = { version = "0.29", default-features = false, features = ["user", "mount", "process"] }
 tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt-multi-thread", "sync"] }
+# Container build/run networking — used by `umf-networking` to give each RUN
+# step's isolated net namespace NAT'd egress. `rtnetlink` (pure-Rust) configures
+# the veth pair, addresses and routes in-process over NETLINK_ROUTE — no `ip`
+# shell-out. The host-side NAT masquerade rule is applied via the `nft` binary
+# (allowed by the subprocess guardrail, same as `ip`): the only pure-Rust
+# option, `rustables` 0.8.7, aborts the process on send (double-closes its
+# netlink socket under nix >= 0.27, where `socket()` returns an `OwnedFd`), so
+# it is deliberately not used — `nft` also keeps us off the bindgen/libclang C
+# build dep. UMF already generates nftables rule text for EXPOSE.
+rtnetlink = "0.14"
+futures = "0.3"
 bytes = "1"
 flate2 = "1"
 http = "1"

@@ -5,7 +5,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use umf_builder::host_requirements::{
-    DetectedRuntimes, KvmStatus, compute_requirements, detect_all, verify_requirements,
+    DetectedRuntimes, ForwardPolicy, KvmStatus, NetworkEgress, SysctlState, compute_requirements,
+    detect_all, detect_network_egress, verify_requirements,
 };
 use umf_core::architecture::Architecture;
 
@@ -14,6 +15,8 @@ use umf_core::architecture::Architecture;
 pub(crate) fn run_doctor(path: Option<&Path>) -> ExitCode {
     let detected = detect_all();
     print_doctor_report(&detected);
+    println!();
+    print_network_egress_report(&detect_network_egress());
 
     // When a source is supplied, scope a per-build verdict. The path may
     // be a recipe file or a directory holding a Containerfile/Dockerfile;
@@ -109,4 +112,39 @@ fn print_doctor_report(detected: &DetectedRuntimes) {
          — always available; powers both `umf build` and `umf run` \
          without any external container CLI",
     );
+}
+
+/// Report host readiness for NAT'd egress on container `RUN` steps. None of
+/// these block a build whose `RUN` steps don't reach the network; they explain
+/// why one that does (``apt``/``git``/``curl``) might fail.
+fn print_network_egress_report(net: &NetworkEgress) {
+    println!("Container RUN-step network egress (NAT out through the host):");
+
+    match &net.nft_path {
+        Some(p) => println!("  nft: {}", p.display()),
+        None => println!(
+            "  nft: <none on PATH> — install `nftables`; the masquerade rule can't be programmed without it"
+        ),
+    }
+
+    match net.ip_forward {
+        SysctlState::Enabled => println!("  net.ipv4.ip_forward: enabled"),
+        SysctlState::Disabled => println!(
+            "  net.ipv4.ip_forward: disabled — UMF enables it per build, but a host that forces it off (sysctl) will block egress"
+        ),
+        SysctlState::Unknown => {
+            println!("  net.ipv4.ip_forward: unknown (couldn't read /proc/sys)")
+        }
+    }
+
+    match net.forward_policy {
+        ForwardPolicy::Accept => println!("  FORWARD policy: accept"),
+        ForwardPolicy::Drop => println!(
+            "  FORWARD policy: DROP — a default-drop forward chain silently blocks NAT'd egress; \
+             allow the container subnet (default 10.69.0.0/16) or the `umfv*` veths"
+        ),
+        ForwardPolicy::Unknown => println!(
+            "  FORWARD policy: unknown — re-run as root (`sudo umf doctor`) to inspect the nftables ruleset"
+        ),
+    }
 }

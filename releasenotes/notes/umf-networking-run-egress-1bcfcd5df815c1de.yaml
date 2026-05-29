@@ -1,0 +1,32 @@
+---
+features:
+  - |
+    **RUN steps now have network egress.** Container-build ``RUN`` commands (and
+    ``umf run`` containers) execute in an isolated network namespace; previously
+    that namespace had only loopback, so any step that reached the network —
+    ``apt-get``/``apk``/``dnf``, ``git clone``, ``curl`` — failed. A new
+    ``umf-networking`` crate now wires compartmentalised, NAT'd egress into each
+    container's netns: a host↔container ``veth`` pair (a per-container ``/30``
+    out of ``10.69.0.0/16``), a default route, and an ``nft`` masquerade rule so
+    the container NATs out through the host's default interface. The host network
+    namespace is never shared. Setup is best-effort — if it fails (e.g. no
+    ``CAP_NET_ADMIN``, or host forwarding is disabled) the step still runs with
+    loopback only, exactly as before. Teardown is a drop guard: the ``veth`` and
+    the per-container ``nft`` table are removed when the step finishes, leaving
+    no host network state behind.
+  - |
+    The container's ``/etc/resolv.conf`` is now bind-mounted (read-only,
+    never captured into a layer) from the host's DNS configuration, preferring
+    systemd-resolved's real upstream list (``/run/systemd/resolve/resolv.conf``)
+    over the ``127.0.0.53`` stub — which is unreachable from inside the
+    container's network namespace — so name resolution works during a build.
+upgrade:
+  - |
+    Giving a ``RUN`` step network egress requires ``CAP_NET_ADMIN`` on the host
+    (UMF's container builds already run as root) and the ``nft`` binary on
+    ``PATH`` (from ``nftables``; ``nft`` was already UMF's mechanism for EXPOSE
+    rules). The host must permit IPv4 forwarding — UMF enables
+    ``net.ipv4.ip_forward`` itself, but a host firewall with a default-drop
+    ``FORWARD`` policy will still block the NAT'd traffic. None of this is
+    required for builds whose ``RUN`` steps do not touch the network: setup is
+    best-effort and a failure is logged, not fatal.

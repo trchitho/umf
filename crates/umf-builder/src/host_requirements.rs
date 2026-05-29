@@ -239,6 +239,101 @@ fn which_on_path(name: &str) -> Option<PathBuf> {
     None
 }
 
+// ── Container RUN-step network egress ─────────────────────────────────────────
+
+/// Host readiness for giving container `RUN` steps NAT'd network egress.
+///
+/// `umf-engine` wires each `RUN`'s isolated network namespace out through the
+/// host (veth + `nft` masquerade — see the `umf-networking` crate). That needs
+/// three things on the host, surfaced here for `umf doctor`. None is fatal — a
+/// `RUN` step that doesn't touch the network builds fine without any of them,
+/// and egress setup is best-effort — but a build whose `RUN` runs `apt`/`git`
+/// on a host missing these will see the command fail, so it's worth reporting.
+#[derive(Debug, Clone)]
+pub struct NetworkEgress {
+    /// `nft` binary on `PATH` — used to program the masquerade rule.
+    pub nft_path: Option<PathBuf>,
+    /// `net.ipv4.ip_forward` state. UMF turns this on itself per build, but a
+    /// host whose sysctl forces it off will break egress.
+    pub ip_forward: SysctlState,
+    /// Whether a netfilter `forward`-hook chain defaults to `drop`. A
+    /// default-drop FORWARD policy silently blocks NAT'd egress and UMF can't
+    /// fix it (the operator must allow the traffic). `Unknown` when the ruleset
+    /// can't be read — typically because `umf doctor` wasn't run as root.
+    pub forward_policy: ForwardPolicy,
+}
+
+/// State of a boolean sysctl.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SysctlState {
+    /// Set to `1`.
+    Enabled,
+    /// Set to `0`.
+    Disabled,
+    /// Couldn't be read.
+    Unknown,
+}
+
+/// Default policy of the host's netfilter `forward` hook, as it affects NAT'd
+/// container egress.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardPolicy {
+    /// No `forward`-hook chain defaults to `drop` — egress will be forwarded.
+    Accept,
+    /// At least one `forward`-hook chain defaults to `drop` — NAT'd egress is
+    /// blocked until the operator adds an accept rule for it.
+    Drop,
+    /// The ruleset couldn't be inspected (no `nft`, or insufficient privilege).
+    Unknown,
+}
+
+/// Probe the host's container-egress readiness. Best-effort: the FORWARD-policy
+/// check shells out to `nft` (allowed for networking, like `ip`) and needs
+/// privilege to read the ruleset, degrading to [`ForwardPolicy::Unknown`].
+pub fn detect_network_egress() -> NetworkEgress {
+    NetworkEgress {
+        nft_path: which_on_path("nft"),
+        ip_forward: read_bool_sysctl("/proc/sys/net/ipv4/ip_forward"),
+        forward_policy: probe_forward_policy(),
+    }
+}
+
+fn read_bool_sysctl(path: &str) -> SysctlState {
+    match std::fs::read_to_string(path) {
+        Ok(s) => match s.trim() {
+            "1" => SysctlState::Enabled,
+            _ => SysctlState::Disabled,
+        },
+        Err(_) => SysctlState::Unknown,
+    }
+}
+
+fn probe_forward_policy() -> ForwardPolicy {
+    let output = std::process::Command::new("nft")
+        .args(["list", "ruleset"])
+        .output();
+    match output {
+        Ok(o) if o.status.success() => parse_forward_policy(&String::from_utf8_lossy(&o.stdout)),
+        // `nft` absent, or not permitted to read the ruleset (non-root).
+        _ => ForwardPolicy::Unknown,
+    }
+}
+
+/// Scan an `nft list ruleset` dump for a base chain hooked into `forward` whose
+/// default policy is `drop`. nft prints these on one line, e.g.
+/// `type filter hook forward priority filter; policy drop;`.
+fn parse_forward_policy(ruleset: &str) -> ForwardPolicy {
+    let blocks = ruleset.lines().any(|line| {
+        let l = line.trim();
+        l.contains("hook forward") && l.contains("policy drop")
+    });
+    if blocks {
+        ForwardPolicy::Drop
+    } else {
+        ForwardPolicy::Accept
+    }
+}
+
 // ── Tests ───────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -330,5 +425,39 @@ ADD --from=builder /work/output /usr/local/bin/output
         };
         let rendered = format!("{err}");
         assert!(rendered.contains("install `qemu-system-aarch64`"));
+    }
+
+    #[test]
+    fn forward_policy_detects_default_drop() {
+        let ruleset = "\
+table ip filter {
+	chain FORWARD {
+		type filter hook forward priority filter; policy drop;
+	}
+}
+";
+        assert_eq!(parse_forward_policy(ruleset), ForwardPolicy::Drop);
+    }
+
+    #[test]
+    fn forward_policy_accepts_when_no_forward_drop() {
+        // An `accept` forward chain plus an unrelated `drop` (input hook) must
+        // not be read as a blocking FORWARD policy.
+        let ruleset = "\
+table inet filter {
+	chain forward {
+		type filter hook forward priority filter; policy accept;
+	}
+	chain input {
+		type filter hook input priority filter; policy drop;
+	}
+}
+";
+        assert_eq!(parse_forward_policy(ruleset), ForwardPolicy::Accept);
+    }
+
+    #[test]
+    fn forward_policy_accepts_empty_ruleset() {
+        assert_eq!(parse_forward_policy(""), ForwardPolicy::Accept);
     }
 }

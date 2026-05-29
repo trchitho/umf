@@ -1,0 +1,23 @@
+[package]
+name = "umf-networking"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+homepage.workspace = true
+repository.workspace = true
+description = "Per-container NAT'd networking for UMF build/run net namespaces (pure-Rust veth over netlink + nftables masquerade)"
+
+[dependencies]
+rtnetlink = { workspace = true }
+futures = { workspace = true }
+# `sched` for setns (configure the container side of the veth from inside its
+# net namespace).
+nix = { workspace = true, features = ["sched"] }
+tokio = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+
+[lints]
+workspace = true

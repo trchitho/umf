@@ -12,6 +12,7 @@ description = "UMF-native container build engine — OCI bundle preparation + RU
 [dependencies]
 umf-core = { workspace = true }
 umf-oci = { workspace = true }
+umf-networking = { workspace = true }
 flate2 = { workspace = true }
 libcontainer = { workspace = true }
 nix = { workspace = true }

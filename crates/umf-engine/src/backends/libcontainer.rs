@@ -126,6 +126,18 @@ pub(crate) fn drive_container(
             EngineError::runtime(format!("Container build failed: {e}"), Some(Box::new(e)))
         })?;
 
+    // After `build()` the init process is forked and parked in the "created"
+    // state, so its network namespace already exists at /proc/<pid>/ns/net but
+    // nothing runs in it yet — the right moment to wire NAT'd egress in, before
+    // `start()` lets the RUN command exec. The guard is held until the end of
+    // this function (past wait + delete), then tears the veth + nft rule down.
+    //
+    // Best-effort: a setup failure (e.g. no CAP_NET_ADMIN, or a host without
+    // forwarding) is logged, not fatal — the RUN still executes with loopback
+    // only, exactly as it did before this wiring existed. Commands that need
+    // the network fail with their own clear errors.
+    let _net = setup_container_network(&container);
+
     container.start().map_err(|e| {
         EngineError::runtime(format!("Container start failed: {e}"), Some(Box::new(e)))
     })?;
@@ -137,6 +149,37 @@ pub(crate) fn drive_container(
     let _ = container.delete(true);
 
     Ok(exit_code)
+}
+
+/// Wire NAT'd egress into a freshly-built (pre-start) container's net
+/// namespace. Returns the drop guard that tears it down, or `None` if the
+/// container has no PID or setup failed (both non-fatal — see caller).
+fn setup_container_network(
+    container: &libcontainer::container::Container,
+) -> Option<umf_networking::ContainerNet> {
+    let pid = container.pid()?;
+    match umf_networking::ContainerNet::setup(
+        pid.as_raw() as u32,
+        &umf_networking::NetOptions::default(),
+    ) {
+        Ok(net) => {
+            tracing::debug!(
+                pid = pid.as_raw(),
+                host_if = net.host_ifname(),
+                container_ip = %net.container_ip(),
+                "RUN-step network up (NAT'd egress)"
+            );
+            Some(net)
+        }
+        Err(e) => {
+            tracing::warn!(
+                pid = pid.as_raw(),
+                error = %e,
+                "RUN-step network setup failed; the step runs with loopback only"
+            );
+            None
+        }
+    }
 }
 
 /// Wait for the container's init process to exit and return its
