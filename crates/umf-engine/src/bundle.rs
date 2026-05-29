@@ -50,11 +50,19 @@ use crate::error::EngineError;
 
 /// How the base image's layers are materialised into the read-only lower
 /// stack that the build overlays on top of.
+///
+/// The `#[derive(Default)]` value is the conservative [`Self::Merge`]
+/// (no erofs dependency, always works). That governs only callers that
+/// reach for [`Default`] — e.g. [`BundleOptions::default`]. The runtime
+/// selector [`Self::from_env`] is separate and instead *prefers*
+/// [`Self::Erofs`] (falling back to merge when the host can't mount it);
+/// that's what both `umf build` and `umf run` consult.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LayerStrategy {
     /// Unpack every layer (merged, with OCI whiteouts applied) into a
     /// single `rootfs/` directory. The lower stack is that one directory.
-    /// Used by `umf run` and as the erofs fallback.
+    /// The conservative default and the erofs fallback; also forced by
+    /// `umf run --keep-bundle`, which needs an inspectable on-disk rootfs.
     #[default]
     Merge,
     /// Encode each layer as a content-addressed erofs image (cached in

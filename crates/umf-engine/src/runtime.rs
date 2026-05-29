@@ -91,6 +91,31 @@ pub struct BindMount {
     pub read_only: bool,
 }
 
+/// Build an OCI runtime-spec [`Mount`](oci_spec::runtime::Mount) from a
+/// [`BindMount`].
+///
+/// Shared by every backend that injects caller-supplied bind-mounts (the
+/// build path's per-RUN secrets and `umf run`'s `--bind`), so the
+/// `bind,rprivate` option set and the explicit `ro`/`rw` flag are derived
+/// in exactly one place.
+///
+/// # Errors
+/// [`EngineError::Runtime`] if the OCI `MountBuilder` rejects the inputs.
+pub(crate) fn bind_mount(bm: &BindMount) -> Result<oci_spec::runtime::Mount, EngineError> {
+    let options = vec![
+        "bind".to_string(),
+        "rprivate".to_string(),
+        if bm.read_only { "ro" } else { "rw" }.to_string(),
+    ];
+    oci_spec::runtime::MountBuilder::default()
+        .destination(&bm.container_path)
+        .typ("bind".to_string())
+        .source(&bm.host_path)
+        .options(options)
+        .build()
+        .map_err(|e| EngineError::runtime(format!("MountBuilder rejected bind mount: {e}"), None))
+}
+
 /// What the runtime reports back after the container exits.
 #[derive(Debug, Clone)]
 pub struct RunOutcome {

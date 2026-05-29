@@ -154,40 +154,28 @@ fn mount_fuse_overlayfs(
     Ok(())
 }
 
-/// Unmount a fuse-overlayfs mount via `fusermount -u`. `fusermount3 -u`
-/// is the modern equivalent; try it first and fall back to
-/// `fusermount` for distros that haven't migrated yet.
+/// Unmount a fuse-overlayfs mount via `fusermount3 -u` (falling back to
+/// `fusermount -u`); if neither succeeds, detach lazily via
+/// `umount2(MNT_DETACH)`.
+///
+/// Wraps the shared [`crate::mount_util::fusermount_unmount`] helper to
+/// add overlay's error-returning contract: the public [`Overlay::unmount`]
+/// surfaces a hard failure only when both the FUSE unmount and the
+/// `umount2` fallback fail.
 fn fusermount_unmount(merged: &Path) -> Result<(), EngineError> {
-    for candidate in ["fusermount3", "fusermount"] {
-        let attempt = Command::new(candidate).arg("-u").arg(merged).output();
-        match attempt {
-            Ok(out) if out.status.success() => return Ok(()),
-            Ok(out) => {
-                debug!(
-                    candidate,
-                    status = ?out.status,
-                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                    "fusermount unmount returned non-zero",
-                );
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                debug!(candidate, "fusermount binary not present, trying next");
-                continue;
-            }
-            Err(e) => {
-                return Err(EngineError::runtime(
-                    format!("spawning {candidate} failed: {e}"),
-                    Some(Box::new(e)),
-                ));
-            }
-        }
+    if crate::mount_util::fusermount_unmount(merged) {
+        return Ok(());
     }
+    debug!(
+        merged = %merged.display(),
+        "fusermount unmount unavailable or failed; falling back to umount2(MNT_DETACH)",
+    );
     // Last-resort: detach via umount2 — won't actually call the FUSE
     // daemon to tear down cleanly, but releases the mount point.
     umount2(merged, MntFlags::MNT_DETACH).map_err(|e| {
         EngineError::runtime(
             format!(
-                "no fusermount on PATH and umount2({}) fallback also failed: {e}",
+                "fusermount unmount failed and umount2({}) fallback also failed: {e}",
                 merged.display(),
             ),
             Some(Box::new(e)),

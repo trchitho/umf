@@ -214,29 +214,12 @@ fn unmount_all(mountpoints: &[PathBuf], backend: ErofsBackend) {
                 .output()
                 .map(|o| o.status.success())
                 .unwrap_or(false),
-            ErofsBackend::Fuse => fusermount_unmount(mp),
+            ErofsBackend::Fuse => crate::mount_util::fusermount_unmount(mp),
         };
         if !ok {
             let _ = umount2(mp, MntFlags::MNT_DETACH);
         }
     }
-}
-
-/// `fusermount3 -u` (modern) falling back to `fusermount -u`. Returns
-/// whether one of them succeeded.
-fn fusermount_unmount(mp: &Path) -> bool {
-    for bin in ["fusermount3", "fusermount"] {
-        if Command::new(bin)
-            .arg("-u")
-            .arg(mp)
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 #[cfg(test)]

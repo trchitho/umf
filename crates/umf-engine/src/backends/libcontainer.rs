@@ -79,37 +79,8 @@ impl ContainerRuntime for LibcontainerRuntime {
         apply_run_spec_to_bundle(bundle, spec)?;
         bundle.write_spec()?;
 
-        // 2. Drive libcontainer.
-        let bundle_path = bundle.path().to_path_buf();
-        let container_id = spec.id.clone();
-        let state_root = self.state_root.clone();
-
-        let mut container = ContainerBuilder::new(container_id.clone(), SyscallType::default())
-            .with_root_path(state_root)
-            .map_err(|e| {
-                EngineError::runtime(
-                    format!("ContainerBuilder::with_root_path: {e}"),
-                    Some(Box::new(e)),
-                )
-            })?
-            .as_init(&bundle_path)
-            .with_systemd(false)
-            .with_detach(false)
-            .build()
-            .map_err(|e| {
-                EngineError::runtime(format!("Container build failed: {e}"), Some(Box::new(e)))
-            })?;
-
-        container.start().map_err(|e| {
-            EngineError::runtime(format!("Container start failed: {e}"), Some(Box::new(e)))
-        })?;
-
-        let exit_code = wait_for_container_exit(&container)?;
-
-        // 3. Tear down container state. Best-effort — we've already
-        //    captured the exit code and the upper-dir is the caller's
-        //    responsibility, so a delete failure is informational.
-        let _ = container.delete(true);
+        // 2. Drive libcontainer through build → start → wait → delete.
+        let exit_code = drive_container(&spec.id, bundle.path(), &self.state_root)?;
 
         Ok(RunOutcome {
             exit_code: Some(exit_code),
@@ -117,6 +88,55 @@ impl ContainerRuntime for LibcontainerRuntime {
             stderr: Vec::new(),
         })
     }
+}
+
+/// Drive a libcontainer instance through its full lifecycle:
+/// `as_init → build → start → waitpid → delete`, returning the init
+/// process's exit code.
+///
+/// Shared by [`LibcontainerRuntime::run`] (per-RUN-step execution) and
+/// [`crate::run::run_image`] (`umf run <ref>`) — both prepare a bundle's
+/// `config.json` then drive it identically. The container's state files
+/// land under `state_root`, keyed by `container_id`.
+///
+/// State teardown via `Container::delete` is best-effort: the exit code is
+/// already captured by then, so a delete failure is informational and does
+/// not fail the call.
+///
+/// # Errors
+/// [`EngineError::Runtime`] if the builder, start, or `waitpid` step fails.
+pub(crate) fn drive_container(
+    container_id: &str,
+    bundle_path: &std::path::Path,
+    state_root: &std::path::Path,
+) -> Result<i32, EngineError> {
+    let mut container = ContainerBuilder::new(container_id.to_string(), SyscallType::default())
+        .with_root_path(state_root.to_path_buf())
+        .map_err(|e| {
+            EngineError::runtime(
+                format!("ContainerBuilder::with_root_path: {e}"),
+                Some(Box::new(e)),
+            )
+        })?
+        .as_init(bundle_path)
+        .with_systemd(false)
+        .with_detach(false)
+        .build()
+        .map_err(|e| {
+            EngineError::runtime(format!("Container build failed: {e}"), Some(Box::new(e)))
+        })?;
+
+    container.start().map_err(|e| {
+        EngineError::runtime(format!("Container start failed: {e}"), Some(Box::new(e)))
+    })?;
+
+    let exit_code = wait_for_container_exit(&container)?;
+
+    // Best-effort cleanup of libcontainer state. We've already captured
+    // the exit code; a delete failure is informational.
+    let _ = container.delete(true);
+
+    Ok(exit_code)
 }
 
 /// Wait for the container's init process to exit and return its

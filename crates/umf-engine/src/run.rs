@@ -35,17 +35,15 @@
 
 use std::path::{Path, PathBuf};
 
-use libcontainer::container::builder::ContainerBuilder;
-use libcontainer::syscall::syscall::SyscallType;
-use oci_spec::runtime::{LinuxBuilder, LinuxNamespaceBuilder, LinuxNamespaceType, MountBuilder};
 use tracing::{debug, warn};
 use umf_oci::registry::ImageLayout;
 
+use crate::backends::libcontainer::drive_container;
 use crate::bundle::{Bundle, BundleOptions, LayerStrategy};
 use crate::env::merge_env;
 use crate::error::EngineError;
 use crate::overlay::Overlay;
-use crate::runtime::BindMount;
+use crate::runtime::{BindMount, bind_mount};
 
 /// Caller overrides for [`run_image`].
 ///
@@ -187,31 +185,7 @@ pub fn run_image(
         "umf run: starting container"
     );
 
-    let mut container = ContainerBuilder::new(container_id.clone(), SyscallType::default())
-        .with_root_path(state_root)
-        .map_err(|e| {
-            EngineError::runtime(
-                format!("ContainerBuilder::with_root_path: {e}"),
-                Some(Box::new(e)),
-            )
-        })?
-        .as_init(&bundle_path)
-        .with_systemd(false)
-        .with_detach(false)
-        .build()
-        .map_err(|e| {
-            EngineError::runtime(format!("Container build failed: {e}"), Some(Box::new(e)))
-        })?;
-
-    container.start().map_err(|e| {
-        EngineError::runtime(format!("Container start failed: {e}"), Some(Box::new(e)))
-    })?;
-
-    let exit_code = crate::backends::libcontainer::wait_for_container_exit(&container)?;
-
-    // Best-effort cleanup of libcontainer state. We've already captured
-    // the exit code; a delete failure is informational.
-    let _ = container.delete(true);
+    let exit_code = drive_container(&container_id, &bundle_path, &state_root)?;
 
     let bundle_path = if options.keep_bundle {
         Some(bundle.into_persistent())
@@ -286,41 +260,15 @@ fn apply_options_to_bundle(bundle: &mut Bundle, options: &RunOptions) -> Result<
     if !options.bind_mounts.is_empty() {
         let mut existing_mounts = spec.mounts().clone().unwrap_or_default();
         for bm in &options.bind_mounts {
-            let mut opts = vec!["bind".to_string(), "rprivate".to_string()];
-            if bm.read_only {
-                opts.push("ro".to_string());
-            }
-            let mount = MountBuilder::default()
-                .destination(bm.container_path.clone())
-                .source(bm.host_path.clone())
-                .typ("bind".to_string())
-                .options(opts)
-                .build()
-                .map_err(|e| {
-                    EngineError::runtime(format!("MountBuilder rejected bind-mount: {e}"), None)
-                })?;
-            existing_mounts.push(mount);
+            existing_mounts.push(bind_mount(bm)?);
         }
         spec.set_mounts(Some(existing_mounts));
     }
 
-    // Make sure the linux namespace set is what we expect — the bundle
-    // seeds these, but if the spec ever drifts to omit them this is
-    // where a hard error surfaces.
-    if spec.linux().is_none() {
-        let linux = LinuxBuilder::default()
-            .namespaces(vec![
-                LinuxNamespaceBuilder::default()
-                    .typ(LinuxNamespaceType::Pid)
-                    .build()
-                    .map_err(|e| {
-                        EngineError::runtime(format!("LinuxNamespaceBuilder: {e}"), None)
-                    })?,
-            ])
-            .build()
-            .map_err(|e| EngineError::runtime(format!("LinuxBuilder: {e}"), None))?;
-        spec.set_linux(Some(linux));
-    }
+    // The linux namespace set (full PID/NET/IPC/UTS/MNT, plus USER when
+    // rootless) is seeded by `bundle::build_runtime_spec`, which always
+    // populates `spec.linux()`. We deliberately don't re-derive a weaker
+    // set here — overriding it would only ever downgrade the spec.
 
     Ok(())
 }

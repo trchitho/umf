@@ -8,16 +8,16 @@
 //! - Sanity-checking bundle preparation in environments where namespaces
 //!   are unavailable (the libcontainer backend lands separately).
 //!
-//! Returns `RunOutcome { exit_code: Some(0), upper_dir: None, ... }` after
-//! mutating the spec; backends doing real execution overwrite this entire
-//! pattern with libcontainer/runc calls.
+//! Returns `RunOutcome { exit_code: Some(0), stdout: [], stderr: [] }`
+//! after mutating the spec; backends doing real execution overwrite this
+//! entire pattern with libcontainer/runc calls.
 
 use oci_spec::runtime::{ProcessBuilder, UserBuilder};
 
 use crate::bundle::Bundle;
 use crate::env::merge_env;
 use crate::error::EngineError;
-use crate::runtime::{ContainerRuntime, RunOutcome, RunSpec};
+use crate::runtime::{ContainerRuntime, RunOutcome, RunSpec, bind_mount};
 
 /// A no-op [`ContainerRuntime`] — see module docs.
 #[derive(Debug, Default, Clone, Copy)]
@@ -93,18 +93,7 @@ pub(crate) fn apply_run_spec_to_bundle(
     if !run_spec.bind_mounts.is_empty() {
         let mut mounts: Vec<oci_spec::runtime::Mount> = spec.mounts().clone().unwrap_or_default();
         for bm in &run_spec.bind_mounts {
-            let mut options = vec!["bind".to_string(), "rprivate".to_string()];
-            options.push(if bm.read_only { "ro" } else { "rw" }.to_string());
-            let mount = oci_spec::runtime::MountBuilder::default()
-                .destination(&bm.container_path)
-                .typ("bind".to_string())
-                .source(&bm.host_path)
-                .options(options)
-                .build()
-                .map_err(|e| {
-                    EngineError::runtime(format!("MountBuilder rejected bind mount: {e}"), None)
-                })?;
-            mounts.push(mount);
+            mounts.push(bind_mount(bm)?);
         }
         spec.set_mounts(Some(mounts));
     }

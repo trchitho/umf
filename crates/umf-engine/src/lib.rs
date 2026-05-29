@@ -50,6 +50,7 @@ mod env;
 pub mod erofs;
 pub mod error;
 pub mod hooks;
+mod mount_util;
 pub mod overlay;
 pub mod run;
 pub mod runtime;
