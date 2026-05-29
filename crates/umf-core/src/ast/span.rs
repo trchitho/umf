@@ -22,8 +22,11 @@ impl Span {
     }
 
     /// Length of the span in bytes.
+    ///
+    /// Saturates at zero for a malformed (`end < start`) span rather than
+    /// underflowing.
     pub const fn len(&self) -> usize {
-        self.end - self.start
+        self.end.saturating_sub(self.start)
     }
 
     /// Is the span empty (zero bytes)?

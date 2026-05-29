@@ -3,8 +3,8 @@
 /// Root namespace for all UMF-owned OCI labels.
 pub const NAMESPACE: &str = "org.imagilux.umf";
 
-/// Label key identifying the UMF artifact shape (`container`, `vm`, `kernel`,
-/// `kernel-build-env`, `rootfs`, `bootloader`, `firmware`).
+/// Label key identifying the UMF artifact shape (`container`, `bootable`,
+/// `kernel`, `kernel-build-env`, `rootfs`, `bootloader`, `firmware`).
 pub const TYPE: &str = "org.imagilux.umf.type";
 
 /// Label key for the UMF spec version the artifact was produced against.

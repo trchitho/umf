@@ -87,7 +87,7 @@ impl OciReference {
         // its left contains a `/` (then it's a tag) or doesn't (then it could
         // be a port — but only if there's no `/` at all in `name_and_tag`,
         // i.e. no host segment).
-        let (name, tag) = split_tag(name_and_tag, raw.as_ptr() as usize, &raw)?;
+        let (name, tag) = split_tag(name_and_tag, &raw)?;
 
         let (host, port, repository) =
             split_host(name, name.as_ptr() as usize - raw.as_ptr() as usize, &raw)?;
@@ -203,9 +203,12 @@ fn parse_digest(body: &str, base_offset: usize) -> Result<OciDigest, OciReferenc
 }
 
 /// Decide where the tag (if any) starts inside `name_and_tag` and validate it.
+///
+/// `name_and_tag` is always a prefix slice of `raw`, so byte offsets are
+/// recovered from the slice's position within `raw` (the `as_ptr` subtraction
+/// below) rather than threaded as a separate argument.
 fn split_tag<'a>(
     name_and_tag: &'a str,
-    _abs_offset: usize,
     raw: &str,
 ) -> Result<(&'a str, Option<String>), OciReferenceError> {
     // Find the last `:` that could be a tag separator.

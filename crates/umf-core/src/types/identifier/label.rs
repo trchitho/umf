@@ -187,8 +187,8 @@ impl LabelValue {
     /// Returns a [`LabelValueError`] when the input contains a NUL byte.
     pub fn new(raw: impl Into<String>) -> Result<Self, LabelValueError> {
         let raw = raw.into();
-        if let Some(pos) = raw.find('\0') {
-            return Err(LabelValueError::NulByte { offset: pos });
+        if let Err(offset) = super::reject_nul(&raw) {
+            return Err(LabelValueError::NulByte { offset });
         }
         Ok(Self(raw))
     }

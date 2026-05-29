@@ -8,6 +8,35 @@ use thiserror::Error;
 
 use crate::types::ValidationError;
 
+/// A bare-identifier grammar violation, before it is mapped onto a specific
+/// newtype's error enum.
+///
+/// [`StageName`] and [`SecretId`] share the exact grammar
+/// `[A-Za-z_][A-Za-z0-9_-]*`; this lets both validate through one routine while
+/// keeping their distinct public error types and messages.
+enum BareIdentifierViolation {
+    Empty,
+    InvalidLeadingChar { ch: char },
+    InvalidChar { ch: char, offset: usize },
+}
+
+/// Validate a bare identifier (`[A-Za-z_][A-Za-z0-9_-]*`).
+fn validate_bare_identifier(raw: &str) -> Result<(), BareIdentifierViolation> {
+    let mut chars = raw.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return Err(BareIdentifierViolation::Empty);
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return Err(BareIdentifierViolation::InvalidLeadingChar { ch: first });
+    }
+    for (i, ch) in chars {
+        if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
+            return Err(BareIdentifierViolation::InvalidChar { ch, offset: i });
+        }
+    }
+    Ok(())
+}
+
 // ════════════════════════════════════════════════════════════════════════════
 // StageName — bare identifier (`[A-Za-z_][A-Za-z0-9_-]*`)
 // ════════════════════════════════════════════════════════════════════════════
@@ -28,19 +57,16 @@ impl StageName {
     /// digit or dash, or contains an invalid character.
     pub fn new(raw: impl Into<String>) -> Result<Self, StageNameError> {
         let raw = raw.into();
-        let mut chars = raw.char_indices();
-        let Some((_, first)) = chars.next() else {
-            return Err(StageNameError::Empty);
-        };
-        if !(first.is_ascii_alphabetic() || first == '_') {
-            return Err(StageNameError::InvalidLeadingChar { ch: first });
-        }
-        for (i, ch) in chars {
-            if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
-                return Err(StageNameError::InvalidChar { ch, offset: i });
+        match validate_bare_identifier(&raw) {
+            Ok(()) => Ok(Self(raw)),
+            Err(BareIdentifierViolation::Empty) => Err(StageNameError::Empty),
+            Err(BareIdentifierViolation::InvalidLeadingChar { ch }) => {
+                Err(StageNameError::InvalidLeadingChar { ch })
+            }
+            Err(BareIdentifierViolation::InvalidChar { ch, offset }) => {
+                Err(StageNameError::InvalidChar { ch, offset })
             }
         }
-        Ok(Self(raw))
     }
 
     /// Borrow the underlying string.
@@ -118,19 +144,16 @@ impl SecretId {
     /// digit or dash, or contains an invalid character.
     pub fn new(raw: impl Into<String>) -> Result<Self, SecretIdError> {
         let raw = raw.into();
-        let mut chars = raw.char_indices();
-        let Some((_, first)) = chars.next() else {
-            return Err(SecretIdError::Empty);
-        };
-        if !(first.is_ascii_alphabetic() || first == '_') {
-            return Err(SecretIdError::InvalidLeadingChar { ch: first });
-        }
-        for (i, ch) in chars {
-            if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-') {
-                return Err(SecretIdError::InvalidChar { ch, offset: i });
+        match validate_bare_identifier(&raw) {
+            Ok(()) => Ok(Self(raw)),
+            Err(BareIdentifierViolation::Empty) => Err(SecretIdError::Empty),
+            Err(BareIdentifierViolation::InvalidLeadingChar { ch }) => {
+                Err(SecretIdError::InvalidLeadingChar { ch })
+            }
+            Err(BareIdentifierViolation::InvalidChar { ch, offset }) => {
+                Err(SecretIdError::InvalidChar { ch, offset })
             }
         }
-        Ok(Self(raw))
     }
 
     /// Borrow the underlying string.

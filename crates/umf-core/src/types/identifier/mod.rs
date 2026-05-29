@@ -21,3 +21,16 @@ pub use label::{LabelKey, LabelKeyError, LabelValue, LabelValueError};
 pub use stage::{SecretId, SecretIdError, StageName, StageNameError};
 pub use unit::{ServiceUnitName, ServiceUnitNameError, UnitSuffix};
 pub use user::{Username, UsernameError};
+
+/// Reject an embedded NUL byte in an otherwise-opaque value.
+///
+/// Shared by the value newtypes ([`EnvVarValue`], [`LabelValue`]) whose only
+/// constraint is the absence of a NUL — the kernel's argv separator, which also
+/// breaks OCI manifest serialization. Returns the byte offset of the first NUL
+/// so each caller can map it onto its own `NulByte` error variant.
+fn reject_nul(raw: &str) -> Result<(), usize> {
+    match raw.find('\0') {
+        Some(pos) => Err(pos),
+        None => Ok(()),
+    }
+}

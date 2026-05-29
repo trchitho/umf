@@ -165,7 +165,7 @@ pub enum RootfsSource {
     /// `ROOTFS <distribution>:<release>` or `ROOTFS <name>:<version>` —
     /// any OCI distribution-spec reference.
     Reference(Spanned<OciReference>),
-    /// `ROOTFS none` — no userland (useful for unikernel target).
+    /// `ROOTFS none` — no userland (useful for the appliance shape).
     None,
 }
 
@@ -383,7 +383,7 @@ impl EntrypointInit {
         matches!(self, Self::Systemd | Self::OpenRc)
     }
 
-    /// `true` if this entrypoint launches a binary directly (unikernel or
+    /// `true` if this entrypoint launches a binary directly (appliance or
     /// container ENTRYPOINT). Returns `false` for init systems and for `None`.
     pub const fn is_binary(&self) -> bool {
         matches!(self, Self::Path(_) | Self::Exec(_))
