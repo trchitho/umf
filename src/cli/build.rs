@@ -257,23 +257,20 @@ fn run_container_build(
     );
     println!("Built {tag} -> {digest}", digest = entry.digest);
 
-    let pushed_bytes = if args.push {
+    let pushed = if args.push {
         let client = util::registry_client_for(&reference, args.insecure_registry);
         info!(reference = %tag, "pushing to registry");
         let override_ = util::credential_override(args.username, args.password_stdin)?;
         let auth = resolve_auth_for(Some(reference.registry()), &override_);
         rt.block_on(client.push(&reference, tag, layout, &auth))?;
         println!("Pushed {tag}");
-        // Push byte total comes from the manifest's layer + config
-        // sizes — that's what crossed the wire. Computed below
-        // alongside the layer-stats finalisation.
-        Some(0i64) // sentinel; filled in by layer-byte computation
+        true
     } else {
         println!(
             "Layout: {layout}\n(use --push to upload to the registry implied by --tag)",
             layout = layout_dir.display(),
         );
-        None
+        false
     };
 
     // Read the just-emitted manifest to derive layer count + total
@@ -281,7 +278,9 @@ fn run_container_build(
     // manifest here would already have failed the build above; this
     // is purely informational.
     let (layer_count, total_bytes) = read_layer_stats(layout, &entry.digest).unwrap_or((0, 0));
-    let pushed_bytes = pushed_bytes.map(|_| total_bytes);
+    // Pushed-byte total is the manifest's layer + config sizes — what crossed
+    // the wire — so it equals `total_bytes` when we pushed, else `None`.
+    let pushed_bytes = pushed.then_some(total_bytes);
 
     let metrics = metrics_builder.finish_with_image(layer_count, total_bytes, pushed_bytes);
     emit_metrics_report(&metrics, args.metrics, args.metrics_output);
@@ -345,7 +344,7 @@ fn emit_metrics_report(
     }
 }
 
-/// VM-target build path: resolve firmware / bootloader / rootfs /
+/// Bootable-target build path: resolve firmware / bootloader / rootfs /
 /// kernel and emit a sparse raw disk image.
 fn run_vm_build(
     args: &BuildArgs<'_>,

@@ -603,10 +603,9 @@ fn from_with_host_and_port_is_accepted() {
     let src = "FROM quay.io:5000/imagilux/k:7.0\n";
     let ast = parse(src).expect("registry/host:port/path:tag should parse");
     if let FromSource::Reference(r) = &ast.stages[0].from.source {
-        assert_eq!(r.value.host(), Some("quay.io"));
-        assert_eq!(r.value.port(), Some(5000));
-        assert_eq!(r.value.repository(), "imagilux/k");
-        assert_eq!(r.value.tag(), Some("7.0"));
+        // OciReference is a validated newtype — the host:port/path:tag form is
+        // accepted and preserved verbatim (decomposition lives downstream).
+        assert_eq!(r.value.as_str(), "quay.io:5000/imagilux/k:7.0");
     } else {
         panic!("expected Reference");
     }

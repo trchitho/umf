@@ -191,6 +191,37 @@ pub(crate) fn registry_client_for(reference: &Reference, insecure: bool) -> Regi
     RegistryClient::with_config(cfg)
 }
 
+/// Pull `reference` into `layout` if it isn't already present, using the same
+/// `override → docker-config → anonymous` credential chain everywhere else
+/// uses. A no-op when the image is already in the layout. Generic over the
+/// caller's error type so `umf run` and `umf inspect` share one
+/// pull-on-miss implementation.
+///
+/// # Errors
+/// The caller's error `E` (built from a credential, registry, or I/O failure).
+pub(crate) fn pull_if_missing<E>(
+    layout: &umf_oci::registry::ImageLayout,
+    reference: &Reference,
+    raw_reference: &str,
+    username: Option<&str>,
+    password_stdin: bool,
+    insecure_registry: bool,
+) -> Result<(), E>
+where
+    E: From<CredentialError> + From<umf_oci::registry::RegistryError> + From<std::io::Error>,
+{
+    if umf_builder::introspect::introspect(layout, raw_reference).is_err() {
+        tracing::info!(reference = %reference, "image not in layout; pulling");
+        let credentials = credential_override(username, password_stdin)?;
+        let auth =
+            umf_oci::registry::auth::resolve_auth_for(Some(reference.registry()), &credentials);
+        let client = registry_client_for(reference, insecure_registry);
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(client.pull(reference, &auth, layout))?;
+    }
+    Ok(())
+}
+
 /// Truncate `s` to `width` characters, appending an ellipsis when it
 /// overflows.
 ///

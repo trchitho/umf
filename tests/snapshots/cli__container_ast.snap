@@ -1,6 +1,6 @@
 ---
 source: tests/cli.rs
-assertion_line: 171
+assertion_line: 874
 expression: text
 ---
 {
@@ -9,14 +9,7 @@ expression: text
       "from": {
         "source": {
           "Reference": {
-            "value": {
-              "raw": "alpine:3.21",
-              "host": null,
-              "port": null,
-              "repository": "alpine",
-              "tag": "3.21",
-              "digest": null
-            },
+            "value": "alpine:3.21",
             "span": {
               "start": 5,
               "end": 16
@@ -34,14 +27,7 @@ expression: text
           "Rootfs": {
             "source": {
               "Reference": {
-                "value": {
-                  "raw": "alpine:3.21",
-                  "host": null,
-                  "port": null,
-                  "repository": "alpine",
-                  "tag": "3.21",
-                  "digest": null
-                },
+                "value": "alpine:3.21",
                 "span": {
                   "start": 24,
                   "end": 35

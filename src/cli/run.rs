@@ -8,7 +8,6 @@ use oci_client::Reference;
 use thiserror::Error;
 use tracing::info;
 use umf_oci::registry::ImageLayout;
-use umf_oci::registry::auth::resolve_auth_for;
 
 use crate::cli::util::{self, CredentialError};
 
@@ -88,7 +87,7 @@ pub(crate) struct RunArgs<'a> {
     pub(crate) username: Option<&'a str>,
     pub(crate) password_stdin: bool,
     pub(crate) cmd: &'a [String],
-    // VM-target flags (`--vmm`, `--disk`, ...) — only meaningful when
+    // Bootable-target flags (`--vmm`, `--disk`, ...) — only meaningful when
     // dispatching to the VM path. The reference may be the literal
     // `--disk` placeholder convention for now, until VM artifacts get
     // OCI-layout integration.
@@ -139,14 +138,14 @@ pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
             err,
         })?;
 
-    if umf_builder::introspect::introspect(&layout, args.reference).is_err() {
-        info!(reference = %reference, "image not in layout; pulling");
-        let credentials = util::credential_override(args.username, args.password_stdin)?;
-        let auth = resolve_auth_for(Some(reference.registry()), &credentials);
-        let client = util::registry_client_for(&reference, args.insecure_registry);
-        let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(client.pull(&reference, &auth, &layout))?;
-    }
+    util::pull_if_missing::<CliRunError>(
+        &layout,
+        &reference,
+        args.reference,
+        args.username,
+        args.password_stdin,
+        args.insecure_registry,
+    )?;
 
     // Now the image is in the layout. Introspect to find the target type.
     let profile = umf_builder::introspect::introspect(&layout, args.reference)?;
@@ -195,7 +194,7 @@ pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
     Ok(code)
 }
 
-/// VM-target run: dispatch the requested backend with a `VmSpec`
+/// Bootable-target run: dispatch the requested backend with a `VmSpec`
 /// assembled from the CLI flags. Both `qemu` and `ch` (Cloud
 /// Hypervisor) are wired in; the trait abstraction in `umf-vmm`
 /// keeps the dispatch site free of backend-specific code beyond

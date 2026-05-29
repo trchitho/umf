@@ -2,7 +2,7 @@
 //!
 //! All current spec directives, grouped:
 //! - **Metadata** — [`Label`], [`Env`], [`Arg`]
-//! - **Boot chain** — [`Firmware`], [`Bootloader`], [`Rootfs`]
+//! - **Boot chain** — [`Bootloader`], [`Rootfs`]
 //! - **Build steps** — [`Shell`], [`User`], [`Workdir`], [`Run`], [`Add`]
 //! - **Runtime config** — [`Entrypoint`], [`Expose`], [`Enable`], [`Disable`],
 //!   [`Hostname`], [`Locale`], [`Timezone`]

@@ -9,7 +9,7 @@
 //!
 //! ## Why a separate entrypoint
 //!
-//! [`crate::backends::libcontainer::LibcontainerRuntime::run`] is
+//! [`LibcontainerRuntime`](crate::backends::LibcontainerRuntime)'s `run` is
 //! designed for the build path: it takes a [`RunSpec`](crate::RunSpec)
 //! supplied by the caller (`umf-builder`) for one specific RUN step. The
 //! run-path doesn't have a recipe-supplied RunSpec — it has an image

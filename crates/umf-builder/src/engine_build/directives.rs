@@ -19,6 +19,7 @@ use umf_engine::backends::LibcontainerRuntime;
 use umf_engine::bundle::{Bundle, BundleOptions, LayerStrategy};
 use umf_engine::overlay::{Overlay, PersistedUpper};
 use umf_engine::runtime::{ContainerRuntime, RunSpec};
+use umf_oci::image::LayerSource;
 use umf_oci::registry::ImageLayout;
 use umf_oci::registry::error::RegistryError;
 use umf_oci::registry::layout::sha256_digest;
@@ -106,42 +107,39 @@ pub(crate) enum StepFlow {
     RebuildWithoutCache,
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Read-only context threaded through every directive handler in a stage build:
+/// the RUN runtime, the OCI layout, the step cache, resolved build secrets, the
+/// build-context dir, and the multi-stage `produced` map. Built once per stage
+/// in `build_one_stage`, it replaces the six-ref argument clump that used to
+/// ride through `apply_directive` / `apply_run` / `apply_add*`.
+pub(crate) struct BuildCtx<'a> {
+    /// libcontainer runtime that executes RUN steps.
+    pub runtime: &'a LibcontainerRuntime,
+    /// On-disk OCI layout (base pulls, stage reads, cache sidecars).
+    pub layout: &'a ImageLayout,
+    /// Per-step content-addressed layer cache.
+    pub cache: &'a StepCache,
+    /// Materialised build-time secrets, looked up by RUN `--mount`.
+    pub secrets: &'a ResolvedSecrets,
+    /// Build context directory (source root for `ADD`).
+    pub context_dir: &'a Path,
+    /// Map of completed stage name → in-layout ref (for `ADD --from`).
+    pub produced: &'a BTreeMap<String, String>,
+}
+
 pub(crate) fn apply_directive(
+    ctx: &BuildCtx,
     state: &mut BuildState,
-    directive: &Directive,
-    context_dir: &Path,
     bundle: &mut Bundle,
-    runtime: &LibcontainerRuntime,
+    directive: &Directive,
     step_n: u32,
-    layout: &ImageLayout,
-    cache: &StepCache,
-    produced: &BTreeMap<String, String>,
-    secrets: &ResolvedSecrets,
     lookup_cache: bool,
 ) -> Result<StepFlow, EngineBuildError> {
     match directive {
-        Directive::Run(run) => apply_run(
-            state,
-            run,
-            bundle,
-            runtime,
-            step_n,
-            layout,
-            cache,
-            secrets,
-            lookup_cache,
-        ),
-        Directive::Add(add) => apply_add(
-            state,
-            add,
-            context_dir,
-            layout,
-            cache,
-            produced,
-            lookup_cache,
-        )
-        .map(|()| StepFlow::Continue),
+        Directive::Run(run) => apply_run(ctx, state, bundle, run, step_n, lookup_cache),
+        Directive::Add(add) => {
+            apply_add(ctx, state, add, lookup_cache).map(|()| StepFlow::Continue)
+        }
         Directive::Workdir(wd) => {
             apply_workdir(state, wd);
             Ok(StepFlow::Continue)
@@ -196,18 +194,21 @@ pub(crate) fn apply_directive(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn apply_run(
+    ctx: &BuildCtx,
     state: &mut BuildState,
-    run: &Run,
     bundle: &mut Bundle,
-    runtime: &LibcontainerRuntime,
+    run: &Run,
     step_n: u32,
-    layout: &ImageLayout,
-    cache: &StepCache,
-    secrets: &ResolvedSecrets,
     lookup_cache: bool,
 ) -> Result<StepFlow, EngineBuildError> {
+    let &BuildCtx {
+        runtime,
+        layout,
+        cache,
+        secrets,
+        ..
+    } = ctx;
     // Build argv: exec form → as-is; shell form → current_shell + command.
     let (argv, history_summary) = match &run.command {
         RunCommand::Shell(spanned) => {
@@ -331,27 +332,22 @@ fn apply_run(
     let layer = state.push_new_layer(upper, history_summary.clone())?;
     // Store unconditionally (even on a cache-lookups-disabled rebuild) so the
     // cache repopulates and the next identical build is an all-hit fast path.
-    cache.store(
-        &key,
-        &CachedStep {
-            blob_digest: sha256_digest(&layer.data),
-            diff_id: layer.diff_id.clone(),
-            media_type: layer.media_type.clone(),
-            history_line: history_summary,
-        },
-    )?;
+    store_layer_cache(cache, &key, layer, history_summary)?;
     Ok(StepFlow::Continue)
 }
 
 fn apply_add(
+    ctx: &BuildCtx,
     state: &mut BuildState,
     add: &Add,
-    context_dir: &Path,
-    layout: &ImageLayout,
-    cache: &StepCache,
-    produced: &BTreeMap<String, String>,
     lookup_cache: bool,
 ) -> Result<(), EngineBuildError> {
+    let &BuildCtx {
+        context_dir,
+        layout,
+        cache,
+        ..
+    } = ctx;
     // Reject URL sources for #76; they land in a follow-up.
     let src_path_str = match &add.source {
         AddSource::Path(spanned) => spanned.value.as_str().to_string(),
@@ -366,13 +362,11 @@ fn apply_add(
     // `context_dir`.
     if let Some(from) = add.from.as_ref() {
         return apply_add_from_stage(
+            ctx,
             state,
             &src_path_str,
             &dst,
             from.value.as_str(),
-            layout,
-            cache,
-            produced,
             lookup_cache,
         );
     }
@@ -427,18 +421,7 @@ fn apply_add(
 
     // Wrap the synthesised upper-dir in a PersistedUpper-shaped guard so
     // it integrates with the BuildState's other upper guards.
-    let persisted = PersistedUpper::from_owned_tempdir(upper_holder, upper_root);
-    let layer = state.push_new_layer(persisted, history_line.clone())?;
-    cache.store(
-        &key,
-        &CachedStep {
-            blob_digest: sha256_digest(&layer.data),
-            diff_id: layer.diff_id.clone(),
-            media_type: layer.media_type.clone(),
-            history_line,
-        },
-    )?;
-    Ok(())
+    package_and_cache_upper(state, cache, &key, upper_holder, upper_root, history_line)
 }
 
 /// Handle `ADD --from=<stage> /src /dst`. Materialise the producing
@@ -448,17 +431,20 @@ fn apply_add(
 /// Cache key folds in the producing stage's manifest digest plus the
 /// requested source path inside it — so changes to the upstream stage
 /// invalidate downstream consumers naturally.
-#[allow(clippy::too_many_arguments)]
 fn apply_add_from_stage(
+    ctx: &BuildCtx,
     state: &mut BuildState,
     src_path_str: &str,
     dst: &str,
     from_stage: &str,
-    layout: &ImageLayout,
-    cache: &StepCache,
-    produced: &BTreeMap<String, String>,
     lookup_cache: bool,
 ) -> Result<(), EngineBuildError> {
+    let &BuildCtx {
+        layout,
+        cache,
+        produced,
+        ..
+    } = ctx;
     let history_line = format!("ADD --from={from_stage} {src_path_str} {dst}");
 
     let producer_ref =
@@ -528,10 +514,19 @@ fn apply_add_from_stage(
         std::fs::copy(&src_abs, &dst_in_upper)?;
     }
 
-    let persisted = PersistedUpper::from_owned_tempdir(upper_holder, upper_root);
-    let layer = state.push_new_layer(persisted, history_line.clone())?;
+    package_and_cache_upper(state, cache, &key, upper_holder, upper_root, history_line)
+}
+
+/// Record a freshly-pushed `layer` in the step cache under `key`. The RUN, ADD,
+/// and `ADD --from` handlers all finish with this identical store.
+fn store_layer_cache(
+    cache: &StepCache,
+    key: &str,
+    layer: &LayerSource,
+    history_line: String,
+) -> Result<(), EngineBuildError> {
     cache.store(
-        &key,
+        key,
         &CachedStep {
             blob_digest: sha256_digest(&layer.data),
             diff_id: layer.diff_id.clone(),
@@ -540,6 +535,21 @@ fn apply_add_from_stage(
         },
     )?;
     Ok(())
+}
+
+/// Package a staged upper-dir into a new layer and cache it — the shared tail of
+/// the local `ADD` and `ADD --from=<stage>` handlers.
+fn package_and_cache_upper(
+    state: &mut BuildState,
+    cache: &StepCache,
+    key: &str,
+    upper_holder: TempDir,
+    upper_root: PathBuf,
+    history_line: String,
+) -> Result<(), EngineBuildError> {
+    let persisted = PersistedUpper::from_owned_tempdir(upper_holder, upper_root);
+    let layer = state.push_new_layer(persisted, history_line.clone())?;
+    store_layer_cache(cache, key, layer, history_line)
 }
 
 fn apply_workdir(state: &mut BuildState, wd: &Workdir) {
@@ -652,9 +662,8 @@ fn apply_entrypoint(state: &mut BuildState, init: &EntrypointInit) -> Result<(),
 /// `exposed_ports` field is what container runtimes (podman, containerd)
 /// surface to operators.
 ///
-/// nftables emission lives in the VM/bootc/unikernel pipelines (where
-/// there's a host network stack to firewall), not in the container
-/// target's image-config.
+/// nftables emission lives in the bootable pipeline (where there's a host
+/// network stack to firewall), not in the container target's image-config.
 fn apply_expose(state: &mut BuildState, e: &Expose) {
     let proto = match e.protocol {
         ExposeProtocol::Tcp => "tcp",

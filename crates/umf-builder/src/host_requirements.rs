@@ -5,13 +5,13 @@
 //! management, libcontainer-driven RUN execution, GPT + FAT +
 //! SquashFS + CPIO emission, …). The container target runs entirely
 //! in-process via `umf-engine`; nothing on the host PATH is required
-//! for it. The host requirements that remain are VM-target specific:
+//! for it. The host requirements that remain are bootable-target specific:
 //!
 //! * **Container target** — no external runtime. The engine is
 //!   linked in via `libcontainer`.
-//! * **VM target — disk artifacts** — needs nothing beyond the Rust
+//! * **bootable target — disk artifacts** — needs nothing beyond the Rust
 //!   toolchain. The whole pipeline is in-tree.
-//! * **VM target — `RUN` directives** — needs `qemu-system-<arch>`,
+//! * **bootable target — `RUN` directives** — needs `qemu-system-<arch>`,
 //!   ideally with KVM accessible at `/dev/kvm`. Without KVM, QEMU
 //!   falls back to TCG (software emulation) — works, but slow enough
 //!   to be surprising during a build, so we surface that as a warning.
@@ -39,7 +39,7 @@ use umf_core::ast::{Ast, Directive, Stage};
 /// target's QEMU + KVM dependency.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequiredRuntimes {
-    /// QEMU binary. Set when the AST builds the VM target *and* has at
+    /// QEMU binary. Set when the AST builds the bootable target *and* has at
     /// least one `RUN` directive — which needs a micro-VM to execute
     /// against the in-progress disk image.
     pub qemu: bool,
@@ -135,7 +135,7 @@ impl MissingRuntime {
     pub fn hint(self) -> String {
         match self {
             Self::Qemu(arch) => format!(
-                "install `{}` — required by VM-target `RUN` directives \
+                "install `{}` — required by bootable-target `RUN` directives \
                  (the micro-VM backend boots the in-progress disk to execute the command)",
                 arch.qemu_binary_name(),
             ),

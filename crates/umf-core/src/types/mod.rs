@@ -35,7 +35,7 @@ pub use identifier::{
     LabelValue, LabelValueError, SecretId, SecretIdError, ServiceUnitName, ServiceUnitNameError,
     StageName, StageNameError, UnitSuffix, Username, UsernameError,
 };
-pub use oci::{OciDigest, OciReference, OciReferenceError};
+pub use oci::{OciReference, OciReferenceError};
 pub use path::{AbsolutePath, AbsolutePathError, RecipePath, RecipePathError};
 pub use url::{HttpsUrl, HttpsUrlError};
 

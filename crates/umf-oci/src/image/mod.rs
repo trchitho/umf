@@ -17,7 +17,7 @@
 //! are overridden):
 //!
 //! * [`umf_core::label::TYPE`] — value from [`ImageConfig::umf_type`], rendered
-//!   via [`L0Kind::Display`].
+//!   via [`L0Kind`]'s `Display` impl.
 //! * [`umf_core::label::SPEC_VERSION`] — value from
 //!   [`ImageConfig::umf_spec`], defaulting to
 //!   [`umf_core::label::CURRENT_SPEC_VERSION`].

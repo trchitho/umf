@@ -1,5 +1,5 @@
 //! `umf` CLI surface — argument parsing ([`Cli`] / [`Command`]) and the
-//! top-level dispatch ([`run`]). Each subcommand's implementation lives
+//! top-level dispatch ([`run()`]). Each subcommand's implementation lives
 //! in its own submodule; this module owns only the clap definitions,
 //! the shared `*Format` value-enums, and the wiring that routes a
 //! parsed command to its handler.
@@ -62,7 +62,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
-// `Build` carries a dozen optional fields (container + VM target). The
+// `Build` carries a dozen optional fields (container + bootable target). The
 // resulting variant size dwarfs `Parse` / `Inspect`, but the enum lives for
 // a fraction of a second per process — boxing would just add ceremony.
 #[allow(clippy::large_enum_variant)]
@@ -109,8 +109,8 @@ enum Command {
         tag: Option<String>,
         /// Container target: target platform in `os/arch` form (e.g.
         /// `linux/amd64`). Cross-arch container builds are tracked as a
-        /// follow-up; today this flag is honoured only for VM-target
-        /// preflight (qemu-system-<arch> detection).
+        /// follow-up; today this flag is honoured only for bootable-target
+        /// preflight (`qemu-system-<arch>` detection).
         #[arg(long)]
         platform: Option<String>,
         /// Build-time secret in `id=<id>,src=<path>` or
@@ -588,6 +588,19 @@ enum DebugTarget {
     },
 }
 
+/// Map a subcommand handler's `Result<(), E>` to a process exit code: success,
+/// or print `error: <e>` to stderr and fail. Collapses the per-arm boilerplate
+/// in [`run()`]'s dispatch.
+fn finish<E: std::fmt::Display>(result: Result<(), E>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Parse the CLI, install tracing, and dispatch the chosen subcommand.
 /// Returns the process exit code.
 pub fn run() -> ExitCode {
@@ -629,7 +642,7 @@ pub fn run() -> ExitCode {
             staging_keep,
             metrics,
             metrics_output,
-        } => match build::run_build(build::BuildArgs {
+        } => finish(build::run_build(build::BuildArgs {
             path: path.as_deref(),
             file: file.as_deref(),
             tag: tag.as_deref(),
@@ -647,33 +660,21 @@ pub fn run() -> ExitCode {
             staging_keep: staging_keep.as_deref(),
             metrics,
             metrics_output: metrics_output.as_deref(),
-        }) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        })),
         Command::Compile {
             reference,
             output,
             disk_size,
             esp_size,
             bootloader_path,
-        } => match compile::run_compile(compile::CompileArgs {
+        } => finish(compile::run_compile(compile::CompileArgs {
             reference: &reference,
             output: output.as_deref(),
             disk_size,
             esp_size,
             bootloader_path: bootloader_path.as_deref(),
             layout_dir_override,
-        }) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        })),
         Command::Run {
             reference,
             interactive,
@@ -721,76 +722,49 @@ pub fn run() -> ExitCode {
             list,
             remove,
             prune,
-        } => match images::run_images(images::ImagesArgs {
+        } => finish(images::run_images(images::ImagesArgs {
             layout_dir_override,
             format,
             explicit_list: list,
             remove: &remove,
             prune,
-        }) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        })),
         Command::Push {
             reference,
             insecure_registry,
             username,
             password_stdin,
-        } => match images::run_push_subcommand(
+        } => finish(images::run_push_subcommand(
             &reference,
             insecure_registry,
             username.as_deref(),
             password_stdin,
             layout_dir_override,
-        ) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        )),
         Command::Pull {
             reference,
             insecure_registry,
             username,
             password_stdin,
-        } => match images::run_pull_subcommand(
+        } => finish(images::run_pull_subcommand(
             &reference,
             insecure_registry,
             username.as_deref(),
             password_stdin,
             layout_dir_override,
-        ) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        )),
         Command::Save {
             references,
             output,
             format,
-        } => {
-            match archive::run_save(&references, &output, format == "block", layout_dir_override) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
-        }
+        } => finish(archive::run_save(
+            &references,
+            &output,
+            format == "block",
+            layout_dir_override,
+        )),
         Command::Load { input, overwrite } => {
-            match archive::run_load(&input, overwrite, layout_dir_override) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            }
+            finish(archive::run_load(&input, overwrite, layout_dir_override))
         }
         Command::Debug { what } => match what {
             DebugTarget::Build {
@@ -798,19 +772,13 @@ pub fn run() -> ExitCode {
                 file,
                 tag,
                 break_on,
-            } => match debug::run_debug_build(debug::DebugBuildArgs {
+            } => finish(debug::run_debug_build(debug::DebugBuildArgs {
                 path: path.as_deref(),
                 file: file.as_deref(),
                 tag: &tag,
                 layout_dir_override,
                 break_on: break_on.as_deref(),
-            }) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    ExitCode::FAILURE
-                }
-            },
+            })),
         },
         Command::Bench {
             path,
@@ -820,7 +788,7 @@ pub fn run() -> ExitCode {
             cold_only,
             format,
             tag,
-        } => match bench::run_bench(bench::BenchArgs {
+        } => finish(bench::run_bench(bench::BenchArgs {
             path: path.as_deref(),
             file: file.as_deref(),
             runs,
@@ -829,13 +797,7 @@ pub fn run() -> ExitCode {
             format,
             layout_dir_override,
             tag: &tag,
-        }) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        })),
         Command::Inspect {
             reference,
             format,
@@ -843,7 +805,7 @@ pub fn run() -> ExitCode {
             insecure_registry,
             username,
             password_stdin,
-        } => match inspect::run_inspect(inspect::InspectArgs {
+        } => finish(inspect::run_inspect(inspect::InspectArgs {
             reference: &reference,
             format,
             show_blobs,
@@ -851,13 +813,7 @@ pub fn run() -> ExitCode {
             insecure_registry,
             username: username.as_deref(),
             password_stdin,
-        }) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(err) => {
-                eprintln!("error: {err}");
-                ExitCode::FAILURE
-            }
-        },
+        })),
         Command::Doctor { path } => doctor::run_doctor(path.as_deref()),
         Command::Ps {
             output,

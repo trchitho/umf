@@ -1,7 +1,7 @@
 //! INITRD generation — pack a minimal initramfs that the kernel can pivot
 //! into the squashfs ROOTFS at boot.
 //!
-//! Round 3, issue #50. After [`crate::kernel::install_into_staging`] has
+//! Round 3, issue #50. After the kernel-install step has
 //! placed `vmlinuz-<release>` + `lib/modules/<release>/` into the staging
 //! tree, this module emits a gzipped CPIO newc archive carrying:
 //!
@@ -15,7 +15,7 @@
 //! * `/sysroot` — empty mountpoint for the final rootfs.
 //!
 //! The CPIO writer is a self-contained ~200-line implementation of the
-//! newc format ([`cpio_newc`]) — no crate dependency beyond `flate2` for
+//! newc format (the private `cpio_newc` module) — no crate dependency beyond `flate2` for
 //! gzip compression, which umf-builder already pulls in.
 //!
 //! The init script is intentionally minimal and busybox-shaped: it

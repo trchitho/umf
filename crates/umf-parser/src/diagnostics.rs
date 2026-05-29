@@ -213,7 +213,7 @@ pub fn report<W: Write>(
 /// one-line summary instead of more reports.
 const MAX_RENDERED_DIAGNOSTICS: usize = 50;
 
-/// Render a batch of diagnostics, capped at [`MAX_RENDERED_DIAGNOSTICS`].
+/// Render a batch of diagnostics, capped at `MAX_RENDERED_DIAGNOSTICS`.
 ///
 /// Each [`report`] rebuilds the source index, so rendering *every* diagnostic of
 /// a pathological input (e.g. a recipe with thousands of lexer errors) is

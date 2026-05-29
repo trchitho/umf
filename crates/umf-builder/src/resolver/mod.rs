@@ -22,7 +22,7 @@
 //!
 //! `resolve_rootfs` and `resolve_from_kernel` share the layer-artifact
 //! resolution ladder (`override → cache → registry`) through the private
-//! [`LayerResolve`] trait + [`resolve_layers`] core below; they differ only
+//! `LayerResolve` trait + `resolve_layers` core below; they differ only
 //! in their error/artifact types and in the post-pull introspection step
 //! (FROM-kernel verifies an `org.imagilux.umf.type=kernel` label; rootfs does
 //! not). The bootloader resolver is deliberately *not* folded in: it returns

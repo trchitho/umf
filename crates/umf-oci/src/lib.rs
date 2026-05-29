@@ -28,7 +28,7 @@
 //!   engine mounts these as overlayfs lowers instead of unpacking
 //!   directories (issue #95). Optional acceleration with a graceful
 //!   unpack fallback when `mkfs.erofs` is absent.
-//! - [`test_registry`] (feature `test-server`) — in-process OCI
+//! - `test_registry` (feature `test-server`) — in-process OCI
 //!   distribution v2 server used by round-trip tests. Replaces the
 //!   `registry:2` container the build-time tests used to spin up via
 //!   podman, so the test suite runs unconditionally with no host

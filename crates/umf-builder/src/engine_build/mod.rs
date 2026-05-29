@@ -8,13 +8,13 @@
 //! ## Per-stage pipeline
 //!
 //! 1. Pull the `FROM` image into the layout (skipped if already cached
-//!    locally — see [`pull_into_layout`](base_image::pull_into_layout)).
+//!    locally — see the private `base_image::pull_into_layout`).
 //! 2. Read the base image's manifest + image-config; seed the
 //!    in-progress [`ImageConfig`](umf_oci::image::ImageConfig) from it.
-//! 3. Prepare a [`Bundle`](umf_engine::bundle::Bundle) with the FROM rootfs unpacked.
+//! 3. Prepare a [`Bundle`] with the FROM rootfs unpacked.
 //! 4. For each directive:
 //!    - **RUN** — stacked overlay (lower = previous uppers + base
-//!      rootfs, upper = fresh), execute via [`LibcontainerRuntime`](umf_engine::backends::LibcontainerRuntime),
+//!      rootfs, upper = fresh), execute via [`LibcontainerRuntime`],
 //!      persist the upper-dir, package it as a [`LayerSource`](umf_oci::image::LayerSource).
 //!    - **ADD** (local) — copy from `context_dir` into a synthesised
 //!      upper-dir; package as a [`LayerSource`](umf_oci::image::LayerSource).
@@ -71,8 +71,8 @@ mod util;
 
 use base_image::{pull_into_layout, resolve_base_image};
 use cache::StepCache;
-use directives::{StepFlow, apply_directive, classify_directive, describe_directive};
-use secrets::{ResolvedSecrets, resolve_secrets};
+use directives::{BuildCtx, StepFlow, apply_directive, classify_directive, describe_directive};
+use secrets::resolve_secrets;
 use state::BuildState;
 use units::materialise_pending_units;
 
@@ -117,8 +117,8 @@ pub enum EngineBuildError {
     /// A boot-chain directive made it past the parser; the engine
     /// targets the container artifact only.
     #[error(
-        "{directive} is a boot-chain directive (VM / bootc / unikernel) and is not valid \
-        for the container target"
+        "{directive} is a boot-chain directive (valid only in a bootable build) and is not \
+        valid for the container target"
     )]
     BootChainDirective {
         /// Name of the directive that was rejected.
@@ -363,20 +363,27 @@ pub async fn build(
         } else {
             format!("umf-build/stage-{i}:internal")
         };
-        let entry = build_one_stage(
-            layout,
-            context_dir,
-            stage,
-            &produced,
-            &stage_ref,
-            &runtime,
-            &cache,
-            &secrets,
-            options.hook.as_ref(),
-            i + 1,
-            ast.stages.len(),
-        )
-        .await?;
+        // Scope `ctx` so its immutable borrow of `produced` ends before the
+        // `produced.insert` below.
+        let entry = {
+            let ctx = BuildCtx {
+                runtime: &runtime,
+                layout,
+                cache: &cache,
+                secrets: &secrets,
+                context_dir,
+                produced: &produced,
+            };
+            build_one_stage(
+                &ctx,
+                stage,
+                &stage_ref,
+                options.hook.as_ref(),
+                i + 1,
+                ast.stages.len(),
+            )
+            .await?
+        };
         if let Some(name) = stage.name.as_ref() {
             produced.insert(name.value.as_str().to_string(), stage_ref.clone());
         }
@@ -408,26 +415,21 @@ pub async fn build_single_stage(
     build(layout, context_dir, ast, final_ref, options).await
 }
 
-#[allow(clippy::too_many_arguments)]
 #[tracing::instrument(
         level = "info",
         name = "umf.engine.build.stage",
-    skip(layout, context_dir, stage, produced, runtime, cache, secrets, hook),
+    skip(ctx, stage, hook),
     fields(stage_ref = %stage_ref, directives = stage.directives.len())
 )]
 async fn build_one_stage(
-    layout: &ImageLayout,
-    context_dir: &Path,
+    ctx: &BuildCtx<'_>,
     stage: &umf_core::ast::Stage,
-    produced: &BTreeMap<String, String>,
     stage_ref: &str,
-    runtime: &LibcontainerRuntime,
-    cache: &StepCache,
-    secrets: &ResolvedSecrets,
     hook: Option<&umf_engine::SharedHook>,
     stage_index: usize,
     stage_total: usize,
 ) -> Result<ImageIndexEntry, EngineBuildError> {
+    let layout = ctx.layout;
     let from_ref_str = match &stage.from.source {
         FromSource::Scratch => return Err(EngineBuildError::FromScratchNotSupported),
         FromSource::Reference(spanned) => spanned.value.as_str().to_string(),
@@ -478,16 +480,11 @@ async fn build_one_stage(
                 }
             }
             let flow = apply_directive(
+                ctx,
                 &mut state,
-                directive,
-                context_dir,
                 &mut bundle,
-                runtime,
+                directive,
                 step_n,
-                layout,
-                cache,
-                produced,
-                secrets,
                 lookup_cache,
             )?;
             if matches!(flow, StepFlow::RebuildWithoutCache) {

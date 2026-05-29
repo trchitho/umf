@@ -63,12 +63,12 @@ pub enum DiskBuildError {
     #[error("empty AST: no stages to build")]
     EmptyAst,
 
-    /// The VM target only supports single-stage builds in this release.
-    /// Multi-stage VM builds (where one stage's output is consumed by the
+    /// The bootable target only supports single-stage builds in this release.
+    /// Multi-stage bootable builds (where one stage's output is consumed by the
     /// next via `ADD --from=`) are deferred.
     #[error(
-        "VM target currently supports single-stage builds only (got {0} stages); \
-         multi-stage VM support lands in a follow-up"
+        "bootable target currently supports single-stage builds only (got {0} stages); \
+         multi-stage bootable support lands in a follow-up"
     )]
     MultiStageNotSupported(usize),
 
@@ -85,11 +85,11 @@ pub enum DiskBuildError {
     #[error("BOOTLOADER {0} is not implemented in this release")]
     UnsupportedBootloader(&'static str),
 
-    /// A directive that isn't yet wired into the VM target was encountered.
-    /// ADD / SHELL / USER / WORKDIR are deferred to follow-ups; this error
-    /// makes the situation visible rather than silently dropping the
-    /// directive.
-    #[error("{directive} is not wired into the VM target yet ({hint})")]
+    /// A directive that isn't yet wired into the bootable target was
+    /// encountered. ADD / SHELL / USER / WORKDIR are deferred to follow-ups;
+    /// this error makes the situation visible rather than silently dropping
+    /// the directive.
+    #[error("{directive} is not wired into the bootable target yet ({hint})")]
     DirectiveNotWired {
         /// The directive name that was rejected.
         directive: &'static str,
@@ -867,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn unikernel_cmdline_path_form() {
+    fn appliance_cmdline_path_form() {
         // Shell form is a single binary path — never whitespace-split into
         // argv (that would corrupt a path containing spaces, see below).
         assert_eq!(
@@ -877,7 +877,7 @@ mod tests {
     }
 
     #[test]
-    fn unikernel_cmdline_path_form_preserves_spaces_in_binary_path() {
+    fn appliance_cmdline_path_form_preserves_spaces_in_binary_path() {
         // Regression (#197): a shell-form binary path containing spaces must
         // stay one token — quoted so the kernel cmdline tokenizer keeps it
         // intact — not split into `init=/opt/my -- app/run`.
@@ -888,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn unikernel_cmdline_exec_form_quotes_whitespace_args() {
+    fn appliance_cmdline_exec_form_quotes_whitespace_args() {
         let argv = vec![sp("/usr/sbin/nginx"), sp("-g"), sp("daemon off;")];
         assert_eq!(
             appliance_init_cmdline(&EntrypointInit::Exec(argv)),
@@ -897,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn unikernel_cmdline_none_for_init_systems_and_none() {
+    fn appliance_cmdline_none_for_init_systems_and_none() {
         assert_eq!(appliance_init_cmdline(&EntrypointInit::Systemd), None);
         assert_eq!(appliance_init_cmdline(&EntrypointInit::OpenRc), None);
         assert_eq!(appliance_init_cmdline(&EntrypointInit::None), None);

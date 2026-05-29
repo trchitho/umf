@@ -104,19 +104,19 @@ pub fn apply_runtime_config(
         match directive {
             Directive::Hostname(h) => {
                 let value = h.hostname.value.as_str().to_string();
-                write_hostname(&root, &value)?;
+                crate::runtime_writer::write_hostname(&root, &value)?;
                 debug!(hostname = %value, "wrote /etc/hostname");
                 report.hostname = Some(value);
             }
             Directive::Locale(l) => {
                 let value = l.locale.value.as_str().to_string();
-                write_locale_conf(&root, &value)?;
+                crate::runtime_writer::write_locale(&root, &value)?;
                 debug!(locale = %value, "wrote /etc/locale.conf");
                 report.locale = Some(value);
             }
             Directive::Timezone(t) => {
                 let value = t.timezone.value.as_str().to_string();
-                write_localtime_symlink(&root, &value)?;
+                crate::runtime_writer::write_timezone(&root, &value)?;
                 debug!(timezone = %value, "wrote /etc/localtime symlink");
                 report.timezone = Some(value);
             }
@@ -198,18 +198,6 @@ fn pick_init_system(stage: &Stage) -> Result<Option<InitSystemKind>, RuntimeConf
     }
     // Spec default for a bootable build.
     Ok(Some(InitSystemKind::Systemd))
-}
-
-fn write_hostname(root: &Path, value: &str) -> Result<(), RuntimeConfigError> {
-    Ok(crate::runtime_writer::write_hostname(root, value)?)
-}
-
-fn write_locale_conf(root: &Path, value: &str) -> Result<(), RuntimeConfigError> {
-    Ok(crate::runtime_writer::write_locale(root, value)?)
-}
-
-fn write_localtime_symlink(root: &Path, zone: &str) -> Result<(), RuntimeConfigError> {
-    Ok(crate::runtime_writer::write_timezone(root, zone)?)
 }
 
 fn write_nftables(

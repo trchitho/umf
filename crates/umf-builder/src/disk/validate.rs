@@ -1,4 +1,4 @@
-//! AST validation + directive extraction for the VM target.
+//! AST validation + directive extraction for the bootable target.
 //!
 //! Pulls the single build [`Stage`] out of the AST, enforces the bootable-build
 //! preconditions (single stage, `FROM` is a reference — the builder confirms it
@@ -88,7 +88,7 @@ pub(super) fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildErr
             | Directive::Workdir(_) => {
                 return Err(DiskBuildError::DirectiveNotWired {
                     directive: directive_name(directive),
-                    hint: "lands in a follow-up — ADD / SHELL / USER / WORKDIR are not yet wired into the VM target",
+                    hint: "lands in a follow-up — ADD / SHELL / USER / WORKDIR are not yet wired into the bootable target",
                 });
             }
         }

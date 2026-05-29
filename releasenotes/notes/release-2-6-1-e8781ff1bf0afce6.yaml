@@ -1,0 +1,28 @@
+---
+prelude: >
+    UMF 2.6.1 clears the remaining audit follow-ups carried open since the
+    v2.5.0 review — behaviour-preserving refactors and doc/comment hygiene, no
+    functional change. The UMF specification is unchanged at v0.4.0.
+fixes:
+  - |
+    `cargo doc` is now warning-clean across the workspace: every broken or stale
+    intra-doc link is fixed (a retired ``Firmware`` reference, wrong type paths,
+    links to private items, redundant link targets, an unclosed ``<arch>`` HTML
+    tag, and an ambiguous ``run`` link).
+  - |
+    `gen_id` for the process registry gained a process-local monotonic counter,
+    so ids generated within one process can no longer collide (previously only
+    the nanosecond clock + pid low bits).
+other:
+  - |
+    Behaviour-preserving refactors from the audit backlog: ``OciReference`` is
+    now a thin validated newtype (its dead host/port/repository/tag/digest
+    decomposition removed; it serializes transparently as the bare reference
+    string); a borrowed ``BuildCtx`` replaces the 8–11-argument clump threaded
+    through the build-stage directive handlers; the CLI dispatch shares a single
+    ``finish()`` exit-code helper and a single pull-on-miss path between
+    ``umf run`` and ``umf inspect``; the RUN/ADD layer-cache store is extracted
+    into shared helpers; retired ``vm`` / ``bootc`` / ``unikernel`` target
+    terminology is swept to ``bootable`` / ``appliance``; and assorted small
+    nits (a double directory sort, a sentinel-vs-bool, one-line forwarder fns)
+    are cleaned up.

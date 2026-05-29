@@ -88,10 +88,12 @@ pub(crate) fn add_source_digest(src: &Path) -> Result<String, EngineBuildError> 
     }
     // Directory: sorted walk.
     let mut entries: Vec<walkdir::DirEntry> = walkdir::WalkDir::new(src)
-        .sort_by_file_name()
         .into_iter()
         .filter_map(Result::ok)
         .collect();
+    // Sort by full path: the authoritative order for the content hash. (No
+    // WalkDir::sort_by_file_name — it only orders within each directory and is
+    // redundant once we sort the collected entries by full path here.)
     entries.sort_by(|a, b| a.path().cmp(b.path()));
     for entry in entries {
         let rel = entry

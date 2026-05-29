@@ -84,7 +84,7 @@ fn materialise_systemd_unit(
 /// - DISABLE: OCI whiteout marker (`.wh.<unit>`) under
 ///   `/etc/runlevels/default/`. The container target writes a whiteout
 ///   so the runtime overlay reads it as a deletion of the lower-layer
-///   entry. (The VM target's `runtime_config.rs` removes physically
+///   entry. (The bootable target's `runtime_config.rs` removes physically
 ///   instead, since staging IS the rootfs being built.)
 fn materialise_openrc_unit(upper_root: &Path, action: &UnitAction) -> Result<(), EngineBuildError> {
     match action.op {

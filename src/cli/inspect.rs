@@ -7,7 +7,6 @@ use std::path::Path;
 use oci_client::Reference;
 use thiserror::Error;
 use tracing::info;
-use umf_oci::registry::auth::resolve_auth_for;
 use umf_oci::registry::{ImageLayout, RegistryError};
 
 use crate::cli::InspectFormat;
@@ -75,14 +74,14 @@ pub(crate) fn run_inspect(args: InspectArgs<'_>) -> Result<(), CliInspectError> 
         )?;
 
     // Pull-on-miss using the same chain `umf run` / `umf build --push` use.
-    if umf_builder::introspect::introspect(&layout, args.reference).is_err() {
-        info!(reference = %reference, "image not in layout; pulling");
-        let credentials = util::credential_override(args.username, args.password_stdin)?;
-        let auth = resolve_auth_for(Some(reference.registry()), &credentials);
-        let client = util::registry_client_for(&reference, args.insecure_registry);
-        let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(client.pull(&reference, &auth, &layout))?;
-    }
+    util::pull_if_missing::<CliInspectError>(
+        &layout,
+        &reference,
+        args.reference,
+        args.username,
+        args.password_stdin,
+        args.insecure_registry,
+    )?;
 
     let report = build_inspect_report(&layout, args.reference)?;
     match args.format {

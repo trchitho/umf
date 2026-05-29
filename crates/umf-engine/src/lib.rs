@@ -25,8 +25,8 @@
 //! - [`bundle`] — turn a pulled image into an on-disk OCI bundle (rootfs
 //!   directory + `config.json`) ready for a runc-compatible runtime to
 //!   consume. No execution — this is the producer side.
-//! - [`runtime`] — the [`ContainerRuntime`](runtime::ContainerRuntime) trait
-//!   plus the [`RunSpec`](runtime::RunSpec) / [`RunOutcome`](runtime::RunOutcome)
+//! - [`runtime`] — the [`ContainerRuntime`] trait
+//!   plus the [`RunSpec`] / [`RunOutcome`]
 //!   value types. Backends implement this trait.
 //! - [`backends`] — backend implementations. Currently a no-op stub
 //!   ([`backends::NoopRuntime`]) for tests/dry-runs and a real
@@ -41,7 +41,7 @@
 //!   `umf run <ref>`. Translates an image's ENTRYPOINT + CMD into a
 //!   runtime spec (with caller overrides on top) and drives libcontainer
 //!   end-to-end.
-//! - [`error`] — [`EngineError`](error::EngineError) is the crate's single
+//! - [`error`] — [`EngineError`] is the crate's single
 //!   public error type; backends map their native errors into it.
 
 pub mod backends;

@@ -22,8 +22,10 @@
 //! Otherwise the whole pre-tag string is the path and the caller's default
 //! registry resolves the host at fetch time.
 //!
-//! Parsed components are stored on the value so the builder no longer has
-//! to round-trip the string through a second parser at fetch time.
+//! This is a validated newtype: [`OciReference::new`] runs the full grammar to
+//! reject malformed input, but only the raw string is kept. Structural
+//! components are re-derived downstream via `oci_client::Reference` at fetch
+//! time, so they are not stored here.
 
 use std::fmt;
 
@@ -31,30 +33,17 @@ use thiserror::Error;
 
 use super::ValidationError;
 
-/// An OCI distribution-spec reference.
+/// An OCI distribution-spec reference — a validated newtype over the raw
+/// reference text.
 ///
-/// Carries both the raw text (for round-trip emission) and the parsed
-/// structural components (`host`, `port`, `repository`, `tag`, `digest`)
-/// so downstream code can use the pieces without re-parsing.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+/// [`OciReference::new`] validates the full distribution-spec grammar; only the
+/// raw string is kept. Structural components (`host`, `port`, `repository`,
+/// `tag`, `digest`) are re-derived downstream via `oci_client::Reference` at
+/// resolve time, so they aren't stored or exposed here.
+#[cfg_attr(feature = "serde", derive(serde::Serialize), serde(transparent))]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OciReference {
     raw: String,
-    host: Option<String>,
-    port: Option<u16>,
-    repository: String,
-    tag: Option<String>,
-    digest: Option<OciDigest>,
-}
-
-/// `<algorithm>:<hex>` content-addressable digest.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct OciDigest {
-    /// Hash algorithm name (e.g. `sha256`).
-    pub algorithm: String,
-    /// Hex digest body.
-    pub hex: String,
 }
 
 impl OciReference {
@@ -72,14 +61,19 @@ impl OciReference {
             return Err(OciReferenceError::NulByte { offset: pos });
         }
 
+        // `OciReference` is a *validated newtype*: it keeps only the raw string.
+        // We run the full distribution-spec parse purely to validate — the
+        // decomposed host / port / repository / tag / digest are discarded,
+        // since the builder re-derives them via `oci_client::Reference` when it
+        // actually resolves the ref (one authoritative grammar at resolve time).
+
         // Peel off the optional `@<digest>` suffix first — `@` is unambiguous,
         // it cannot appear anywhere else in the grammar.
-        let (name_and_tag, digest) = if let Some(at_pos) = raw.find('@') {
-            let body = &raw[at_pos + 1..];
-            let digest = parse_digest(body, at_pos + 1)?;
-            (&raw[..at_pos], Some(digest))
+        let name_and_tag = if let Some(at_pos) = raw.find('@') {
+            parse_digest(&raw[at_pos + 1..], at_pos + 1)?;
+            &raw[..at_pos]
         } else {
-            (raw.as_str(), None)
+            raw.as_str()
         };
 
         // Peel off the optional `:<tag>`. The tricky case: a host port also
@@ -87,55 +81,18 @@ impl OciReference {
         // its left contains a `/` (then it's a tag) or doesn't (then it could
         // be a port — but only if there's no `/` at all in `name_and_tag`,
         // i.e. no host segment).
-        let (name, tag) = split_tag(name_and_tag, &raw)?;
+        let (name, _tag) = split_tag(name_and_tag, &raw)?;
 
-        let (host, port, repository) =
-            split_host(name, name.as_ptr() as usize - raw.as_ptr() as usize, &raw)?;
+        // Validate the host / port / repository structure.
+        split_host(name, name.as_ptr() as usize - raw.as_ptr() as usize, &raw)?;
 
-        Ok(Self {
-            raw,
-            host,
-            port,
-            repository,
-            tag,
-            digest,
-        })
+        Ok(Self { raw })
     }
 
     /// The full reference string as written.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.raw
-    }
-
-    /// The host portion (e.g. `quay.io`, `ghcr.io`), if explicit.
-    #[must_use]
-    pub fn host(&self) -> Option<&str> {
-        self.host.as_deref()
-    }
-
-    /// The port number, if the host carried one.
-    #[must_use]
-    pub const fn port(&self) -> Option<u16> {
-        self.port
-    }
-
-    /// The repository path (e.g. `imagilux/kernel-linux`). Always present.
-    #[must_use]
-    pub fn repository(&self) -> &str {
-        &self.repository
-    }
-
-    /// The tag (e.g. `7.0`, `bookworm`), if specified.
-    #[must_use]
-    pub fn tag(&self) -> Option<&str> {
-        self.tag.as_deref()
-    }
-
-    /// The digest, if specified.
-    #[must_use]
-    pub const fn digest(&self) -> Option<&OciDigest> {
-        self.digest.as_ref()
     }
 }
 
@@ -153,7 +110,7 @@ impl fmt::Display for OciReference {
 
 // ── parser internals ────────────────────────────────────────────────────────
 
-fn parse_digest(body: &str, base_offset: usize) -> Result<OciDigest, OciReferenceError> {
+fn parse_digest(body: &str, base_offset: usize) -> Result<(), OciReferenceError> {
     let Some(colon) = body.find(':') else {
         return Err(OciReferenceError::DigestMissingColon {
             offset: base_offset,
@@ -196,10 +153,7 @@ fn parse_digest(body: &str, base_offset: usize) -> Result<OciDigest, OciReferenc
             });
         }
     }
-    Ok(OciDigest {
-        algorithm: algorithm.to_string(),
-        hex: hex.to_string(),
-    })
+    Ok(())
 }
 
 /// Decide where the tag (if any) starts inside `name_and_tag` and validate it.
@@ -655,67 +609,25 @@ impl ValidationError for OciReferenceError {
 mod tests {
     use super::*;
 
+    /// Each valid form must be accepted and preserved verbatim. `OciReference`
+    /// is a validated newtype, so we assert acceptance + round-trip rather than
+    /// the (no longer stored) host/port/repository/tag/digest decomposition.
     #[test]
-    fn accepts_simple_tag() {
-        let r = OciReference::new("alpine:3.21").unwrap();
-        assert_eq!(r.host(), None);
-        assert_eq!(r.repository(), "alpine");
-        assert_eq!(r.tag(), Some("3.21"));
-        assert!(r.digest().is_none());
-    }
-
-    #[test]
-    fn accepts_org_image_tag() {
-        let r = OciReference::new("imagilux/kernel-linux:7.0").unwrap();
-        assert_eq!(r.host(), None);
-        assert_eq!(r.repository(), "imagilux/kernel-linux");
-        assert_eq!(r.tag(), Some("7.0"));
-    }
-
-    #[test]
-    fn accepts_registry_host_port_path_tag() {
-        let r = OciReference::new("quay.io:5000/imagilux/k:7.0").unwrap();
-        assert_eq!(r.host(), Some("quay.io"));
-        assert_eq!(r.port(), Some(5000));
-        assert_eq!(r.repository(), "imagilux/k");
-        assert_eq!(r.tag(), Some("7.0"));
-    }
-
-    #[test]
-    fn accepts_localhost_host() {
-        let r = OciReference::new("localhost/myimage:dev").unwrap();
-        assert_eq!(r.host(), Some("localhost"));
-        assert_eq!(r.repository(), "myimage");
-    }
-
-    #[test]
-    fn accepts_digest_only() {
-        let r = OciReference::new(
-            "alpine@sha256:bc1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd",
-        )
-        .unwrap();
-        assert_eq!(r.tag(), None);
-        let digest = r.digest().expect("digest");
-        assert_eq!(digest.algorithm, "sha256");
-        assert_eq!(digest.hex.len(), 64);
-    }
-
-    #[test]
-    fn accepts_tag_and_digest() {
-        let r = OciReference::new(
-            "alpine:3.21@sha256:bc1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd",
-        )
-        .unwrap();
-        assert_eq!(r.tag(), Some("3.21"));
-        assert!(r.digest().is_some());
-    }
-
-    #[test]
-    fn accepts_no_tag() {
-        let r = OciReference::new("alpine").unwrap();
-        assert_eq!(r.repository(), "alpine");
-        assert!(r.tag().is_none());
-        assert!(r.digest().is_none());
+    fn accepts_valid_references() {
+        const DIGEST: &str =
+            "sha256:bc1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcd";
+        for raw in [
+            "alpine",                         // bare repository, no tag
+            "alpine:3.21",                    // simple tag
+            "imagilux/kernel-linux:7.0",      // org/image path + tag
+            "quay.io:5000/imagilux/k:7.0",    // host:port/path:tag
+            "localhost/myimage:dev",          // localhost host
+            &format!("alpine@{DIGEST}"),      // digest only
+            &format!("alpine:3.21@{DIGEST}"), // tag + digest
+        ] {
+            let r = OciReference::new(raw).expect("valid reference");
+            assert_eq!(r.as_str(), raw);
+        }
     }
 
     #[test]

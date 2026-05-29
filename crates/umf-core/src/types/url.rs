@@ -1,5 +1,5 @@
 //! URL-class newtypes — currently a permissive `HttpsUrl` used as the
-//! `Url` variant of [`crate::types::AddSource`].
+//! `Url` variant of [`crate::ast::AddSource`].
 //!
 //! The validator here is intentionally minimal: it checks the scheme,
 //! requires a non-empty authority, and forbids embedded NUL bytes. A full

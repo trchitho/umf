@@ -13,6 +13,7 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -269,16 +270,22 @@ pub(crate) fn now_epoch() -> u64 {
         .unwrap_or(0)
 }
 
-/// A short, practically-unique hex id: low 32 bits of the nanosecond clock
-/// plus the low 16 bits of the pid.
+/// A short hex id: low 32 bits of the nanosecond clock, the low 16 bits of the
+/// pid, and a process-local monotonic counter. The counter makes ids generated
+/// within one process collision-free; the clock + pid keep cross-process
+/// collisions improbable (they'd need the same nanosecond-low-32 *and* the same
+/// pid-low-16 *and* the same counter-low-16).
 fn gen_id(pid: i32) -> String {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!(
-        "{:08x}{:04x}",
+        "{:08x}{:04x}{:04x}",
         (nanos as u64) & 0xffff_ffff,
-        (pid as u32) & 0xffff
+        (pid as u32) & 0xffff,
+        (seq as u32) & 0xffff
     )
 }
