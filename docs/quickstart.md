@@ -1,6 +1,6 @@
 # Quickstart
 
-Zero to a built-and-running artifact. This page is about the `umf` reference implementation (**v2.0.0**); for the DSL it builds, see the [Specification](specification.md).
+Zero to a built-and-running artifact. This page is about the `umf` reference implementation (**v2.5.0**); for the DSL it builds, see the [Specification](specification.md).
 
 ## Install
 

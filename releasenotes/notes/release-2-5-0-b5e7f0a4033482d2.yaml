@@ -1,0 +1,14 @@
+---
+prelude: >
+    UMF 2.5.0 is a security- and correctness-hardening release driven by a full
+    audit of the reference implementation. It fixes five high-severity issues —
+    a parser panic on multi-byte UTF-8 input, an unbounded registry-blob read
+    (memory-exhaustion DoS), a boot-entry injection via crafted image labels,
+    and a partial cache-hit that could silently produce incorrect container
+    images — and unifies OCI layer-extraction + whiteout containment onto a
+    single implementation so its guards against untrusted tarballs can no longer
+    drift between the container and disk paths. It also removes duplicated code
+    across the workspace (the registry→cache→source resolver ladder, VMM backend
+    lifecycle, identifier newtypes, and the block-cache key derivation), prunes
+    dead abstractions, and corrects a number of misleading docs. The UMF
+    specification is unchanged at v0.4.0.
