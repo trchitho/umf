@@ -21,7 +21,7 @@ ADD ./config/default /.config
 RUN /usr/local/bin/build-linux 7.0
 
 LABEL org.imagilux.umf.type=kernel
-LABEL org.imagilux.umf.kernel.release=7.0
+LABEL org.imagilux.umf.kernel.release="7.0"
 LABEL org.imagilux.umf.kernel.config=default
 ```
 
@@ -29,12 +29,12 @@ LABEL org.imagilux.umf.kernel.config=default
 
 The `org.imagilux.umf.type=kernel` label is what makes the result a kernel artifact — downstream bootable builds use it to validate `FROM` (see [L0 Introspection](specification.md#l0-introspection)).
 
-Operators who don't want to trust a pre-published build env can `FROM scratch` instead and inline every step (toolchain ADD, source fetch, compile, install) — the build is still an ordinary container build, just longer. Both shapes produce the same kernel artifact.
+Operators who don't want to trust a pre-published build env can inline every step on a minimal base instead (toolchain `ADD`, source fetch, compile, install) — the build is still an ordinary container build, just longer. Both shapes produce the same kernel artifact. (A fully self-contained `FROM scratch` producer is planned but not yet accepted by the engine — start from a minimal base image for now.)
 
 Build and publish:
 
 ```bash
-umf build -t registry.example.com/kernels/linux:7.0 --push .
+umf build --tag registry.example.com/kernels/linux:7.0 --push .
 ```
 
 Downstream bootable builds reference the result via `FROM registry.example.com/kernels/linux:7.0`.
@@ -53,14 +53,14 @@ RUN apt-get update && \
     apt-get clean && rm -rf /var/lib/apt/lists/*
 
 LABEL org.imagilux.umf.type=kernel-build-env
-LABEL org.imagilux.umf.kernel-build-env.version=1.0
+LABEL org.imagilux.umf.kernel-build-env.version="1.0"
 LABEL org.imagilux.umf.kernel-build-env.toolchain=gcc
 ```
 
 Publish:
 
 ```bash
-umf build -t registry.example.com/kernel-build-env:1.0 --push .
+umf build --tag registry.example.com/kernel-build-env:1.0 --push .
 ```
 
 Variants are just different artifacts: swap `gcc` for `clang lld llvm`, retag as `:1.0-llvm`, set `kernel-build-env.toolchain=llvm`, and a downstream kernel build `FROM`s `myorg/kernel-build-env:1.0-llvm` to compile a clang-built kernel. Custom patches, Rust-in-kernel, vendor toolchains — same shape, no new directives required.
@@ -71,8 +71,7 @@ The same pattern produces a reusable rootfs — typically an org's hardened or p
 
 ```dockerfile
 # Containerfile
-FROM scratch
-ROOTFS debian:bookworm
+FROM debian:bookworm
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -84,13 +83,13 @@ RUN update-ca-certificates
 
 LABEL org.imagilux.umf.type=rootfs
 LABEL org.imagilux.umf.rootfs.org=myorg
-LABEL org.imagilux.umf.rootfs.version=1.0
+LABEL org.imagilux.umf.rootfs.version="1.0"
 ```
 
 Publish under your org's rootfs namespace:
 
 ```bash
-umf build -t registry.example.com/rootfs/myorg-base:1.0 --push .
+umf build --tag registry.example.com/rootfs/myorg-base:1.0 --push .
 ```
 
 Downstream builds reference it as a normal ROOTFS:
@@ -105,8 +104,7 @@ Bootloaders follow the same shape: a UMF build whose output is the bootloader bi
 
 ```dockerfile
 # Containerfile
-FROM scratch
-ROOTFS debian:bookworm
+FROM debian:bookworm
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
       grub-efi-amd64-bin grub-pc-bin grub2-common && \
@@ -116,12 +114,12 @@ RUN grub-mkconfig -o /boot/grub/grub.cfg
 
 LABEL org.imagilux.umf.type=bootloader
 LABEL org.imagilux.umf.bootloader.flavor=grub
-LABEL org.imagilux.umf.bootloader.version=2.12
+LABEL org.imagilux.umf.bootloader.version="2.12"
 ```
 
 This is a container build that writes GRUB binaries and config into its filesystem, then labels itself a bootloader artifact. Downstream bootable builds reference it via `BOOTLOADER <ref>` — the `BOOTLOADER` directive in *those* builds records the bootloader in the boot manifest, and `umf compile` installs the binaries into the L0 boot partition when projecting the disk.
 
-The choice of `ROOTFS debian:bookworm` here isn't preferential — it just happens to ship `grub-mkconfig`. The same build with `ROOTFS fedora:42 / RUN dnf install -y grub2 / grub2-mkconfig` would publish an equally-valid GRUB artifact. UMF doesn't favour any distro; every ROOTFS value is just a slug the resolver looks up.
+The choice of `debian:bookworm` as the base here isn't preferential — it just happens to ship `grub-mkconfig`. The same build `FROM fedora:42` with `RUN dnf install -y grub2 && grub2-mkconfig` would publish an equally-valid GRUB artifact. UMF doesn't favour any distro; the base is just an OCI image the resolver looks up.
 
 ---
 
@@ -173,11 +171,10 @@ ADD myapp /myapp
 
 ### Container (degenerate case)
 
-Drop the boot chain entirely — `FROM` a base image (or `scratch`), no BOOTLOADER. The result is an ordinary OCI container image; either supply an explicit ENTRYPOINT path or set `ENTRYPOINT none` to let the runtime provide PID 1.
+Drop the boot chain entirely — `FROM` a base image, no BOOTLOADER. The result is an ordinary OCI container image; either supply an explicit ENTRYPOINT path or set `ENTRYPOINT none` to let the runtime provide PID 1.
 
 ```dockerfile
-FROM scratch
-ROOTFS alpine:3.21
+FROM alpine:3.21
 ENTRYPOINT ["/usr/sbin/nginx", "-g", "daemon off;"]
 
 RUN apk add --no-cache nginx
