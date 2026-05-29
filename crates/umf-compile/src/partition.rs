@@ -36,6 +36,15 @@ const GPT_RESERVED_LBA: u64 = 34;
 /// enough to fit a SquashFS header + a small rootfs (~32 MiB).
 const DEFAULT_ROOTFS_MIN_SIZE_BYTES: u64 = 32 * 1024 * 1024;
 
+/// Default total sparse disk-image size (2 GiB) — the size used when the
+/// caller doesn't override geometry. The image is sparse, so this is an upper
+/// bound, not the bytes actually written.
+pub const DEFAULT_DISK_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Default ESP partition size (500 MiB) — comfortably holds a kernel, an
+/// initramfs, and a bootloader / UKI.
+pub const DEFAULT_ESP_SIZE_BYTES: u64 = 500 * 1024 * 1024;
+
 /// FAT volume label written into the ESP. FAT32 labels are exactly 11 bytes
 /// (space-padded).
 const ESP_VOLUME_LABEL: &[u8; 11] = b"UMF-ESP    ";
@@ -63,6 +72,28 @@ pub struct DiskGeometry {
     pub disk_size_bytes: u64,
     /// ESP partition size, in bytes.
     pub esp_size_bytes: u64,
+}
+
+impl Default for DiskGeometry {
+    /// The conventional geometry: [`DEFAULT_DISK_SIZE_BYTES`] /
+    /// [`DEFAULT_ESP_SIZE_BYTES`].
+    fn default() -> Self {
+        Self {
+            disk_size_bytes: DEFAULT_DISK_SIZE_BYTES,
+            esp_size_bytes: DEFAULT_ESP_SIZE_BYTES,
+        }
+    }
+}
+
+impl DiskGeometry {
+    /// Block-cache variant key for this geometry: the disk and ESP sizes packed
+    /// as two zero-padded 16-hex-digit fields. Two compiles with the same source
+    /// image but different geometry land in distinct cache slots; identical
+    /// geometry hits the same slot. The CLI uses this instead of hand-rolling
+    /// the format string at each call site.
+    pub fn cache_variant(&self) -> String {
+        format!("{:016x}{:016x}", self.disk_size_bytes, self.esp_size_bytes)
+    }
 }
 
 /// Inputs to project a bootable-OS rootfs + kernel into a GPT/ESP disk image.
@@ -96,10 +127,10 @@ pub struct DiskProjection {
     pub esp_start_bytes: u64,
     /// ESP partition size.
     pub esp_size_bytes: u64,
-    /// ROOTFS partition start offset (present whenever a rootfs is written).
-    pub rootfs_start_bytes: Option<u64>,
+    /// ROOTFS partition start offset.
+    pub rootfs_start_bytes: u64,
     /// ROOTFS partition size.
-    pub rootfs_size_bytes: Option<u64>,
+    pub rootfs_size_bytes: u64,
 }
 
 /// Project `inputs` into a bootable GPT disk image at `disk_path`: lay down the
@@ -110,7 +141,7 @@ pub fn project_disk(
     inputs: &DiskInputs<'_>,
 ) -> Result<DiskProjection, CompileError> {
     let plan = compute_disk_plan(&inputs.geometry)?;
-    let layout = write_gpt(disk_path, &plan, true)?;
+    let layout = write_gpt(disk_path, &plan)?;
 
     let esp_start = layout.esp_first_lba * LOGICAL_BLOCK_SIZE;
     let esp_size = layout.esp_size_lba * LOGICAL_BLOCK_SIZE;
@@ -126,21 +157,16 @@ pub fn project_disk(
         inputs.extra_cmdline,
     )?;
 
-    let (rootfs_first_lba, rootfs_size_lba) =
-        layout
-            .rootfs_first_lba
-            .zip(layout.rootfs_size_lba)
-            .ok_or_else(|| io::Error::other("GPT layout has no ROOTFS partition"))?;
-    let rootfs_start = rootfs_first_lba * LOGICAL_BLOCK_SIZE;
-    let rootfs_size = rootfs_size_lba * LOGICAL_BLOCK_SIZE;
+    let rootfs_start = layout.rootfs_first_lba * LOGICAL_BLOCK_SIZE;
+    let rootfs_size = layout.rootfs_size_lba * LOGICAL_BLOCK_SIZE;
     write_rootfs_partition(disk_path, rootfs_start, rootfs_size, inputs.rootfs_dir)?;
 
     Ok(DiskProjection {
         disk_size_bytes: plan.disk_size_bytes,
         esp_start_bytes: esp_start,
         esp_size_bytes: esp_size,
-        rootfs_start_bytes: Some(rootfs_start),
-        rootfs_size_bytes: Some(rootfs_size),
+        rootfs_start_bytes: rootfs_start,
+        rootfs_size_bytes: rootfs_size,
     })
 }
 
@@ -150,9 +176,6 @@ pub fn project_disk(
 pub(crate) struct DiskPlan {
     pub(crate) disk_size_bytes: u64,
     pub(crate) esp_size_bytes: u64,
-    /// Minimum reasonable ROOTFS size — used for the disk-too-small check when
-    /// allocating the second partition.
-    rootfs_min_size_bytes: u64,
 }
 
 pub(crate) fn compute_disk_plan(geom: &DiskGeometry) -> Result<DiskPlan, CompileError> {
@@ -166,7 +189,6 @@ pub(crate) fn compute_disk_plan(geom: &DiskGeometry) -> Result<DiskPlan, Compile
     Ok(DiskPlan {
         disk_size_bytes: geom.disk_size_bytes,
         esp_size_bytes: geom.esp_size_bytes,
-        rootfs_min_size_bytes: DEFAULT_ROOTFS_MIN_SIZE_BYTES,
     })
 }
 
@@ -183,18 +205,17 @@ pub fn validate_geometry(geom: &DiskGeometry) -> Result<(), CompileError> {
 pub(crate) struct PartitionLayout {
     pub(crate) esp_first_lba: u64,
     pub(crate) esp_size_lba: u64,
-    pub(crate) rootfs_first_lba: Option<u64>,
-    pub(crate) rootfs_size_lba: Option<u64>,
+    pub(crate) rootfs_first_lba: u64,
+    pub(crate) rootfs_size_lba: u64,
 }
 
 /// Create the disk file with the requested sparse length and lay down a
-/// protective MBR (LBA 0), GPT primary header + table, ESP, and (when
-/// `with_rootfs`) a ROOTFS partition filling the remaining space up to the GPT
-/// backup. The `gpt` crate handles backup-header placement at end-of-disk.
+/// protective MBR (LBA 0), GPT primary header + table, the ESP, and a ROOTFS
+/// partition filling the remaining space up to the GPT backup. The `gpt` crate
+/// handles backup-header placement at end-of-disk.
 pub(crate) fn write_gpt(
     disk_path: &Path,
     plan: &DiskPlan,
-    with_rootfs: bool,
 ) -> Result<PartitionLayout, CompileError> {
     let mut file = OpenOptions::new()
         .read(true)
@@ -232,44 +253,36 @@ pub(crate) fn write_gpt(
         "ESP placed by GPT allocator",
     );
 
-    let (rootfs_first_lba, rootfs_size_lba) = if with_rootfs {
-        // Use whatever the GPT allocator says is free after the ESP, minus the
-        // 33-sector cushion the backup needs at end-of-disk. `find_free_sectors`
-        // reports `(start, length_in_lba)` sorted by `start`; take the largest.
-        let free = disk.find_free_sectors();
-        let largest =
-            free.into_iter()
-                .max_by_key(|(_, len)| *len)
-                .ok_or(CompileError::DiskTooSmall {
-                    disk: plan.disk_size_bytes,
-                    required: plan.esp_size_bytes + plan.rootfs_min_size_bytes,
-                })?;
-        let rootfs_bytes = largest.1 * LOGICAL_BLOCK_SIZE;
-        if rootfs_bytes < plan.rootfs_min_size_bytes {
-            return Err(CompileError::DiskTooSmall {
-                disk: plan.disk_size_bytes,
-                required: plan.esp_size_bytes + plan.rootfs_min_size_bytes,
-            });
-        }
-        let rootfs_id =
-            disk.add_partition("ROOTFS", rootfs_bytes, partition_types::LINUX_FS, 0, None)?;
-        let rootfs = disk
-            .partitions()
-            .get(&rootfs_id)
-            .ok_or_else(|| io::Error::other("gpt crate did not record the ROOTFS partition"))?
-            .clone();
-        debug!(
-            first_lba = rootfs.first_lba,
-            size_lba = rootfs.last_lba - rootfs.first_lba + 1,
-            "ROOTFS placed by GPT allocator",
-        );
-        (
-            Some(rootfs.first_lba),
-            Some(rootfs.last_lba - rootfs.first_lba + 1),
-        )
-    } else {
-        (None, None)
+    // Use whatever the GPT allocator says is free after the ESP, minus the
+    // 33-sector cushion the backup needs at end-of-disk. `find_free_sectors`
+    // reports `(start, length_in_lba)` sorted by `start`; take the largest.
+    let too_small = || CompileError::DiskTooSmall {
+        disk: plan.disk_size_bytes,
+        required: plan.esp_size_bytes + DEFAULT_ROOTFS_MIN_SIZE_BYTES,
     };
+    let free = disk.find_free_sectors();
+    let largest = free
+        .into_iter()
+        .max_by_key(|(_, len)| *len)
+        .ok_or_else(too_small)?;
+    let rootfs_bytes = largest.1 * LOGICAL_BLOCK_SIZE;
+    if rootfs_bytes < DEFAULT_ROOTFS_MIN_SIZE_BYTES {
+        return Err(too_small());
+    }
+    let rootfs_id =
+        disk.add_partition("ROOTFS", rootfs_bytes, partition_types::LINUX_FS, 0, None)?;
+    let rootfs = disk
+        .partitions()
+        .get(&rootfs_id)
+        .ok_or_else(|| io::Error::other("gpt crate did not record the ROOTFS partition"))?
+        .clone();
+    let rootfs_first_lba = rootfs.first_lba;
+    let rootfs_size_lba = rootfs.last_lba - rootfs.first_lba + 1;
+    debug!(
+        first_lba = rootfs_first_lba,
+        size_lba = rootfs_size_lba,
+        "ROOTFS placed by GPT allocator",
+    );
 
     disk.write()?;
     Ok(PartitionLayout {
@@ -555,6 +568,35 @@ mod tests {
     }
 
     #[test]
+    fn cache_variant_packs_geometry_as_two_hex_fields() {
+        let geom = DiskGeometry {
+            disk_size_bytes: 0x1234,
+            esp_size_bytes: 0xABCD,
+        };
+        // Two zero-padded 16-hex-digit fields, concatenated (32 chars total):
+        // disk 0x1234 then esp 0xabcd.
+        let variant = geom.cache_variant();
+        assert_eq!(variant.len(), 32);
+        assert_eq!(variant, "0000000000001234000000000000abcd");
+        // Distinct geometries produce distinct keys; identical ones collide.
+        let swapped = DiskGeometry {
+            disk_size_bytes: 0xABCD,
+            esp_size_bytes: 0x1234,
+        };
+        assert_ne!(geom.cache_variant(), swapped.cache_variant());
+        assert_eq!(geom.cache_variant(), geom.cache_variant());
+    }
+
+    #[test]
+    fn default_geometry_uses_the_documented_defaults() {
+        let geom = DiskGeometry::default();
+        assert_eq!(geom.disk_size_bytes, DEFAULT_DISK_SIZE_BYTES);
+        assert_eq!(geom.esp_size_bytes, DEFAULT_ESP_SIZE_BYTES);
+        assert_eq!(geom.disk_size_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(geom.esp_size_bytes, 500 * 1024 * 1024);
+    }
+
+    #[test]
     fn compute_disk_plan_rejects_undersized_disk() {
         let err = compute_disk_plan(&DiskGeometry {
             disk_size_bytes: 1024,
@@ -599,7 +641,7 @@ mod tests {
         assert_eq!(&bytes[512..520], b"EFI PART", "GPT signature");
 
         // ROOTFS partition starts with the squashfs magic.
-        let start = proj.rootfs_start_bytes.expect("rootfs partition") as usize;
+        let start = proj.rootfs_start_bytes as usize;
         assert_eq!(
             &bytes[start..start + 4],
             &[0x68, 0x73, 0x71, 0x73],

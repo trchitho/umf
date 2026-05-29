@@ -55,7 +55,7 @@ pub(crate) const MOUNT_TAG_STAGING: &str = "umfstage";
 
 // ── Errors ──────────────────────────────────────────────────────────────────
 
-/// Errors produced by the VM disk builder.
+/// Errors produced by the bootable-image builder ([`build_vm`]).
 #[derive(Debug, Error)]
 pub enum DiskBuildError {
     /// AST has zero stages — degenerate input. The parser doesn't produce
@@ -201,10 +201,11 @@ pub struct DiskBuildOptions {
     /// Whether `/dev/kvm` is accessible — picks between hardware
     /// acceleration and TCG software emulation for VM RUN steps.
     pub kvm_available: bool,
-    /// CPU architecture the produced disk targets. Drives the UEFI
-    /// fallback filename (`BOOTX64.EFI` vs `BOOTAA64.EFI`), the QEMU
-    /// binary name for RUN steps, and the systemd-boot binary's name on
-    /// the host-fallback path. Defaults to [`Architecture::host`].
+    /// CPU architecture the bootable image targets. Recorded in the image
+    /// config (the OCI `architecture` field) and selects the QEMU binary
+    /// name for VM RUN steps; the projector (`umf compile`) reads it back to
+    /// pick the UEFI fallback filename and bootloader binary at projection
+    /// time. Defaults to [`Architecture::host`].
     pub architecture: Architecture,
 }
 
@@ -276,45 +277,57 @@ pub struct BootableBuildOutput {
 /// unconditionally (`None` → empty → cmdline unchanged).
 fn appliance_init_cmdline(init: &EntrypointInit) -> Option<String> {
     let argv: Vec<String> = match init {
-        // Shell form preserves the command as one string; split on
-        // whitespace to recover argv (the binary path + its args).
-        EntrypointInit::Path(s) => s.value.split_whitespace().map(str::to_string).collect(),
+        // Shell form has no exec-array structure to split on — it is a single
+        // binary path. Whitespace-splitting it would corrupt a path that
+        // legitimately contains spaces (`/opt/my app/run`), so the whole
+        // string is the binary (no args). Use the exec form for argv.
+        EntrypointInit::Path(s) => vec![s.value.clone()],
         EntrypointInit::Exec(v) => v.iter().map(|s| s.value.clone()).collect(),
         EntrypointInit::Systemd | EntrypointInit::OpenRc | EntrypointInit::None => return None,
     };
     let (binary, args) = argv.split_first()?;
-    let mut frag = format!(" init={binary}");
+    // The kernel cmdline tokenizer honours double quotes, so a binary path or
+    // arg containing whitespace must be quoted to survive tokenization
+    // (`init="/opt/my app/run"`).
+    let mut frag = format!(" init={}", quote_cmdline_token(binary));
     if !args.is_empty() {
         // Everything after `--` on the kernel cmdline is handed to init as
-        // its argv. The kernel cmdline tokenizer honours double quotes, so
-        // quote any arg containing whitespace.
+        // its argv.
         frag.push_str(" --");
         for arg in args {
             frag.push(' ');
-            if arg.bytes().any(|b| b.is_ascii_whitespace()) {
-                frag.push('"');
-                frag.push_str(&arg.replace('"', "\\\""));
-                frag.push('"');
-            } else {
-                frag.push_str(arg);
-            }
+            frag.push_str(&quote_cmdline_token(arg));
         }
     }
     Some(frag)
 }
 
-/// Build the VM target — emit a sparse, bootable raw disk image at
-/// `disk_path`.
+/// Quote a kernel-cmdline token in double quotes when it contains whitespace
+/// (the kernel's cmdline tokenizer honours double quotes), escaping any inner
+/// `"`. Whitespace-free tokens pass through unchanged.
+fn quote_cmdline_token(token: &str) -> String {
+    if token.bytes().any(|b| b.is_ascii_whitespace()) {
+        format!("\"{}\"", token.replace('"', "\\\""))
+    } else {
+        token.to_string()
+    }
+}
+
+/// Build the bootable target — emit a single-layer `type=bootable` OCI image at
+/// `tag`, carrying the assembled rootfs (ROOTFS + embedded kernel + generated
+/// initramfs) and the `org.imagilux.umf.*` boot-manifest labels that fully
+/// describe the projection. No disk is written here — `umf compile` projects a
+/// disk from the image on demand, and the disk is never an OCI artifact.
 ///
-/// `layout` is the on-disk OCI image-layout cache (used by the bootloader
-/// resolver to look up an already-pulled bootloader artifact, and as the
-/// destination for any registry pull triggered by resolution). `registry` is
-/// optional — when present, the resolver may try to pull a bootloader
-/// artifact from a remote registry; when `None`, only the cache and host
-/// fallbacks are consulted.
+/// `layout` is the on-disk OCI image-layout cache (consulted by FROM-kernel /
+/// ROOTFS resolution for already-pulled artifacts, the destination for any
+/// registry pull triggered by resolution, and where the emitted image is
+/// written). `registry` is optional — when present, resolution may pull a
+/// missing artifact from a remote registry; when `None`, only the cache and
+/// host fallbacks are consulted.
 ///
-/// On success the disk file at `disk_path` is overwritten with a new sparse
-/// image of the configured size; a [`DiskBuildOutput`] describes the layout.
+/// On success a [`BootableBuildOutput`] describes the emitted image (its
+/// `index.json` entry, the resolved boot chain, and the build reports).
 #[tracing::instrument(
     level = "info",
     name = "umf.build.bootable",
@@ -855,13 +868,22 @@ mod tests {
 
     #[test]
     fn unikernel_cmdline_path_form() {
+        // Shell form is a single binary path — never whitespace-split into
+        // argv (that would corrupt a path containing spaces, see below).
         assert_eq!(
             appliance_init_cmdline(&EntrypointInit::Path(sp("/myapp"))),
             Some(" init=/myapp".to_string())
         );
+    }
+
+    #[test]
+    fn unikernel_cmdline_path_form_preserves_spaces_in_binary_path() {
+        // Regression (#197): a shell-form binary path containing spaces must
+        // stay one token — quoted so the kernel cmdline tokenizer keeps it
+        // intact — not split into `init=/opt/my -- app/run`.
         assert_eq!(
-            appliance_init_cmdline(&EntrypointInit::Path(sp("/myapp --flag value"))),
-            Some(" init=/myapp -- --flag value".to_string())
+            appliance_init_cmdline(&EntrypointInit::Path(sp("/opt/my app/run"))),
+            Some(" init=\"/opt/my app/run\"".to_string())
         );
     }
 

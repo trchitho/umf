@@ -93,6 +93,23 @@ pub fn compile_image(
         .map(String::as_str)
         .unwrap_or("");
 
+    // The projector only writes a squashfs ROOTFS partition (see
+    // `filesystem::write_squashfs_from_dir`). An image declaring any other
+    // `rootfs.fs` would otherwise silently compile to squashfs — and boot with
+    // a cmdline claiming `rootfstype=squashfs` regardless — so reject it rather
+    // than misrepresent the filesystem. Absent ⇒ squashfs (the historical
+    // default, kept for images emitted before the label was read).
+    if let Some(rootfs_fs) = labels.get(label::ROOTFS_FS) {
+        if rootfs_fs != "squashfs" {
+            return Err(CompileError::Io(std::io::Error::other(format!(
+                "boot-manifest label `{}` is `{rootfs_fs}`, but the projector only writes a \
+                 squashfs ROOTFS partition (ext4 / erofs are not implemented); rebuild with \
+                 the default squashfs rootfs",
+                label::ROOTFS_FS,
+            ))));
+        }
+    }
+
     // `kernel_release` and `extra_cmdline` are interpolated into the loader
     // entry / UKI cmdline; a newline would inject extra bootloader directives.
     reject_control_chars(label::KERNEL_RELEASE, kernel_release)?;
@@ -587,6 +604,37 @@ mod tests {
         assert!(
             result.is_ok(),
             "well-formed bootable image must compile, got {result:?}"
+        );
+    }
+
+    /// Regression (#198): an image declaring a non-squashfs `rootfs.fs` must be
+    /// rejected — the projector only writes squashfs, and silently compiling
+    /// `ext4` to squashfs would misrepresent the on-disk filesystem.
+    #[test]
+    fn compile_image_rejects_non_squashfs_rootfs_fs() {
+        let dir = tempdir().expect("dir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let reference = "example.invalid/ext4-rootfs:1";
+        emit_bootable_custom(&layout, reference, &[(label::ROOTFS_FS, "ext4")]);
+        let result = compile_to_tmp(&layout, reference, dir.path());
+        assert!(
+            matches!(result, Err(CompileError::Io(_))),
+            "non-squashfs rootfs.fs must be rejected, got {result:?}"
+        );
+    }
+
+    /// The explicit `rootfs.fs=squashfs` label still compiles (the guard rejects
+    /// only the unimplemented filesystems, not the supported one).
+    #[test]
+    fn compile_image_accepts_explicit_squashfs_rootfs_fs() {
+        let dir = tempdir().expect("dir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let reference = "example.invalid/squashfs-rootfs:1";
+        emit_bootable_custom(&layout, reference, &[(label::ROOTFS_FS, "squashfs")]);
+        let result = compile_to_tmp(&layout, reference, dir.path());
+        assert!(
+            result.is_ok(),
+            "explicit squashfs rootfs.fs must compile, got {result:?}"
         );
     }
 
