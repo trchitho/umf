@@ -53,18 +53,6 @@ impl LibcontainerRuntime {
         std::fs::create_dir_all(&state_root)?;
         Ok(Self { state_root })
     }
-
-    /// Convenience constructor that picks a sensible default state
-    /// directory: `$XDG_RUNTIME_DIR/umf-engine` if the env var is set,
-    /// `/run/umf-engine` otherwise.
-    ///
-    /// # Errors
-    /// Filesystem error if the chosen directory can't be created.
-    pub fn with_default_state_root() -> Result<Self, EngineError> {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .map_or_else(|| PathBuf::from("/run"), PathBuf::from);
-        Self::new(base.join("umf-engine"))
-    }
 }
 
 impl ContainerRuntime for LibcontainerRuntime {

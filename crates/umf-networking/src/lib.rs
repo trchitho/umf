@@ -102,7 +102,7 @@ impl ContainerNet {
     /// # Errors
     /// [`NetError`] if any netlink / netns / nftables step fails.
     pub fn setup(pid: u32, opts: &NetOptions) -> Result<Self, NetError> {
-        let plan = IpPlan::for_pid(opts.subnet_base, pid)?;
+        let plan = IpPlan::for_pid(opts.subnet_base, pid);
         let mtu = opts.mtu;
         // Run on a dedicated OS thread. umf's CLI runs under `#[tokio::main]`,
         // and calling `Runtime::block_on` from within an existing runtime's
@@ -204,16 +204,16 @@ struct IpPlan {
 impl IpPlan {
     /// Carve a `/30` out of `base/16`, indexed by `pid` so concurrent builds
     /// get distinct subnets (collisions only past 16384 simultaneous builds).
-    fn for_pid(base: Ipv4Addr, pid: u32) -> Result<Self, NetError> {
+    fn for_pid(base: Ipv4Addr, pid: u32) -> Self {
         let o = base.octets();
         let base16 = u32::from_be_bytes([o[0], o[1], 0, 0]);
         let block = base16 + (pid % 16_384) * 4;
-        Ok(Self {
+        Self {
             network: Ipv4Addr::from(block),
             host: Ipv4Addr::from(block + 1),
             container: Ipv4Addr::from(block + 2),
             prefix: 30,
-        })
+        }
     }
 
     /// CIDR string for the subnet, e.g. `10.69.0.4/30` — the `ip saddr` match
@@ -462,8 +462,8 @@ mod tests {
     #[test]
     fn ip_plan_carves_distinct_30s_per_pid() {
         let base = Ipv4Addr::new(10, 69, 0, 0);
-        let a = IpPlan::for_pid(base, 1).expect("plan");
-        let b = IpPlan::for_pid(base, 2).expect("plan");
+        let a = IpPlan::for_pid(base, 1);
+        let b = IpPlan::for_pid(base, 2);
 
         // /30 layout: .0 network, .1 host, .2 container, .3 broadcast.
         assert_eq!(a.network, Ipv4Addr::new(10, 69, 0, 4));
@@ -480,7 +480,7 @@ mod tests {
     fn ip_plan_wraps_within_the_16_base() {
         let base = Ipv4Addr::new(10, 69, 0, 0);
         // pid 0 → block 0 (.0 network, .1 host, .2 container); host stays in 10.69/16.
-        let p = IpPlan::for_pid(base, 0).expect("plan");
+        let p = IpPlan::for_pid(base, 0);
         assert_eq!(p.network, Ipv4Addr::new(10, 69, 0, 0));
         assert_eq!(p.cidr(), "10.69.0.0/30");
         assert!(p.host.octets()[0] == 10 && p.host.octets()[1] == 69);

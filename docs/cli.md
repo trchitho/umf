@@ -1,6 +1,6 @@
 # CLI Reference
 
-Every `umf` subcommand in the **v2.5.0** reference implementation. This documents the tool; for the DSL it builds, see the [Specification](specification.md). `umf <command> --help` is always the authoritative, current flag list.
+Every `umf` subcommand in the **v2.6.0** reference implementation. This documents the tool; for the DSL it builds, see the [Specification](specification.md). `umf <command> --help` is always the authoritative, current flag list.
 
 UMF is **daemonless** — no background service. Each invocation does its work in-process and records itself in a process registry (see [`umf ps`](#umf-ps)). The container build/run engine is **linked in** (youki's `libcontainer`); there is no `docker` / `podman` dependency on the host.
 
@@ -196,7 +196,7 @@ umf ps --prune -f status=exited
 
 `umf doctor [PATH]`
 
-Report which host runtimes UMF needs and what's installed. With a recipe, scope the report to that build. The container engine is always available (linked in), so `doctor` mostly surfaces VM-target prerequisites — `qemu-system-<arch>`, `/dev/kvm`.
+Report which host runtimes UMF needs and what's installed. With a recipe, scope the report to that build. The container engine is always available (linked in), so `doctor` surfaces VM-target prerequisites — `qemu-system-<arch>`, `/dev/kvm` — plus a **Container RUN-step network egress** section: whether `nft` is on `PATH`, the `net.ipv4.ip_forward` state, and the netfilter `FORWARD` policy (UMF enables `ip_forward` itself but can't override a default-drop `FORWARD` policy). Run `sudo umf doctor` to let it read the ruleset for the FORWARD verdict.
 
 ## Developer tooling
 

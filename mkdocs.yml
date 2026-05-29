@@ -1,5 +1,5 @@
 site_name: UMF — Universal Machine Format
-site_description: A Dockerfile-inspired DSL for building universal bootable artifacts (VM, bootc, unikernel, container)
+site_description: A Dockerfile-inspired DSL for building universal bootable artifacts (bare-metal & VM disk images, classic-boot or UKI, and OCI containers)
 site_author: Gaël THEROND / Imagilux
 
 docs_dir: docs

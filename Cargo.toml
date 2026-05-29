@@ -55,7 +55,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "2.5.0"
+version = "2.6.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -64,14 +64,14 @@ homepage = "https://umf.imagilux.org/"
 repository = "https://github.com/imagilux/umf"
 
 [workspace.dependencies]
-umf-core = { path = "crates/umf-core", version = "2.5.0" }
-umf-parser = { path = "crates/umf-parser", version = "2.5.0" }
-umf-oci = { path = "crates/umf-oci", version = "2.5.0" }
-umf-engine = { path = "crates/umf-engine", version = "2.5.0" }
-umf-vmm = { path = "crates/umf-vmm", version = "2.5.0" }
-umf-networking = { path = "crates/umf-networking", version = "2.5.0" }
-umf-builder = { path = "crates/umf-builder", version = "2.5.0" }
-umf-compile = { path = "crates/umf-compile", version = "2.5.0" }
+umf-core = { path = "crates/umf-core", version = "2.6.0" }
+umf-parser = { path = "crates/umf-parser", version = "2.6.0" }
+umf-oci = { path = "crates/umf-oci", version = "2.6.0" }
+umf-engine = { path = "crates/umf-engine", version = "2.6.0" }
+umf-vmm = { path = "crates/umf-vmm", version = "2.6.0" }
+umf-networking = { path = "crates/umf-networking", version = "2.6.0" }
+umf-builder = { path = "crates/umf-builder", version = "2.6.0" }
+umf-compile = { path = "crates/umf-compile", version = "2.6.0" }
 ariadne = "0.5"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -137,8 +137,8 @@ qapi = { version = "0.15", features = ["qmp", "async-tokio-all"] }
 # Cloud Hypervisor control via the OpenAPI REST socket — used by
 # `umf-vmm`'s cloud_hypervisor backend. Auto-generated from the
 # upstream OpenAPI YAML; if its release cadence slips behind upstream
-# we can regenerate locally via the `xtask regen-ch-client` step
-# (see crates/xtask/) without changing the public dep.
+# we can regenerate locally via `scripts/regen-ch-client.sh`
+# without changing the public dep.
 cloud-hypervisor-client = "0.6"
 # In-process OCI distribution test registry — used by `umf-oci`'s
 # `test-server` feature to spin up a tiny v2 registry inside the

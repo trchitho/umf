@@ -4,18 +4,18 @@
 [![Docs](https://github.com/imagilux/umf/actions/workflows/deploy-docs.yml/badge.svg)](https://github.com/imagilux/umf/actions/workflows/deploy-docs.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-A Dockerfile-inspired DSL that uses OCI image mechanics — layered, content-addressable, registry-distributed — to build **bootable** artifacts: VM disk images, bootc images, unikernels, and OCI containers as the degenerate case. One declarative recipe; the target is inferred from the directives.
+A Dockerfile-inspired DSL that uses OCI image mechanics — layered, content-addressable, registry-distributed — to build **bootable** artifacts: bare-metal and VM disk images (classic-boot or UKI-packaged), with OCI containers as the degenerate case. One declarative recipe; the shape is inferred from the directives — no target is ever declared.
 
 📖 **Docs & specification**: <https://umf.imagilux.org/>
 
-**Status** — spec **v0.3.1** (draft) · reference implementation **v1.1.0**. The container target is feature-complete (build + run + registry + OCI archives, all in-process); the VM target emits bootable disk images and boots them via QEMU / Cloud Hypervisor; bootc and unikernel targets are in progress. The spec and the binary version independently and ship from the same git history.
+**Status** — spec **v0.4.0** (draft) · reference implementation **v2.6.0**. The container target is feature-complete (build + run + registry + OCI archives, all in-process). A bootable build (`FROM` a kernel artifact) emits a plain OCI image that `umf compile` / `umf run` then projects to a VM or bare-metal disk — classic boot or UKI, init-system or single-binary appliance; real-kernel boot validation is the remaining gap. The spec and the binary version independently and ship from the same git history.
 
 This repository holds both the **specification** (MkDocs site under `docs/`) and the **reference implementation** (Rust workspace — `umf` CLI in `src/`, libraries in `crates/`).
 
 ## What it does
 
 ```dockerfile
-# hello.umf — no FIRMWARE ⇒ container target
+# hello.umf — FROM scratch, no boot chain ⇒ container target
 FROM scratch
 ROOTFS alpine:3.21
 RUN apk add --no-cache nginx
@@ -28,7 +28,7 @@ umf run local/hello:1.0                        # linked-in libcontainer runtime
 umf images                                     # inspect the local OCI layout
 ```
 
-Add `FIRMWARE` plus a kernel artifact via `FROM`, and the same tool emits a bootable VM disk image. See the [Quickstart](docs/quickstart.md) and [CLI Reference](docs/cli.md).
+Point `FROM` at a kernel artifact (and add a `BOOTLOADER`) and the same tool emits a bootable OCI image, which `umf compile` / `umf run` projects to a VM or bare-metal disk. See the [Quickstart](docs/quickstart.md) and [CLI Reference](docs/cli.md).
 
 ## Reference implementation
 
@@ -38,9 +38,11 @@ A Cargo workspace (edition 2024, stable toolchain pinned in `rust-toolchain.toml
 - `crates/umf-core` — shared types, errors, AST, the `org.imagilux.umf.*` label namespace.
 - `crates/umf-parser` — UMF source → AST.
 - `crates/umf-oci` — OCI primitives: manifest / config / layer emission, registry client, on-disk layout cache, archive import/export.
-- `crates/umf-engine` — in-process container build + run (youki `libcontainer` + overlayfs). No `docker build`, no host container daemon.
+- `crates/umf-engine` — in-process container build + run (youki `libcontainer` + overlayfs), incl. NAT'd egress for RUN steps. No `docker build`, no host container daemon.
 - `crates/umf-vmm` — VMM control layer: a `VmRuntime` trait with QEMU (QMP) and Cloud Hypervisor (REST) backends.
-- `crates/umf-builder` — AST → artifacts: target lowering, FROM resolution, sparse disk emission.
+- `crates/umf-networking` — per-container NAT'd network egress for RUN net namespaces (veth over netlink + `nft` masquerade).
+- `crates/umf-builder` — AST → OCI images: L0 introspection, FROM resolution, container lowering, bootable-image assembly.
+- `crates/umf-compile` — projects a bootable OCI image into a GPT/ESP/UKI/squashfs disk (all userspace).
 
 See [Architecture](docs/architecture.md) for how they fit together.
 

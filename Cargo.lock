@@ -3152,7 +3152,7 @@ checksum = "40ce102ab67701b8526c123c1bab5cbe42d7040ccfd0f64af1a385808d2f43de"
 
 [[package]]
 name = "umf"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -3179,7 +3179,7 @@ dependencies = [
 
 [[package]]
 name = "umf-builder"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "bytes",
  "fatfs",
@@ -3207,7 +3207,7 @@ dependencies = [
 
 [[package]]
 name = "umf-compile"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "backhand",
  "fatfs",
@@ -3224,7 +3224,7 @@ dependencies = [
 
 [[package]]
 name = "umf-core"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "serde",
  "thiserror 2.0.18",
@@ -3232,7 +3232,7 @@ dependencies = [
 
 [[package]]
 name = "umf-engine"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "flate2",
  "libcontainer",
@@ -3253,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "umf-networking"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "futures",
  "nix 0.29.0",
@@ -3265,7 +3265,7 @@ dependencies = [
 
 [[package]]
 name = "umf-oci"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "axum",
  "base64",
@@ -3288,7 +3288,7 @@ dependencies = [
 
 [[package]]
 name = "umf-parser"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "ariadne",
  "tracing",
@@ -3297,7 +3297,7 @@ dependencies = [
 
 [[package]]
 name = "umf-vmm"
-version = "2.5.0"
+version = "2.6.0"
 dependencies = [
  "async-trait",
  "cloud-hypervisor-client",

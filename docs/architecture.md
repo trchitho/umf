@@ -1,6 +1,6 @@
 # Architecture
 
-How the UMF reference implementation (**v2.5.0**) is built — for contributors, and for operators who want to know what runs where. The [Specification](specification.md) defines the DSL itself and versions independently from the binary; this page tracks the implementation.
+How the UMF reference implementation (**v2.6.0**) is built — for contributors, and for operators who want to know what runs where. The [Specification](specification.md) defines the DSL itself and versions independently from the binary; this page tracks the implementation.
 
 ## Workspace
 
@@ -82,7 +82,7 @@ registry  →  local layout cache  →  build from source
 
 `umf-oci` owns this: a v2 registry client (pull / push), an on-disk **image-layout cache** (default `$XDG_CACHE_HOME/umf/oci-layout`, overridable with `--layout-dir`), and OCI Image Layout archive import/export (`umf save` / `load`, round-tripping with skopeo and `docker save`). When the cache already holds a digest, the resolver short-circuits the pull — which is what lets a pre-warmed, air-gapped node build with no network at all (see [Examples → Air-gapped operation](examples.md#air-gapped-operation)).
 
-Artifacts self-describe via the `org.imagilux.umf.type` label (`container` / `kernel` / `rootfs` / `bootloader` / `vm`); the builder reads it during **L0 introspection** to validate `FROM` against the companion directives (see [L0 Introspection](specification.md#l0-introspection)).
+Artifacts self-describe via the `org.imagilux.umf.type` label (`container` / `kernel` / `rootfs` / `bootloader` / `bootable`); the builder reads it during **L0 introspection** to validate `FROM` against the companion directives (see [L0 Introspection](specification.md#l0-introspection)).
 
 ## Daemonless, with a process registry
 
@@ -96,4 +96,4 @@ There is no UMF daemon. Each `umf build` / `umf run` does its work in-process an
 
 ## Spec vs. implementation versioning
 
-The **spec** (this site's normative pages) and the **binary** version independently: the spec is at `v0.4.0`, the reference implementation at `v2.5.0`. The docs site is mike-versioned by spec version; binary releases are tagged separately and carry their own reno-managed release notes. Both ship from the same git history, so a spec change and the implementation that matches it land together.
+The **spec** (this site's normative pages) and the **binary** version independently: the spec is at `v0.4.0`, the reference implementation at `v2.6.0`. The docs site is mike-versioned by spec version; binary releases are tagged separately and carry their own reno-managed release notes. Both ship from the same git history, so a spec change and the implementation that matches it land together.

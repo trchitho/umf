@@ -1,6 +1,6 @@
 # Quickstart
 
-Zero to a built-and-running artifact. This page is about the `umf` reference implementation (**v2.5.0**); for the DSL it builds, see the [Specification](specification.md).
+Zero to a built-and-running artifact. This page is about the `umf` reference implementation (**v2.6.0**); for the DSL it builds, see the [Specification](specification.md).
 
 ## Install
 
@@ -25,6 +25,11 @@ Detected runtimes on this host:
   qemu-system-x86_64: /usr/bin/qemu-system-x86_64
   /dev/kvm: accessible
   container runtime: linked-in (umf-engine + libcontainer) — always available; powers both `umf build` and `umf run` without any external container CLI
+
+Container RUN-step network egress (NAT out through the host):
+  nft: /usr/sbin/nft
+  net.ipv4.ip_forward: enabled
+  FORWARD policy: unknown — re-run as root (`sudo umf doctor`) to inspect the nftables ruleset
 ```
 
 Pass a recipe — or a directory holding a `Containerfile`/`Dockerfile` — to scope the check to one build: `umf doctor .`.

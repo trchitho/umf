@@ -624,7 +624,7 @@ fn build_runtime_spec(
         .map_err(spec_build_error)?;
 
     let spec = SpecBuilder::default()
-        .version("1.0.2-dev")
+        .version("1.0.2")
         .hostname(options.hostname.clone())
         .root(root)
         .process(process)

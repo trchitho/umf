@@ -1,0 +1,21 @@
+---
+prelude: >
+    UMF 2.6.0 gives container builds working network access. Until now a
+    ``RUN`` step ran in an isolated network namespace with only loopback, so
+    any step that reached the network — ``apt``/``apk``/``dnf``, ``git clone``,
+    ``curl`` — failed; a new ``umf-networking`` crate now wires
+    compartmentalised, NAT'd egress into each step's namespace (a veth pair over
+    netlink plus an ``nft`` masquerade rule, with the host's real DNS config
+    bind-mounted in), without ever sharing the host's network namespace. The
+    release also adds an ``ip_forward`` / ``FORWARD``-policy section to
+    ``umf doctor``, sweeps the docs and version strings up to 2.6.0 (and drops
+    the last references to the retired ``bootc`` / ``unikernel`` / ``type=vm``
+    terms), and clears a handful of minor code-cleanliness nits. The UMF
+    specification is unchanged at v0.4.0.
+other:
+  - |
+    Documentation sync: README, the docs site, and the CLI reference were
+    brought up to the current model — the 2.x build (→OCI) / compile (→disk)
+    split, the unified bootable path, the full eight-crate workspace
+    (``umf-networking`` and ``umf-compile`` were previously unlisted), and
+    ``umf doctor``'s new network-egress section. No behavioural change.
