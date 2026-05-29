@@ -2,9 +2,8 @@
 //!
 //! Spawns the daemon with `--api-socket path=<sock>`; everything that
 //! controls the VM after that goes through `cloud-hypervisor-client`'s
-//! typed REST API (see [`super::mod`]).
+//! typed REST API (see [`super`]).
 
-use std::path::PathBuf;
 use std::process::Stdio;
 
 use tempfile::TempDir;
@@ -68,42 +67,4 @@ pub async fn spawn_cloud_hypervisor(binary: &str, spec: &VmSpec) -> Result<VmHan
         control_socket: Some(socket_path),
         id,
     })
-}
-
-/// Pure-helper rendering of the cloud-hypervisor argv for a given
-/// socket path. Symmetric with the qemu backend's `render_qemu_args`
-/// — useful for preflight display tooling.
-#[must_use]
-pub fn render_ch_args(socket: &std::path::Path) -> Vec<String> {
-    vec![
-        "--api-socket".to_string(),
-        format!("path={}", socket.display()),
-    ]
-}
-
-/// Resolve the socket path that [`spawn_cloud_hypervisor`] would use
-/// inside a caller-owned tempdir — for tests that want a deterministic
-/// location.
-#[must_use]
-pub fn api_socket_in(dir: &std::path::Path) -> PathBuf {
-    dir.join("ch-api.sock")
-}
-
-#[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn render_emits_api_socket_path() {
-        let sock = std::path::Path::new("/tmp/ch.sock");
-        let args = render_ch_args(sock);
-        assert_eq!(args, vec!["--api-socket", "path=/tmp/ch.sock"]);
-    }
-
-    #[test]
-    fn socket_path_lives_inside_caller_dir() {
-        let p = api_socket_in(std::path::Path::new("/var/run/test"));
-        assert_eq!(p, std::path::PathBuf::from("/var/run/test/ch-api.sock"));
-    }
 }

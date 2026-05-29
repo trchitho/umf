@@ -1,6 +1,6 @@
 //! UMF VMM abstraction — a trait-shaped seam between the CLI / builder
-//! and the per-VMM control surfaces (QEMU via QMP today, Cloud Hypervisor
-//! via its REST API in the next sub-issue).
+//! and the per-VMM control surfaces (QEMU via QMP, Cloud Hypervisor via
+//! its REST API).
 //!
 //! ## Position in the dependency tree
 //!
@@ -25,9 +25,11 @@
 //!   inside [`backends::qemu::spawn`]; every subsequent interaction
 //!   (boot-ready detection, status queries, graceful shutdown) goes
 //!   through the typed `qapi` crate.
-//! - **Cloud Hypervisor** — added in #107 as a sibling backend behind
-//!   the same trait, using the OpenAPI-generated `cloud-hypervisor-client`
-//!   over a Unix REST socket.
+//! - [`backends::cloud_hypervisor::CloudHypervisorRuntime`] — a sibling
+//!   backend behind the same trait, using the OpenAPI-generated
+//!   `cloud-hypervisor-client` over a Unix REST socket. Its single
+//!   subprocess spawn lives in [`backends::cloud_hypervisor::spawn`];
+//!   every post-spawn interaction goes through the typed REST client.
 //!
 //! ## Why a separate crate
 //!

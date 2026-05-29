@@ -59,13 +59,6 @@ impl CloudHypervisorRuntime {
         }
     }
 
-    /// Override the ACPI shutdown grace period.
-    #[must_use]
-    pub fn with_graceful_shutdown_timeout(mut self, timeout: Duration) -> Self {
-        self.graceful_shutdown_timeout = timeout;
-        self
-    }
-
     /// Borrow the binary name (for `umf doctor` surfacing).
     #[must_use]
     pub fn binary(&self) -> &str {
@@ -242,10 +235,7 @@ impl VmRuntime for CloudHypervisorRuntime {
         name = "umf.vmm.ch.info", skip(self, vm), fields(id = %vm.id))]
     async fn info(&self, vm: &VmHandle) -> Result<VmInfo, VmError> {
         let Some(socket) = vm.control_socket.clone() else {
-            return Ok(VmInfo {
-                status: VmStatus::Stopped,
-                detail: "no control channel (ControlMode::None)".to_string(),
-            });
+            return Ok(crate::backends::common::no_control_info());
         };
         let client = open_client(&socket);
         let info: ChVmInfo = client
@@ -266,9 +256,7 @@ impl VmRuntime for CloudHypervisorRuntime {
     )]
     async fn shutdown(&self, vm: &mut VmHandle, graceful: bool) -> Result<(), VmError> {
         let Some(socket) = vm.control_socket.clone() else {
-            if let Some(child) = vm.child.as_mut() {
-                let _ = child.start_kill();
-            }
+            crate::backends::common::kill_child(vm);
             return Ok(());
         };
         let client = open_client(&socket);
@@ -314,11 +302,7 @@ impl VmRuntime for CloudHypervisorRuntime {
     #[tracing::instrument(level = "info",
         name = "umf.vmm.ch.wait", skip(self, vm), fields(id = %vm.id))]
     async fn wait(&self, vm: &mut VmHandle) -> Result<Option<i32>, VmError> {
-        let Some(mut child) = vm.child.take() else {
-            return Ok(None);
-        };
-        let status = child.wait().await.map_err(VmError::Io)?;
-        Ok(status.code())
+        crate::backends::common::wait(vm).await
     }
 }
 

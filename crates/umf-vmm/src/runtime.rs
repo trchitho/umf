@@ -108,10 +108,12 @@ pub struct VmSpec {
     pub memory_mib: u32,
     /// Guest vCPU count.
     pub cpus: u32,
-    /// Enable hardware acceleration when available. The backend probes
-    /// `/dev/kvm` (or the equivalent) and falls back to software
-    /// emulation if the device isn't accessible — this flag is the
-    /// "would like KVM" hint, not a hard requirement.
+    /// Request hardware acceleration. Honoured verbatim: `true` wires
+    /// `accel=kvm` (QEMU) / KVM mode (Cloud Hypervisor), `false` selects
+    /// software emulation. No backend probes `/dev/kvm` — deciding
+    /// whether KVM is actually accessible (and demoting this flag to
+    /// `false` when it isn't) is the caller's responsibility before it
+    /// builds the spec.
     pub kvm: bool,
     /// Headless or graphical.
     pub display: DisplayMode,
@@ -165,6 +167,12 @@ pub enum VmStatus {
     ShuttingDown,
     /// VMM process has exited.
     Stopped,
+    /// State can't be determined. Returned by [`VmRuntime::info`] for a
+    /// [`ControlMode::None`] VM: there's no control channel to query, so
+    /// the runtime can't tell whether the guest is still running or has
+    /// already powered itself off. Distinct from [`Self::Stopped`], which
+    /// asserts the process *has* exited.
+    Unknown,
 }
 
 /// Snapshot of the VM's state at the time of [`VmRuntime::info`].
@@ -204,8 +212,9 @@ pub trait VmRuntime: Send + Sync {
     async fn boot(&self, vm: &mut VmHandle) -> Result<(), VmError>;
 
     /// Query coarse status via the control channel. Returns
-    /// [`VmStatus::Stopped`] when [`ControlMode::None`] — the runtime
-    /// doesn't know what stage the guest is in without QMP/REST.
+    /// [`VmStatus::Unknown`] when [`ControlMode::None`] — without a
+    /// QMP/REST channel the runtime can't tell what stage the guest is
+    /// in (it may still be running).
     ///
     /// # Errors
     /// [`VmError::Control`].

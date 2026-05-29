@@ -4,7 +4,7 @@
 //! the `qapi` crate). This module owns the argv assembly + the subprocess
 //! lifecycle bring-up; the trait impl in [`super`] handles control.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 
 use tempfile::TempDir;
@@ -213,25 +213,11 @@ fn format_hostfwd(pf: PortForward) -> String {
     )
 }
 
-/// Convenience helper for callers that want a string vector instead of
-/// the array form. Equivalent to `build_qemu_args(spec, None, "umf-vmm")`
-/// — used by host-side preflight tools that want to *display* what
-/// would be spawned without actually spawning.
-#[must_use]
-pub fn render_qemu_args(spec: &VmSpec) -> Vec<String> {
-    build_qemu_args(spec, None, "umf-vmm-preview")
-}
-
-/// Resolve the path qemu would record for the QMP socket given a
-/// specific tempdir — used by integration tests that own the tempdir.
-#[must_use]
-pub fn qmp_socket_in(dir: &Path) -> PathBuf {
-    dir.join("qmp.sock")
-}
-
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     fn base_spec() -> VmSpec {
