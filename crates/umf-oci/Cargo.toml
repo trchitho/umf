@@ -19,6 +19,7 @@ test-server = ["dep:axum", "dep:uuid"]
 [dependencies]
 umf-core = { workspace = true }
 axum = { workspace = true, optional = true }
+base64 = { workspace = true }
 bytes = { workspace = true }
 flate2 = { workspace = true }
 hex = { workspace = true }

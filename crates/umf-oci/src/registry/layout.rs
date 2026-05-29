@@ -131,12 +131,9 @@ impl ImageLayout {
     ///
     /// `digest` must be in the spec form `algo:hex`; only `sha256` is supported.
     pub fn blob_path(&self, digest: &str) -> Result<PathBuf, RegistryError> {
+        // `split_digest` enforces `algo == sha256` + a hex-only `hex` half,
+        // so the joined path stays inside `blobs/sha256/`.
         let (algo, hex) = split_digest(digest)?;
-        if algo != SHA256_ALGO {
-            return Err(RegistryError::MalformedDigest(format!(
-                "unsupported digest algorithm {algo:?}"
-            )));
-        }
         Ok(self.root.join(BLOBS_DIR).join(algo).join(hex))
     }
 
@@ -148,12 +145,7 @@ impl ImageLayout {
     /// images resolves to one erofs file (cross-image dedup). `diff_id`
     /// must be in spec form `sha256:hex`.
     pub fn erofs_cache_path(&self, diff_id: &str) -> Result<PathBuf, RegistryError> {
-        let (algo, hex) = split_digest(diff_id)?;
-        if algo != SHA256_ALGO {
-            return Err(RegistryError::MalformedDigest(format!(
-                "unsupported digest algorithm {algo:?}"
-            )));
-        }
+        let (_algo, hex) = split_digest(diff_id)?;
         Ok(self
             .root
             .join(CACHE_DIR)
@@ -175,12 +167,7 @@ impl ImageLayout {
         image_digest: &str,
         variant: &str,
     ) -> Result<PathBuf, RegistryError> {
-        let (algo, hex) = split_digest(image_digest)?;
-        if algo != SHA256_ALGO {
-            return Err(RegistryError::MalformedDigest(format!(
-                "unsupported digest algorithm {algo:?}"
-            )));
-        }
+        let (_algo, hex) = split_digest(image_digest)?;
         // `variant` is joined into the path, so gate it to hex like the digest
         // half — keeps traversal and absolute paths un-representable.
         if variant.is_empty() || !variant.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -338,27 +325,13 @@ impl ImageLayout {
         }
 
         let blobs_dir = self.root.join(BLOBS_DIR).join(SHA256_ALGO);
-        if !blobs_dir.is_dir() {
-            return Ok((0, 0));
-        }
-        let mut removed = 0_usize;
-        let mut bytes_freed = 0_u64;
-        for entry in fs::read_dir(&blobs_dir)? {
-            let entry = entry?;
-            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
-            };
-            let digest = format!("{SHA256_ALGO}:{name}");
-            if reachable.contains(&digest) {
-                continue;
-            }
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            if fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-                bytes_freed += size;
-            }
-        }
-        Ok((removed, bytes_freed))
+        prune_dir(
+            &blobs_dir,
+            PruneKind::File,
+            // Each `blobs/sha256/<hex>` file's digest is `sha256:<hex>`.
+            |name| name.to_str().map(|n| format!("{SHA256_ALGO}:{n}")),
+            |digest| reachable.contains(digest),
+        )
     }
 
     /// GC the erofs lower-layer cache (issue #95 follow-up): delete every
@@ -379,28 +352,18 @@ impl ImageLayout {
         }
 
         let erofs_dir = self.root.join(CACHE_DIR).join(EROFS_CACHE_DIR);
-        if !erofs_dir.is_dir() {
-            return Ok((0, 0));
-        }
-        let mut removed = 0_usize;
-        let mut bytes_freed = 0_u64;
-        for entry in fs::read_dir(&erofs_dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(hex) = name.to_str().and_then(|n| n.strip_suffix(".erofs")) else {
-                continue;
-            };
-            let diff_id = format!("{SHA256_ALGO}:{hex}");
-            if reachable.contains(&diff_id) {
-                continue;
-            }
-            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
-            if fs::remove_file(entry.path()).is_ok() {
-                removed += 1;
-                bytes_freed += size;
-            }
-        }
-        Ok((removed, bytes_freed))
+        prune_dir(
+            &erofs_dir,
+            PruneKind::File,
+            // `cache/erofs/<hex>.erofs` → diff_id `sha256:<hex>`; non-`.erofs`
+            // entries return None and are skipped.
+            |name| {
+                name.to_str()
+                    .and_then(|n| n.strip_suffix(".erofs"))
+                    .map(|hex| format!("{SHA256_ALGO}:{hex}"))
+            },
+            |diff_id| reachable.contains(diff_id),
+        )
     }
 
     /// GC the block cache: delete every `cache/blocks/<hex>/` subtree whose
@@ -421,28 +384,13 @@ impl ImageLayout {
         let live: HashSet<String> = index.manifests.iter().map(|m| m.digest.clone()).collect();
 
         let blocks_dir = self.root.join(CACHE_DIR).join(BLOCK_CACHE_DIR);
-        if !blocks_dir.is_dir() {
-            return Ok((0, 0));
-        }
-        let mut removed = 0_usize;
-        let mut bytes_freed = 0_u64;
-        for entry in fs::read_dir(&blocks_dir)? {
-            let entry = entry?;
-            if !entry.file_type()?.is_dir() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(hex) = name.to_str() else { continue };
-            if live.contains(&format!("{SHA256_ALGO}:{hex}")) {
-                continue;
-            }
-            let size = dir_size(&entry.path());
-            if fs::remove_dir_all(entry.path()).is_ok() {
-                removed += 1;
-                bytes_freed += size;
-            }
-        }
-        Ok((removed, bytes_freed))
+        prune_dir(
+            &blocks_dir,
+            PruneKind::Dir,
+            // Each `cache/blocks/<hex>/` subtree keys on manifest `sha256:<hex>`.
+            |name| name.to_str().map(|n| format!("{SHA256_ALGO}:{n}")),
+            |digest| live.contains(digest),
+        )
     }
 }
 
@@ -530,24 +478,98 @@ pub fn sha256_digest(data: &[u8]) -> String {
     format!("{SHA256_ALGO}:{}", hex::encode(hasher.finalize()))
 }
 
-/// Split a spec-form digest `algo:hex` into its parts.
+/// Split a spec-form digest `algo:hex` into its parts, enforcing the only
+/// supported algorithm (`sha256`).
 ///
 /// The `hex` half is required to be non-empty and **purely hexadecimal**.
-/// Both [`ImageLayout::blob_path`] and [`ImageLayout::erofs_cache_path`]
-/// join `hex` straight into a filesystem path, and digests arrive from
-/// untrusted image manifests/configs — so a `hex` containing `/`, `.`,
-/// `\`, or a second `:` would let a malicious `diff_id` (e.g.
-/// `sha256:../../etc/x` or `sha256:/abs/path`) escape the layout via
-/// `PathBuf::join`. Restricting `hex` to `[0-9a-fA-F]` makes traversal
-/// and absolute paths un-representable; the charset gate is the security
-/// boundary, so it lives here at the single chokepoint.
+/// [`ImageLayout::blob_path`], [`ImageLayout::erofs_cache_path`], and
+/// [`ImageLayout::block_cache_path`] all join `hex` straight into a
+/// filesystem path, and digests arrive from untrusted image
+/// manifests/configs — so a `hex` containing `/`, `.`, `\`, or a second
+/// `:` would let a malicious `diff_id` (e.g. `sha256:../../etc/x` or
+/// `sha256:/abs/path`) escape the layout via `PathBuf::join`. Restricting
+/// `hex` to `[0-9a-fA-F]` makes traversal and absolute paths
+/// un-representable; the charset gate is the security boundary, so it lives
+/// here at the single chokepoint. The algorithm check lives here too — a
+/// non-`sha256` algorithm yields [`RegistryError::MalformedDigest`].
 pub(crate) fn split_digest(digest: &str) -> Result<(&str, &str), RegistryError> {
-    digest
+    let (algo, hex) = digest
         .split_once(':')
         .filter(|(algo, hex)| {
             !algo.is_empty() && !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
         })
-        .ok_or_else(|| RegistryError::MalformedDigest(digest.to_string()))
+        .ok_or_else(|| RegistryError::MalformedDigest(digest.to_string()))?;
+    if algo != SHA256_ALGO {
+        return Err(RegistryError::MalformedDigest(format!(
+            "unsupported digest algorithm {algo:?}"
+        )));
+    }
+    Ok((algo, hex))
+}
+
+/// Whether a [`prune_dir`] entry is a single file or a subtree — controls
+/// the directory-entry filter, the size accounting, and the removal call.
+#[derive(Clone, Copy)]
+enum PruneKind {
+    /// `blobs/sha256/<hex>` / `cache/erofs/<hex>.erofs` — a file. Size is the
+    /// file length; removal is `remove_file`. No file-type filter (the
+    /// original loops removed whatever was at the path).
+    File,
+    /// `cache/blocks/<hex>/` — a subtree. Non-directory entries are skipped;
+    /// size is the recursive sum; removal is `remove_dir_all`.
+    Dir,
+}
+
+/// Shared GC skeleton for the three prune loops: read `dir`, map each entry's
+/// filename to a liveness key via `key_of` (returning `None` skips the entry),
+/// keep entries whose key `is_live`, and best-effort remove the rest while
+/// tallying freed bytes. Returns `(removed, bytes_freed)`.
+///
+/// A missing `dir` is a no-op `(0, 0)` (nothing has been cached yet). I/O is
+/// best-effort: an entry that won't delete is left in place and not counted,
+/// matching the prior per-loop behavior.
+fn prune_dir(
+    dir: &Path,
+    kind: PruneKind,
+    key_of: impl Fn(&std::ffi::OsStr) -> Option<String>,
+    is_live: impl Fn(&str) -> bool,
+) -> Result<(usize, u64), RegistryError> {
+    if !dir.is_dir() {
+        return Ok((0, 0));
+    }
+    let mut removed = 0_usize;
+    let mut bytes_freed = 0_u64;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        // `Dir` kind filters to subdirectories (and propagates a file-type
+        // error, as the block-cache loop did); `File` kind takes any entry.
+        if matches!(kind, PruneKind::Dir) && !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let Some(key) = key_of(&entry.file_name()) else {
+            continue;
+        };
+        if is_live(&key) {
+            continue;
+        }
+        match kind {
+            PruneKind::File => {
+                let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(entry.path()).is_ok() {
+                    removed += 1;
+                    bytes_freed += size;
+                }
+            }
+            PruneKind::Dir => {
+                let size = dir_size(&entry.path());
+                if fs::remove_dir_all(entry.path()).is_ok() {
+                    removed += 1;
+                    bytes_freed += size;
+                }
+            }
+        }
+    }
+    Ok((removed, bytes_freed))
 }
 
 /// Sum the byte size of every regular file under `path`, recursively.

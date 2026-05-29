@@ -31,6 +31,8 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
@@ -246,9 +248,8 @@ const fn is_docker_hub(host: &str) -> bool {
 
 // ── Base64 decode for the `auth` field ──────────────────────────────────────
 //
-// The `auth` field is the standard-alphabet base64 of `username:password`.
-// We decode a minimal subset here to avoid pulling a base64 crate into
-// `umf-builder`'s dep graph.
+// The `auth` field is the standard-alphabet base64 of `username:password`,
+// decoded via the `base64` crate's standard engine.
 
 fn parse_b64_auth(b64: &str) -> Option<RegistryAuth> {
     let decoded = base64_decode(b64.trim())?;
@@ -261,35 +262,7 @@ fn parse_b64_auth(b64: &str) -> Option<RegistryAuth> {
 }
 
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let cleaned: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    let bytes = cleaned.as_bytes();
-    if bytes.is_empty() {
-        return Some(Vec::new());
-    }
-    // Length must be multiple of 4 (with padding) — or accept un-padded forms.
-    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for &b in bytes {
-        if b == b'=' {
-            break;
-        }
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        buf = (buf << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
-        }
-    }
-    Some(out)
+    STANDARD.decode(input).ok()
 }
 
 #[cfg(test)]

@@ -12,8 +12,7 @@
 //! This module only exposes the staging container plus low-level helpers
 //! for adding content. The directive-specific logic (resolve ROOTFS,
 //! install KERNEL modules into `/lib/modules`, …) lives next to the
-//! resolver that produces the source bytes — see
-//! [`crate::resolver::resolve_rootfs`] for the ROOTFS path.
+//! resolver that produces the source bytes, over in `umf-builder`.
 
 use std::fs::File;
 use std::io::{self, Read};
@@ -42,9 +41,8 @@ pub enum StagingError {
 
 /// Owned tempdir representing the in-progress L1+ tree of a VM build.
 ///
-/// Construct with [`Self::new`]; the underlying tempdir is created lazily
-/// on first call so building VMs that don't end up needing any L1+ content
-/// don't pay the cost of `mkdtemp` + `rm -rf`.
+/// Construct with [`Self::new`], which eagerly creates the backing tempdir
+/// (`mkdtemp`); it is removed when the [`BuildStaging`] is dropped.
 #[derive(Debug)]
 pub struct BuildStaging {
     dir: TempDir,

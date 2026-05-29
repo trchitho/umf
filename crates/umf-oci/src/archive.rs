@@ -38,6 +38,16 @@ const INDEX_JSON_FILE: &str = "index.json";
 const BLOBS_PREFIX: &str = "blobs/sha256/";
 const OCI_LAYOUT_PAYLOAD: &str = r#"{"imageLayoutVersion":"1.0.0"}"#;
 
+/// Hard per-entry byte ceiling while unpacking a `umf load` archive. A
+/// crafted archive can declare a tiny header size and stream unbounded
+/// bytes, so [`load_from_reader`] reads each entry through a cap and
+/// aborts the instant it is exceeded — *before* the whole entry is
+/// buffered — rather than collecting attacker-sized blobs into memory.
+/// Mirrors the registry pull path's `MAX_BLOB_BYTES` (8 GiB): comfortably
+/// larger than any real layer/config/manifest blob while bounding the
+/// worst-case memory a single entry can consume.
+const MAX_ENTRY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
 /// Errors specific to the archive format. Wraps [`RegistryError`] for
 /// the underlying layout reads/writes plus `tar` / I/O errors.
 #[derive(Debug, thiserror::Error)]
@@ -163,8 +173,7 @@ pub fn load_from_reader<R: Read>(
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.to_string_lossy().into_owned();
-        let mut buf = Vec::new();
-        entry.read_to_end(&mut buf)?;
+        let buf = read_entry_capped(&mut entry, &path)?;
         if path == OCI_LAYOUT_FILE {
             saw_layout_marker = true;
         } else if path == INDEX_JSON_FILE {
@@ -232,6 +241,30 @@ pub fn load_from_reader<R: Read>(
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
+
+/// Read a single tar entry into memory, refusing to buffer more than
+/// [`MAX_ENTRY_BYTES`]. The read is bounded by `Read::take` so a crafted
+/// entry can't grow the buffer unboundedly: we read at most the ceiling
+/// plus one byte, and treat any overflow (that extra byte materialising)
+/// as a hard rejection *before* the rest of the entry is consumed.
+fn read_entry_capped<R: Read>(entry: &mut R, path: &str) -> Result<Vec<u8>, ArchiveError> {
+    read_capped(entry, path, MAX_ENTRY_BYTES)
+}
+
+/// Cap parameterised so the overflow boundary is unit-testable with a tiny
+/// ceiling (the production path passes [`MAX_ENTRY_BYTES`]).
+fn read_capped<R: Read>(entry: &mut R, path: &str, cap: u64) -> Result<Vec<u8>, ArchiveError> {
+    let mut buf = Vec::new();
+    // +1 so an entry exactly at the ceiling is accepted but one byte over is
+    // detectable without buffering the whole oversized entry.
+    let read = entry.take(cap + 1).read_to_end(&mut buf)?;
+    if read as u64 > cap {
+        return Err(ArchiveError::Tar(format!(
+            "archive entry {path:?} exceeds the {cap}-byte ceiling"
+        )));
+    }
+    Ok(buf)
+}
 
 fn write_bytes_entry<W: Write>(
     tar: &mut tar::Builder<W>,
@@ -373,6 +406,30 @@ mod tests {
         let layout = ImageLayout::init(dir.path()).expect("init");
         let err = load_from_reader(&layout, buf.as_slice(), false).expect_err("must reject");
         assert!(matches!(err, ArchiveError::NotAnOciArchive));
+    }
+
+    #[test]
+    fn read_capped_rejects_oversized_entry() {
+        // An entry larger than the cap is rejected without buffering past
+        // the ceiling: feed `cap + 100` bytes against a tiny cap and assert
+        // the overflow is caught. (`std::io::repeat` is an unbounded source,
+        // but `read_capped` bounds the read to `cap + 1`, so this never
+        // allocates more than a few bytes — the same property that protects
+        // the real 8 GiB ceiling from an unbounded archive stream.)
+        let cap = 16_u64;
+        let mut src = std::io::repeat(0xAB).take(cap + 100);
+        let err = read_capped(&mut src, "blobs/sha256/deadbeef", cap).expect_err("must reject");
+        assert!(matches!(err, ArchiveError::Tar(msg) if msg.contains("ceiling")));
+    }
+
+    #[test]
+    fn read_capped_accepts_entry_at_ceiling() {
+        // Exactly `cap` bytes is fine; the +1 in the implementation is the
+        // overflow probe, not part of the allowance.
+        let cap = 16_u64;
+        let mut src = std::io::repeat(0xAB).take(cap);
+        let buf = read_capped(&mut src, "blobs/sha256/deadbeef", cap).expect("at ceiling is ok");
+        assert_eq!(buf.len() as u64, cap);
     }
 
     #[test]
