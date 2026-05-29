@@ -1,0 +1,13 @@
+---
+security:
+  - |
+    **`umf compile` now rejects kernel/initramfs filenames carrying control
+    characters.** The ``org.imagilux.umf.kernel.vmlinuz`` and
+    ``org.imagilux.umf.initramfs`` label values are attacker-controlled (they
+    come from a pulled image), and their basenames are interpolated into the
+    systemd-boot loader entry (``linux /<name>`` / ``initrd /<name>``). The path
+    was confined to the rootfs but the filename's character set was not, so a
+    crafted image shipping a real file whose name embeds a newline could inject
+    an extra loader directive (e.g. an ``options`` line). The resolved basenames
+    are now validated for control characters, matching the existing guard on the
+    kernel command line.

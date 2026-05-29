@@ -102,6 +102,13 @@ pub fn compile_image(
     // filesystem paths — contain them to the materialized rootfs so a malicious
     // image can't read a host file (`..`, absolute, or a symlink pointing out).
     let vmlinuz = rootfs_subpath(rootfs.path(), label::KERNEL_VMLINUZ, vmlinuz_rel)?;
+    // The resolved *basename* is interpolated verbatim into the systemd-boot
+    // loader entry (`linux /<name>`). `rootfs_subpath` confines the path inside
+    // the rootfs but places no constraint on the filename charset, and a Linux
+    // filename may legally carry a newline — so a malicious image could plant
+    // `vmlinuz\noptions …` and inject an extra loader directive. Guard it like
+    // the cmdline values above.
+    reject_filename_control_chars(label::KERNEL_VMLINUZ, &vmlinuz)?;
 
     // The initramfs ships inside the image rootfs (init-system builds); read it
     // back so the projector can copy it onto the ESP. Appliance builds omit the
@@ -115,6 +122,8 @@ pub fn compile_image(
                 || "initramfs.img".to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
+            // Same guard as vmlinuz: this basename goes into `initrd /<name>`.
+            reject_control_chars(label::INITRAMFS, &initrd_name)?;
             Some((initrd_bytes.as_slice(), initrd_name.as_str()))
         }
         None => None,
@@ -222,6 +231,17 @@ fn rootfs_subpath(
 fn reject_control_chars(label: &'static str, value: &str) -> Result<(), CompileError> {
     if value.chars().any(char::is_control) {
         return Err(CompileError::UnsafeLabelValue { label });
+    }
+    Ok(())
+}
+
+/// [`reject_control_chars`] applied to a resolved path's *basename* — the
+/// kernel/initramfs filenames are interpolated into the loader entry
+/// (`linux /<name>`, `initrd /<name>`). `rootfs_subpath` confines the path
+/// inside the rootfs but says nothing about the filename's character set.
+fn reject_filename_control_chars(label: &'static str, path: &Path) -> Result<(), CompileError> {
+    if let Some(name) = path.file_name() {
+        reject_control_chars(label, &name.to_string_lossy())?;
     }
     Ok(())
 }
@@ -567,6 +587,38 @@ mod tests {
         assert!(
             result.is_ok(),
             "well-formed bootable image must compile, got {result:?}"
+        );
+    }
+
+    /// SECURITY (regression for the boot-entry filename-injection finding): a
+    /// `kernel.vmlinuz` pointing at a real file whose *name* carries a newline
+    /// must be rejected. The basename is interpolated into `linux /<name>` in
+    /// the loader entry, so a newline would inject an extra directive line
+    /// (e.g. `options nokaslr`). `rootfs_subpath` contains the path but not the
+    /// filename charset, so this is caught by the filename guard.
+    #[test]
+    fn compile_image_rejects_vmlinuz_filename_control_chars() {
+        let dir = tempdir().expect("dir");
+        let layout = ImageLayout::init(dir.path()).expect("layout");
+        let reference = "example.invalid/evil-filename:1";
+
+        // A real file inside the rootfs whose name carries a newline (Linux
+        // permits any byte but `/` and NUL in a filename).
+        let rootfs = tempdir().expect("rootfs");
+        std::fs::create_dir_all(rootfs.path().join("boot")).unwrap();
+        let evil_name = "vmlinuz\noptions nokaslr";
+        std::fs::write(rootfs.path().join("boot").join(evil_name), b"x").unwrap();
+        seed_custom_image(
+            &layout,
+            reference,
+            rootfs.path(),
+            &[(label::KERNEL_VMLINUZ, "/boot/vmlinuz\noptions nokaslr")],
+        );
+
+        let result = compile_to_tmp(&layout, reference, dir.path());
+        assert!(
+            matches!(result, Err(CompileError::UnsafeLabelValue { .. })),
+            "vmlinuz filename with a control char must be rejected, got {result:?}"
         );
     }
 }
