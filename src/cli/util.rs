@@ -191,13 +191,18 @@ pub(crate) fn registry_client_for(reference: &Reference, insecure: bool) -> Regi
     RegistryClient::with_config(cfg)
 }
 
-/// Truncate `s` to `width` display columns, appending an ellipsis when
-/// it overflows.
+/// Truncate `s` to `width` characters, appending an ellipsis when it
+/// overflows.
+///
+/// Counts and slices by `char`, never by byte: a byte-index slice would panic
+/// on a multi-byte UTF-8 boundary (a non-ASCII `ref.name` imported via
+/// `umf load` reaches the `umf images` table this way).
 pub(crate) fn truncate_for_column(s: &str, width: usize) -> String {
-    if s.len() <= width {
+    if s.chars().count() <= width {
         s.to_string()
     } else {
-        format!("{}…", &s[..width.saturating_sub(1)])
+        let take = width.saturating_sub(1);
+        format!("{}…", s.chars().take(take).collect::<String>())
     }
 }
 
@@ -253,6 +258,19 @@ mod tests {
 
     fn write(path: &Path, body: &str) {
         std::fs::write(path, body).expect("write fixture");
+    }
+
+    #[test]
+    fn truncate_for_column_is_char_safe() {
+        // Fits (by char count): returned unchanged.
+        assert_eq!(truncate_for_column("abc", 5), "abc");
+        // ASCII overflow: width-1 chars + ellipsis.
+        assert_eq!(truncate_for_column("abcdef", 4), "abc…");
+        // Regression: a multi-byte char straddling the width-1 *byte* boundary
+        // must not panic — the old `&s[..4]` byte-slice paniced inside 'é'.
+        assert_eq!(truncate_for_column("café-registry", 5), "café…");
+        // A short multi-byte string under the limit is returned as-is.
+        assert_eq!(truncate_for_column("éàü", 5), "éàü");
     }
 
     #[test]

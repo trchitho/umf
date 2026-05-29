@@ -40,11 +40,6 @@ pub(crate) enum CliArchiveError {
     Io(#[from] std::io::Error),
 }
 
-/// Default block geometry — must match `umf compile` / `umf run` so a block
-/// they cached is found here. (TODO #171: factor a shared block-cache helper.)
-const DEFAULT_DISK_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const DEFAULT_ESP_SIZE_BYTES: u64 = 500 * 1024 * 1024;
-
 /// `umf save` — export `references` from the layout. Default: an OCI Image
 /// Layout tarball (`-` for stdout). With `block`: extract the single ref's
 /// compiled bootable disk from the block cache (a raw, `dd`-able image).
@@ -107,7 +102,9 @@ fn save_block(
         });
     }
 
-    let variant = format!("{DEFAULT_DISK_SIZE_BYTES:016x}{DEFAULT_ESP_SIZE_BYTES:016x}");
+    // Shared with `umf compile` / `umf run` so the cache key matches exactly
+    // (resolves the former TODO #171: the geometry + variant live in one place).
+    let variant = umf_compile::DiskGeometry::default().cache_variant();
     let block = layout.block_cache_path(&profile.manifest_digest, &variant)?;
     if !block.is_file() {
         return Err(CliArchiveError::NotCompiled {

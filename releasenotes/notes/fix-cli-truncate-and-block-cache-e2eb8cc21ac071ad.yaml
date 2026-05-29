@@ -1,0 +1,16 @@
+---
+fixes:
+  - |
+    **`umf images` no longer panics on a non-ASCII reference name.** The table
+    column truncator sliced the string at a byte offset, which panicked on a
+    multi-byte UTF-8 boundary — reachable when a ref name imported via
+    ``umf load`` from a third-party archive is rendered. It now truncates by
+    character.
+other:
+  - |
+    The bootable block-cache key (geometry + content-address variant) used by
+    ``umf compile`` / ``umf run`` / ``umf save --type=block`` is now derived from
+    a single shared ``DiskGeometry`` helper, so the three commands can no longer
+    disagree about where a cached block lives (resolves the long-standing
+    block-cache TODO). The on-disk key format is unchanged, so existing cached
+    blocks remain valid.

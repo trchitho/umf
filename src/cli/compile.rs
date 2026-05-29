@@ -15,11 +15,6 @@ use umf_oci::registry::{ImageLayout, RegistryError};
 
 use super::util;
 
-/// Default disk + ESP geometry. The disk is sparse, so a generous total costs
-/// nothing until written; the ESP follows the spec's 500 MiB.
-const DEFAULT_DISK_SIZE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-const DEFAULT_ESP_SIZE_BYTES: u64 = 500 * 1024 * 1024;
-
 /// Errors from `umf compile`.
 #[derive(Debug, Error)]
 pub(crate) enum CliCompileError {
@@ -66,9 +61,12 @@ pub(crate) fn run_compile(args: CompileArgs<'_>) -> Result<(), CliCompileError> 
             reference: args.reference.to_string(),
         })?;
 
+    // Defaults live with the geometry type in umf-compile so the block-cache
+    // key derived below matches `umf run` / `umf save` byte-for-byte.
+    let defaults = DiskGeometry::default();
     let geometry = DiskGeometry {
-        disk_size_bytes: args.disk_size.unwrap_or(DEFAULT_DISK_SIZE_BYTES),
-        esp_size_bytes: args.esp_size.unwrap_or(DEFAULT_ESP_SIZE_BYTES),
+        disk_size_bytes: args.disk_size.unwrap_or(defaults.disk_size_bytes),
+        esp_size_bytes: args.esp_size.unwrap_or(defaults.esp_size_bytes),
     };
 
     // Output: the explicit `-o PATH`, or a content-addressed block-cache sidecar
@@ -77,10 +75,7 @@ pub(crate) fn run_compile(args: CompileArgs<'_>) -> Result<(), CliCompileError> 
     let (out, cached) = match args.output {
         Some(p) => (p.to_path_buf(), false),
         None => {
-            let variant = format!(
-                "{:016x}{:016x}",
-                geometry.disk_size_bytes, geometry.esp_size_bytes
-            );
+            let variant = geometry.cache_variant();
             let path = layout.block_cache_path(&entry.digest, &variant)?;
             let hit = path.is_file();
             (path, hit)

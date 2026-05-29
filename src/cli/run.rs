@@ -291,15 +291,10 @@ fn run_bootable(
 
     // Default geometry, matching `umf compile`. The block is sparse and
     // content-addressed on (image digest + geometry), so a repeat `run` of the
-    // same image reuses the cached block.
-    let geometry = DiskGeometry {
-        disk_size_bytes: 2 * 1024 * 1024 * 1024,
-        esp_size_bytes: 500 * 1024 * 1024,
-    };
-    let variant = format!(
-        "{:016x}{:016x}",
-        geometry.disk_size_bytes, geometry.esp_size_bytes
-    );
+    // same image reuses the cached block — the shared `cache_variant()` keeps
+    // the key identical to `umf compile` / `umf save`.
+    let geometry = DiskGeometry::default();
+    let variant = geometry.cache_variant();
     let block = layout.block_cache_path(image_digest, &variant)?;
     if block.is_file() {
         info!(block = %block.display(), "bootable block cache hit");
