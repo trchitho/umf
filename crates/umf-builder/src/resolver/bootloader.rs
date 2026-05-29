@@ -96,11 +96,19 @@ pub enum BootloaderSource {
 /// Resolve a bootloader binary for `kind`, walking the standard chain:
 ///
 /// 1. `override_path` — when supplied, returns immediately.
-/// 2. `registry_ref` (only when `registry` is also supplied) — try to pull;
-///    on success, return the binary.
-/// 3. Cache — `registry_ref` is looked up directly in `layout`; if it's
+/// 2. Cache — `registry_ref` is looked up directly in `layout`; if it's
 ///    already there (offline-cached, prior pull), use it without the network.
+/// 3. `registry_ref` (only when a `registry` client is also supplied) — try
+///    to pull; on success, return the binary.
 /// 4. Host install — well-known `/usr/lib/...` paths for the selected kind.
+///
+/// Cache is probed before the registry, so an offline rebuild reuses a
+/// previously-pulled bootloader. Unlike [`super::resolve_rootfs`] /
+/// [`super::resolve_from_kernel`], the bootloader has no intrinsic OCI ref
+/// (its directive value is `kind`, an enum, not a reference string):
+/// `registry_ref` is the *only* ref this resolver has, so when it's `None`
+/// both the cache and registry rungs are skipped and resolution goes straight
+/// to the host-install fallback.
 ///
 /// Source build (compile from upstream) is the sovereignty endpoint per the
 /// spec but is intentionally out of scope for issue #15 — until the kernel

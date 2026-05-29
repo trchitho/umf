@@ -8,16 +8,15 @@
 
 use std::path::{Path, PathBuf};
 
-use oci_client::Reference;
 use tempfile::TempDir;
 use thiserror::Error;
-use tracing::{debug, warn};
 use umf_core::l0::{L0Kind, Payload};
-use umf_oci::registry::auth::{CredentialOverride, resolve_auth_for};
 
 use crate::introspect::introspect;
 use umf_oci::registry::error::RegistryError;
 use umf_oci::registry::{ImageLayout, RegistryClient};
+
+use super::{LayerResolve, Provenance, resolve_layers};
 
 /// Errors produced by the FROM kernel resolver.
 #[derive(Debug, Error)]
@@ -107,115 +106,58 @@ pub async fn resolve_from_kernel(
     override_path: Option<&Path>,
     registry_ref: Option<&str>,
 ) -> Result<FromKernelArtifact, FromKernelResolveError> {
-    if let Some(path) = override_path {
-        debug!(path = %path.display(), "FROM kernel: using explicit override");
-        if !path.is_file() {
-            return Err(FromKernelResolveError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("FROM kernel override path {} not found", path.display()),
-            )));
-        }
-        return Ok(FromKernelArtifact {
-            layers: vec![path.to_path_buf()],
-            provenance: FromKernelProvenance::Override(path.to_path_buf()),
+    resolve_layers::<FromKernelResolver>(reference, registry, layout, override_path, registry_ref)
+        .await
+}
+
+/// Marker wiring the FROM-kernel artifact/error/provenance types into the
+/// shared [`resolve_layers`] ladder. Its [`LayerResolve::post_pull_check`]
+/// rejects any cached artifact not labelled `org.imagilux.umf.type=kernel`,
+/// which is the one place this resolver diverges from rootfs.
+struct FromKernelResolver;
+
+impl LayerResolve for FromKernelResolver {
+    type Artifact = FromKernelArtifact;
+    type Error = FromKernelResolveError;
+    const LABEL: &'static str = "FROM kernel";
+
+    fn artifact(layers: Vec<PathBuf>, provenance: Provenance) -> Self::Artifact {
+        FromKernelArtifact {
+            layers,
+            provenance: match provenance {
+                Provenance::Override(p) => FromKernelProvenance::Override(p),
+                Provenance::Registry(r) => FromKernelProvenance::Registry(r),
+                Provenance::Cache(r) => FromKernelProvenance::Cache(r),
+            },
             _scratch: None,
-        });
-    }
-
-    let pull_ref = registry_ref.unwrap_or(reference);
-    let oci_ref: Reference = pull_ref.parse().map_err(|e: oci_client::ParseError| {
-        FromKernelResolveError::MalformedRef {
-            ref_name: pull_ref.into(),
-            detail: e.to_string(),
-        }
-    })?;
-    let canonical = oci_ref.whole();
-
-    let mut tried: Vec<String> = Vec::new();
-
-    tried.push(format!("cache {canonical}"));
-    if layout.lookup_ref(&canonical)?.is_some() {
-        match read_from_kernel_from_cache(layout, &canonical) {
-            Ok(art) => {
-                debug!(ref_name = %canonical, "FROM kernel: cache hit");
-                return Ok(art);
-            }
-            Err(err) => warn!(?err, "FROM kernel: cache read failed, continuing"),
         }
     }
 
-    if let Some(client) = registry {
-        tried.push(format!("registry {canonical}"));
-        match try_from_kernel_registry(client, layout, &oci_ref).await {
-            Ok(art) => {
-                debug!(ref_name = %canonical, "FROM kernel: registry pull succeeded");
-                return Ok(art);
-            }
-            Err(err) => warn!(?err, "FROM kernel: registry pull failed, continuing"),
-        }
-    } else {
-        tried.push(format!("registry {canonical} (skipped — no client)"));
+    fn malformed_ref(ref_name: String, detail: String) -> Self::Error {
+        FromKernelResolveError::MalformedRef { ref_name, detail }
     }
 
-    Err(FromKernelResolveError::NotFound {
-        tried: tried.join(", "),
-    })
-}
-
-async fn try_from_kernel_registry(
-    client: &RegistryClient,
-    layout: &ImageLayout,
-    reference: &Reference,
-) -> Result<FromKernelArtifact, FromKernelResolveError> {
-    let auth = resolve_auth_for(Some(reference.registry()), &CredentialOverride::default());
-    client.pull(reference, &auth, layout).await?;
-    let mut art = read_from_kernel_from_cache(layout, &reference.whole())?;
-    art.provenance = FromKernelProvenance::Registry(reference.whole());
-    Ok(art)
-}
-
-fn read_from_kernel_from_cache(
-    layout: &ImageLayout,
-    ref_name: &str,
-) -> Result<FromKernelArtifact, FromKernelResolveError> {
-    let profile = introspect(layout, ref_name)?;
-    if profile.kind != L0Kind::Payload(Payload::Kernel) {
-        return Err(FromKernelResolveError::MalformedArtifact {
-            ref_name: ref_name.into(),
-            detail: format!(
-                "expected org.imagilux.umf.type=kernel, got {:?}",
-                profile.kind
-            ),
-        });
+    fn malformed_artifact(ref_name: String, detail: String) -> Self::Error {
+        FromKernelResolveError::MalformedArtifact { ref_name, detail }
     }
 
-    let entry =
-        layout
-            .lookup_ref(ref_name)?
-            .ok_or_else(|| FromKernelResolveError::MalformedArtifact {
+    fn not_found(tried: String) -> Self::Error {
+        FromKernelResolveError::NotFound { tried }
+    }
+
+    fn post_pull_check(layout: &ImageLayout, ref_name: &str) -> Result<(), Self::Error> {
+        let profile = introspect(layout, ref_name)?;
+        if profile.kind != L0Kind::Payload(Payload::Kernel) {
+            return Err(FromKernelResolveError::MalformedArtifact {
                 ref_name: ref_name.into(),
-                detail: "ref vanished from layout during read".into(),
-            })?;
-    let manifest_bytes = layout.read_blob(&entry.digest)?;
-    let manifest: oci_client::manifest::OciImageManifest = serde_json::from_slice(&manifest_bytes)?;
-    if manifest.layers.is_empty() {
-        return Err(FromKernelResolveError::MalformedArtifact {
-            ref_name: ref_name.into(),
-            detail: "no layers in manifest".into(),
-        });
+                detail: format!(
+                    "expected org.imagilux.umf.type=kernel, got {:?}",
+                    profile.kind
+                ),
+            });
+        }
+        Ok(())
     }
-    let layers: Vec<PathBuf> = manifest
-        .layers
-        .iter()
-        .map(|l| layout.blob_path(&l.digest))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(FromKernelResolveError::Registry)?;
-
-    Ok(FromKernelArtifact {
-        layers,
-        provenance: FromKernelProvenance::Cache(ref_name.into()),
-        _scratch: None,
-    })
 }
 
 #[cfg(test)]

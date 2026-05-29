@@ -1,28 +1,28 @@
 //! Filesystem writers for UMF runtime-config directives.
 //!
 //! Shared between the container target (writes into a synthesised
-//! upper-dir that gets packaged as a layer) and the VM/bootc/unikernel
-//! pipeline (writes into the build staging directory). Both produce
+//! upper-dir that gets packaged as a layer) and the bootable pipeline
+//! (writes into the build staging directory). Both produce
 //! the same on-disk file shapes for `HOSTNAME` / `LOCALE` / `TIMEZONE`
 //! / `ENABLE` / `DISABLE`; only the surrounding orchestration differs.
 //!
 //! ## What's NOT here
 //!
 //! `EXPOSE` — the container target maps it to image-config
-//! `ExposedPorts` (no filesystem change), while the VM target emits
+//! `ExposedPorts` (no filesystem change), while a bootable build emits
 //! actual nftables rules. The implementations don't share enough to
 //! factor; each pipeline owns its own EXPOSE handler.
 //!
 //! Per-target `DISABLE` behaviour for **OpenRC** also differs:
-//! - VM target physically removes `/etc/runlevels/default/<unit>` from
-//!   the staging tree.
+//! - A bootable build physically removes `/etc/runlevels/default/<unit>`
+//!   from the staging tree.
 //! - Container target writes an OCI whiteout marker
 //!   (`.wh.<unit>`) so the runtime overlay deletes the lower-layer
 //!   entry at mount time.
 //!
 //! Both produce equivalent runtime effect; the marker shape differs
 //! because container layers are stacked on top of an existing image
-//! while VM staging directories ARE the rootfs being built.
+//! while a bootable build's staging directory IS the rootfs being built.
 
 use std::fs;
 use std::io::Write as _;

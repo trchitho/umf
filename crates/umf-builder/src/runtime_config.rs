@@ -15,9 +15,9 @@
 //!   service is `nftables.service`.
 //! * `openrc` — services enabled via `/etc/runlevels/default/<service>`
 //!   symlinks; nftables service is `/etc/init.d/nftables`.
-//! * binary path / exec form — direct binary execution (unikernel target).
+//! * binary path / exec form — direct binary execution (appliance).
 //!   Service enable/disable has no effect (warn and continue).
-//! * `none` — invalid for the VM target (the kernel needs *something* to
+//! * `none` — invalid for a bootable build (the kernel needs *something* to
 //!   exec as PID 1).
 
 use std::fs;
@@ -36,10 +36,10 @@ use umf_oci::staging::BuildStaging;
 /// Errors produced by [`apply_runtime_config`].
 #[derive(Debug, Error)]
 pub enum RuntimeConfigError {
-    /// `ENTRYPOINT none` was declared on a VM build — the kernel needs an
-    /// init binary, even a stub one. The container target accepts `none`
-    /// (the runtime supplies PID 1); the VM target doesn't.
-    #[error("ENTRYPOINT none is not valid for the VM target (no PID 1)")]
+    /// `ENTRYPOINT none` was declared on a bootable build — the kernel needs
+    /// an init binary, even a stub one. The container target accepts `none`
+    /// (the runtime supplies PID 1); a bootable build doesn't.
+    #[error("ENTRYPOINT none is not valid for a bootable build (no PID 1)")]
     EntrypointNone,
 
     /// Underlying I/O error.
@@ -75,7 +75,7 @@ pub enum InitSystemKind {
     Systemd,
     /// `ENTRYPOINT openrc`.
     OpenRc,
-    /// Binary-form ENTRYPOINT (unikernel): no init; service enable/disable
+    /// Binary-form ENTRYPOINT (appliance): no init; service enable/disable
     /// is a no-op.
     Binary,
 }
@@ -196,7 +196,7 @@ fn pick_init_system(stage: &Stage) -> Result<Option<InitSystemKind>, RuntimeConf
             }));
         }
     }
-    // Spec default for the VM target.
+    // Spec default for a bootable build.
     Ok(Some(InitSystemKind::Systemd))
 }
 
@@ -281,7 +281,7 @@ fn disable_service(
             Ok(true)
         }
         Some(InitSystemKind::OpenRc) => {
-            // VM target writes directly to the staging rootfs, so we
+            // A bootable build writes directly to the staging rootfs, so we
             // physically remove the runlevel symlink rather than emit
             // an OCI whiteout (whiteouts only make sense for layer
             // formats). The container target's `apply_disable` in

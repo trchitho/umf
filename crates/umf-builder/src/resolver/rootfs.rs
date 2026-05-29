@@ -11,15 +11,14 @@
 
 use std::path::{Path, PathBuf};
 
-use oci_client::Reference;
 use tempfile::TempDir;
 use thiserror::Error;
-use tracing::{debug, warn};
 use umf_core::architecture::Architecture;
-use umf_oci::registry::auth::{CredentialOverride, resolve_auth_for};
 
 use umf_oci::registry::error::RegistryError;
 use umf_oci::registry::{ImageLayout, RegistryClient};
+
+use super::{LayerResolve, Provenance, resolve_layers};
 
 /// Errors produced by the ROOTFS resolver.
 #[derive(Debug, Error)]
@@ -121,115 +120,43 @@ pub async fn resolve_rootfs(
     override_path: Option<&Path>,
     registry_ref: Option<&str>,
 ) -> Result<RootfsArtifact, RootfsResolveError> {
-    if let Some(path) = override_path {
-        debug!(path = %path.display(), "rootfs: using explicit override");
-        if !path.is_file() {
-            return Err(RootfsResolveError::Io(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
-                format!("rootfs override path {} not found", path.display()),
-            )));
-        }
-        return Ok(RootfsArtifact {
-            layers: vec![path.to_path_buf()],
-            provenance: RootfsProvenance::Override(path.to_path_buf()),
-            _scratch: None,
-        });
-    }
+    resolve_layers::<RootfsResolver>(reference, registry, layout, override_path, registry_ref).await
+}
 
-    // OCI ref to pull = explicit `--rootfs-ref` if supplied, else the
-    // directive value (`alpine:3.21.0`, `debian:bookworm`, …).
-    let pull_ref = registry_ref.unwrap_or(reference);
-    let oci_ref: Reference =
-        pull_ref.parse().map_err(
-            |e: oci_client::ParseError| RootfsResolveError::MalformedRef {
-                ref_name: pull_ref.into(),
-                detail: e.to_string(),
+/// Marker wiring the rootfs artifact/error/provenance types into the shared
+/// [`resolve_layers`] ladder. Rootfs has no post-pull introspection check —
+/// any OCI image with at least one layer is a valid rootfs — so it leaves
+/// [`LayerResolve::post_pull_check`] at its no-op default.
+struct RootfsResolver;
+
+impl LayerResolve for RootfsResolver {
+    type Artifact = RootfsArtifact;
+    type Error = RootfsResolveError;
+    const LABEL: &'static str = "rootfs";
+
+    fn artifact(layers: Vec<PathBuf>, provenance: Provenance) -> Self::Artifact {
+        RootfsArtifact {
+            layers,
+            provenance: match provenance {
+                Provenance::Override(p) => RootfsProvenance::Override(p),
+                Provenance::Registry(r) => RootfsProvenance::Registry(r),
+                Provenance::Cache(r) => RootfsProvenance::Cache(r),
             },
-        )?;
-    let canonical = oci_ref.whole();
-
-    let mut tried: Vec<String> = Vec::new();
-
-    // 1. Cache — check the on-disk image-layout first; no network.
-    tried.push(format!("cache {canonical}"));
-    if layout.lookup_ref(&canonical)?.is_some() {
-        match read_rootfs_layers_from_cache(layout, &canonical) {
-            Ok(art) => {
-                debug!(ref_name = %canonical, "rootfs: cache hit");
-                return Ok(art);
-            }
-            Err(err) => warn!(?err, "rootfs: cache read failed, continuing"),
+            _scratch: None,
         }
     }
 
-    // 2. Registry pull — if a client is supplied.
-    if let Some(client) = registry {
-        tried.push(format!("registry {canonical}"));
-        match try_rootfs_registry(client, layout, &oci_ref).await {
-            Ok(art) => {
-                debug!(ref_name = %canonical, "rootfs: registry pull succeeded");
-                return Ok(art);
-            }
-            Err(err) => warn!(?err, "rootfs: registry pull failed, continuing"),
-        }
-    } else {
-        tried.push(format!("registry {canonical} (skipped — no client)"));
+    fn malformed_ref(ref_name: String, detail: String) -> Self::Error {
+        RootfsResolveError::MalformedRef { ref_name, detail }
     }
 
-    // 3. Source build — not yet implemented. The sovereignty story is
-    // that an air-gapped node should still be able to construct the
-    // rootfs (debootstrap for Debian, pacstrap for Arch, apk-static for
-    // Alpine, …). That's per-distro complexity that earned its own
-    // follow-up.
-    Err(RootfsResolveError::NotFound {
-        tried: tried.join(", "),
-    })
-}
-
-async fn try_rootfs_registry(
-    client: &RegistryClient,
-    layout: &ImageLayout,
-    reference: &Reference,
-) -> Result<RootfsArtifact, RootfsResolveError> {
-    let auth = resolve_auth_for(Some(reference.registry()), &CredentialOverride::default());
-    client.pull(reference, &auth, layout).await?;
-    let mut art = read_rootfs_layers_from_cache(layout, &reference.whole())?;
-    art.provenance = RootfsProvenance::Registry(reference.whole());
-    Ok(art)
-}
-
-fn read_rootfs_layers_from_cache(
-    layout: &ImageLayout,
-    ref_name: &str,
-) -> Result<RootfsArtifact, RootfsResolveError> {
-    let entry =
-        layout
-            .lookup_ref(ref_name)?
-            .ok_or_else(|| RootfsResolveError::MalformedArtifact {
-                ref_name: ref_name.into(),
-                detail: "ref vanished from layout during read".into(),
-            })?;
-    let manifest_bytes = layout.read_blob(&entry.digest)?;
-    let manifest: oci_client::manifest::OciImageManifest = serde_json::from_slice(&manifest_bytes)?;
-
-    if manifest.layers.is_empty() {
-        return Err(RootfsResolveError::MalformedArtifact {
-            ref_name: ref_name.into(),
-            detail: "no layers in manifest".into(),
-        });
+    fn malformed_artifact(ref_name: String, detail: String) -> Self::Error {
+        RootfsResolveError::MalformedArtifact { ref_name, detail }
     }
-    let layers: Vec<PathBuf> = manifest
-        .layers
-        .iter()
-        .map(|l| layout.blob_path(&l.digest))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(RootfsResolveError::Registry)?;
 
-    Ok(RootfsArtifact {
-        layers,
-        provenance: RootfsProvenance::Cache(ref_name.into()),
-        _scratch: None,
-    })
+    fn not_found(tried: String) -> Self::Error {
+        RootfsResolveError::NotFound { tried }
+    }
 }
 
 #[cfg(test)]
