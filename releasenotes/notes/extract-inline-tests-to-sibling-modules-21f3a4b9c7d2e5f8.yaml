@@ -1,0 +1,13 @@
+---
+other:
+  - |
+    Inline ``#[cfg(test)] mod tests { ... }`` unit-test modules have been lifted
+    out of their source files into dedicated sibling files. Each module now reads
+    ``#[cfg(test)] mod tests;`` and the test code lives in ``src/<module>/tests.rs``
+    (the cross-module ``engine_build::state`` fixture moves to
+    ``state/test_support.rs``). Because the test modules remain in-crate child
+    modules, ``use super::*`` and private-item access keep working with zero
+    visibility changes: no item was widened to ``pub`` or ``pub(crate)``. 67 source
+    files were trimmed and 68 test files added; the test inventory is unchanged
+    (635 tests) and the suite still passes. This is an internal source-layout
+    change only, with no effect on the ``umf`` binary or the published crates.
