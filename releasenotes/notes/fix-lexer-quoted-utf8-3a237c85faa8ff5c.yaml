@@ -1,0 +1,10 @@
+---
+fixes:
+  - |
+    **Fixed corruption of non-ASCII characters in quoted string values.** The
+    lexer built quoted-string values by reinterpreting each source byte as a
+    Latin-1 ``char`` (``byte as char``), so any multi-byte UTF-8 character
+    inside a quoted value was mangled — e.g. ``LABEL author="José"`` stored
+    ``JosÃ©``. Quoted values now decode whole UTF-8 characters from the source,
+    so labels, env vars, hostnames, locales, and other quoted arguments round-
+    trip exactly. Bare (unquoted) words were already handled correctly.

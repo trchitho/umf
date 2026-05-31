@@ -230,6 +230,13 @@ impl<'a> Lexer<'a> {
         // The newline (if any) is emitted on the next iteration.
     }
 
+    /// Push a recognised escape's resolved character and advance past the
+    /// single ASCII escape-indicator byte (`n`, `t`, `\`, `"`, ...).
+    fn push_escaped(&mut self, ch: char, value: &mut String) {
+        value.push(ch);
+        self.pos += 1;
+    }
+
     fn lex_string(&mut self, quote: u8) {
         let start = self.pos;
         self.pos += 1; // opening quote
@@ -248,20 +255,34 @@ impl<'a> Lexer<'a> {
             if c == b'\\' {
                 self.pos += 1;
                 match self.bytes.get(self.pos) {
-                    Some(b'n') => value.push('\n'),
-                    Some(b't') => value.push('\t'),
-                    Some(b'r') => value.push('\r'),
-                    Some(b'\\') => value.push('\\'),
-                    Some(b'"') => value.push('"'),
-                    Some(b'\'') => value.push('\''),
-                    Some(&other) => value.push(other as char),
+                    Some(b'n') => self.push_escaped('\n', &mut value),
+                    Some(b't') => self.push_escaped('\t', &mut value),
+                    Some(b'r') => self.push_escaped('\r', &mut value),
+                    Some(b'\\') => self.push_escaped('\\', &mut value),
+                    Some(b'"') => self.push_escaped('"', &mut value),
+                    Some(b'\'') => self.push_escaped('\'', &mut value),
+                    // Unknown escape: keep the escaped character verbatim,
+                    // decoding the full (possibly multi-byte) char from the
+                    // source so `\é` isn't split into Latin-1 bytes.
+                    Some(_) => {
+                        let Some(ch) = self.source[self.pos..].chars().next() else {
+                            break;
+                        };
+                        value.push(ch);
+                        self.pos += ch.len_utf8();
+                    }
                     None => break,
                 }
-                self.pos += 1;
                 continue;
             }
-            value.push(c as char);
-            self.pos += 1;
+            // Literal char (possibly multi-byte UTF-8): decode the whole char
+            // from the source rather than reinterpreting one byte as a Latin-1
+            // `char`, which corrupted any non-ASCII quoted value (#234).
+            let Some(ch) = self.source[self.pos..].chars().next() else {
+                break;
+            };
+            value.push(ch);
+            self.pos += ch.len_utf8();
         }
         // Unterminated string.
         let span = Span::new(start, self.pos);
@@ -449,6 +470,23 @@ mod tests {
                 TokenKind::Ident("author".to_string()),
                 TokenKind::Punct(Punct::Equals),
                 TokenKind::String(r#"Jane "J" Doe"#.to_string()),
+                TokenKind::Newline,
+            ]
+        );
+    }
+
+    #[test]
+    fn quoted_string_preserves_multibyte_utf8() {
+        // #234: the old `byte as char` push reinterpreted each UTF-8 byte as
+        // Latin-1, mangling any non-ASCII quoted value.
+        let ks = kinds("LABEL author=\"José 🚀 café\"\n");
+        assert_eq!(
+            ks,
+            vec![
+                TokenKind::Keyword(Keyword::Label),
+                TokenKind::Ident("author".to_string()),
+                TokenKind::Punct(Punct::Equals),
+                TokenKind::String("José 🚀 café".to_string()),
                 TokenKind::Newline,
             ]
         );
