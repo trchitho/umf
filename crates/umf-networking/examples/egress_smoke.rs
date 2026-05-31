@@ -46,17 +46,25 @@ fn main() -> Result<(), Box<dyn Error>> {
             net.container_ip()
         );
 
-        // 1. ICMP egress to a public anycast address.
-        let ping = nsenter(pid, &["ping", "-c", "2", "-W", "3", "1.1.1.1"])?;
-        println!(
-            "[ping 1.1.1.1] rc={:?}\n{}",
-            ping.status.code(),
-            String::from_utf8_lossy(&ping.stdout)
-        );
-        if !ping.status.success() {
-            return Err("ICMP egress FAILED".into());
+        // 1. ICMP egress to a public anycast address. Skippable via
+        //    UMF_EGRESS_SKIP_ICMP: some networks (GitHub-hosted CI runners)
+        //    drop outbound raw ICMP to public IPs, which fails this probe even
+        //    when the NAT path is fine. DNS (UDP/53) and TCP/443 below prove
+        //    egress without it, so they stay mandatory.
+        if std::env::var_os("UMF_EGRESS_SKIP_ICMP").is_some() {
+            println!("[~] ICMP egress check skipped (UMF_EGRESS_SKIP_ICMP set)");
+        } else {
+            let ping = nsenter(pid, &["ping", "-c", "2", "-W", "3", "1.1.1.1"])?;
+            println!(
+                "[ping 1.1.1.1] rc={:?}\n{}",
+                ping.status.code(),
+                String::from_utf8_lossy(&ping.stdout)
+            );
+            if !ping.status.success() {
+                return Err("ICMP egress FAILED".into());
+            }
+            println!("[+] ICMP egress works");
         }
-        println!("[+] ICMP egress works");
 
         // 2. UDP/53 egress: query a public resolver directly. We pass the
         //    resolver explicitly (1.1.1.1) rather than relying on the host's

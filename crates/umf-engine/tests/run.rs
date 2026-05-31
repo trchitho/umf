@@ -30,6 +30,14 @@ fn is_pull_environmental(err: &dyn std::fmt::Display) -> bool {
         || s.contains("network is unreachable")
 }
 
+/// Base image ref, overridable via `UMF_SMOKE_BASE_IMAGE` so CI can pull from a
+/// registry that doesn't anonymously rate-limit (GHCR / our own) instead of
+/// Docker Hub. Defaults to the canonical alpine ref for local runs.
+fn base_ref() -> String {
+    std::env::var("UMF_SMOKE_BASE_IMAGE")
+        .unwrap_or_else(|_| "docker.io/library/alpine:3.21".to_string())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_image_propagates_exit_code() {
     if !smoke_enabled() {
@@ -43,7 +51,8 @@ async fn run_image_propagates_exit_code() {
     let layout_dir = TempDir::new().expect("layout tempdir");
     let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
 
-    let ref_name = "docker.io/library/alpine:3.21";
+    let ref_name = base_ref();
+    let ref_name = ref_name.as_str();
     let reference: Reference = ref_name.parse().expect("parse alpine reference");
     let client = RegistryClient::new();
     if let Err(err) = client
@@ -94,7 +103,8 @@ async fn run_image_keep_bundle_preserves_dir() {
     let layout_dir = TempDir::new().expect("layout tempdir");
     let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
 
-    let ref_name = "docker.io/library/alpine:3.21";
+    let ref_name = base_ref();
+    let ref_name = ref_name.as_str();
     let reference: Reference = ref_name.parse().expect("parse alpine reference");
     let client = RegistryClient::new();
     if let Err(err) = client

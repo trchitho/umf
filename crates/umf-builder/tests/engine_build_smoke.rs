@@ -85,14 +85,20 @@ async fn single_stage_recipe_round_trips() {
     std::fs::write(ctx.path().join("greeting.txt"), b"hello from umf\n")
         .expect("write greeting.txt");
     let recipe_path = ctx.path().join("smoke.umf");
+    // FROM base is overridable (UMF_SMOKE_BASE_IMAGE) so CI can avoid Docker
+    // Hub's anonymous rate limit; the mirror is byte-identical alpine, so the
+    // layer-count / env-inheritance assertions below hold unchanged.
+    let base = std::env::var("UMF_SMOKE_BASE_IMAGE").unwrap_or_else(|_| "alpine:3.21".to_string());
     std::fs::write(
         &recipe_path,
-        "FROM alpine:3.21\n\
-         ADD greeting.txt /etc/greeting\n\
-         RUN cat /etc/greeting\n\
-         LABEL org.imagilux.umf.author=\"umf-engine-smoke\"\n\
-         ENV LANG=C.UTF-8\n\
-         ENTRYPOINT [\"/bin/cat\", \"/etc/greeting\"]\n",
+        format!(
+            "FROM {base}\n\
+             ADD greeting.txt /etc/greeting\n\
+             RUN cat /etc/greeting\n\
+             LABEL org.imagilux.umf.author=\"umf-engine-smoke\"\n\
+             ENV LANG=C.UTF-8\n\
+             ENTRYPOINT [\"/bin/cat\", \"/etc/greeting\"]\n"
+        ),
     )
     .expect("write recipe");
 
@@ -251,15 +257,18 @@ async fn two_stage_recipe_round_trips() {
 
     let ctx = TempDir::new().expect("ctx tempdir");
     let recipe_path = ctx.path().join("multi.umf");
+    let base = std::env::var("UMF_SMOKE_BASE_IMAGE").unwrap_or_else(|_| "alpine:3.21".to_string());
     std::fs::write(
         &recipe_path,
-        "FROM alpine:3.21 AS builder\n\
-         RUN mkdir -p /work && echo compiled-output > /work/output\n\
-         \n\
-         FROM alpine:3.21\n\
-         ADD --from=builder /work/output /usr/local/bin/output\n\
-         LABEL org.imagilux.umf.author=\"multi-stage-smoke\"\n\
-         ENTRYPOINT [\"/usr/local/bin/output\"]\n",
+        format!(
+            "FROM {base} AS builder\n\
+             RUN mkdir -p /work && echo compiled-output > /work/output\n\
+             \n\
+             FROM {base}\n\
+             ADD --from=builder /work/output /usr/local/bin/output\n\
+             LABEL org.imagilux.umf.author=\"multi-stage-smoke\"\n\
+             ENTRYPOINT [\"/usr/local/bin/output\"]\n"
+        ),
     )
     .expect("write recipe");
 

@@ -1,0 +1,15 @@
+---
+other:
+  - |
+    **A privileged CI lane now exercises the real runtime mechanics.** A new
+    ``privileged`` workflow runs the root-only paths the stock ``Rust CI`` lane
+    skips: rootful libcontainer ``RUN`` (overlayfs + ``CAP_SYS_ADMIN``) through
+    the ``umf-engine`` / ``umf-builder`` smoke tests, and live NAT'd network
+    egress (veth + ``nft`` masquerade) through the ``umf-networking`` egress
+    example. Together with the boot-smoke lane this brings the four riskiest
+    paths (container RUN, VM boot, networking, host integration) under CI
+    instead of manual-only checking. The smoke tests' base image is overridable
+    via ``UMF_SMOKE_BASE_IMAGE`` so CI pulls from a registry that does not
+    anonymously rate-limit (a public GHCR mirror) instead of Docker Hub, and the
+    egress example honours ``UMF_EGRESS_SKIP_ICMP`` for runners that drop raw
+    ICMP (DNS and HTTPS egress stay mandatory).
