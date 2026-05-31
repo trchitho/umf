@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    **Bootable disks now reference the root partition bus-agnostically.** The
+    kernel command line hardcoded ``root=/dev/vda2``, which only resolves on a
+    virtio-blk VM where the ESP is partition 1 and ROOTFS is partition 2; on
+    bare metal (NVMe ``/dev/nvme0n1p2``, SATA ``/dev/sda2``) the root device
+    enumerates differently and the kernel cannot find root, so the "one
+    byte-identical disk boots as a VM or on bare metal" promise did not hold.
+    The command line now uses ``root=PARTLABEL=ROOTFS``, matching the GPT
+    partition by its (deterministic) name regardless of the storage bus.

@@ -424,8 +424,16 @@ pub(crate) fn populate_esp(
 /// The kernel command line shared by the classic loader entry and the UKI.
 /// `extra_cmdline` carries the ` init=<binary> [-- args]` fragment for a binary
 /// ENTRYPOINT (empty for init-system builds).
+///
+/// `root=PARTLABEL=ROOTFS` references the GPT partition by its (deterministic)
+/// name rather than a bus-specific node like `/dev/vda2`, so the *same* disk
+/// boots on virtio (`/dev/vda`), NVMe (`/dev/nvme0n1p2`), and SATA (`/dev/sda2`)
+/// without the root device enumerating differently (#198). The ROOTFS
+/// partition is created with the GPT name `ROOTFS`. PARTLABEL is preferred over
+/// PARTUUID here because it stays deterministic without UMF having to control
+/// the GPT partition GUID (which the `gpt` crate randomizes).
 fn boot_cmdline(extra_cmdline: &str) -> String {
-    format!("root=/dev/vda2 rootfstype=squashfs ro console=ttyS0,115200n8{extra_cmdline}")
+    format!("root=PARTLABEL=ROOTFS rootfstype=squashfs ro console=ttyS0,115200n8{extra_cmdline}")
 }
 
 // ── ROOTFS partition write ──────────────────────────────────────────────────
@@ -627,6 +635,21 @@ mod tests {
         assert_eq!(geom.esp_size_bytes, DEFAULT_ESP_SIZE_BYTES);
         assert_eq!(geom.disk_size_bytes, 2 * 1024 * 1024 * 1024);
         assert_eq!(geom.esp_size_bytes, 500 * 1024 * 1024);
+    }
+
+    #[test]
+    fn boot_cmdline_uses_partlabel_not_a_bus_specific_node() {
+        let cmd = boot_cmdline("");
+        // Bus-agnostic root reference (#198): the same disk must boot on
+        // virtio / NVMe / SATA without a hardcoded /dev/vdaN node.
+        assert!(cmd.contains("root=PARTLABEL=ROOTFS"), "cmdline: {cmd}");
+        assert!(
+            !cmd.contains("/dev/vda"),
+            "must not hardcode a bus-specific root node: {cmd}"
+        );
+        assert!(cmd.contains("rootfstype=squashfs"));
+        // The appliance fragment is appended verbatim.
+        assert!(boot_cmdline(" init=/app").ends_with(" init=/app"));
     }
 
     #[test]
