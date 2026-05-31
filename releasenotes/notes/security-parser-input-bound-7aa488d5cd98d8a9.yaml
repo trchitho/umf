@@ -1,0 +1,9 @@
+---
+security:
+  - |
+    **Bounded the parser's input size (parse-time DoS).** The parser allocated
+    proportionally to its input (token text is cloned), with no cap anywhere in
+    the parse path — so a multi-gigabyte UMF source (recipes can arrive as OCI
+    artifacts and be parsed server-side) could exhaust memory. ``parse`` now
+    rejects any source larger than ``MAX_SOURCE_BYTES`` (8 MiB, far above any
+    real recipe) with a diagnostic, before tokenization.
