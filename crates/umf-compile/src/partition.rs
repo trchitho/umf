@@ -179,7 +179,17 @@ pub(crate) struct DiskPlan {
 }
 
 pub(crate) fn compute_disk_plan(geom: &DiskGeometry) -> Result<DiskPlan, CompileError> {
-    let required = geom.esp_size_bytes + 2 * GPT_RESERVED_LBA * LOGICAL_BLOCK_SIZE;
+    // `esp_size_bytes` is a raw u64 from a CLI flag; an absurd `--esp-size`
+    // would overflow this sum (debug panic; release wrap to a tiny `required`
+    // that the `<` guard below would then wave through). Compute it checked and
+    // treat overflow as "the disk can never be large enough".
+    let required = GPT_RESERVED_LBA
+        .checked_mul(2 * LOGICAL_BLOCK_SIZE)
+        .and_then(|gpt_overhead| geom.esp_size_bytes.checked_add(gpt_overhead))
+        .ok_or(CompileError::DiskTooSmall {
+            disk: geom.disk_size_bytes,
+            required: u64::MAX,
+        })?;
     if geom.disk_size_bytes < required {
         return Err(CompileError::DiskTooSmall {
             disk: geom.disk_size_bytes,
@@ -258,14 +268,25 @@ pub(crate) fn write_gpt(
     // reports `(start, length_in_lba)` sorted by `start`; take the largest.
     let too_small = || CompileError::DiskTooSmall {
         disk: plan.disk_size_bytes,
-        required: plan.esp_size_bytes + DEFAULT_ROOTFS_MIN_SIZE_BYTES,
+        // `esp_size_bytes` is a raw u64 from a CLI flag; saturate rather than
+        // wrap so the reported minimum stays an upper-bound sentinel, never a
+        // small wrapped value.
+        required: plan
+            .esp_size_bytes
+            .saturating_add(DEFAULT_ROOTFS_MIN_SIZE_BYTES),
     };
     let free = disk.find_free_sectors();
     let largest = free
         .into_iter()
         .max_by_key(|(_, len)| *len)
         .ok_or_else(too_small)?;
-    let rootfs_bytes = largest.1 * LOGICAL_BLOCK_SIZE;
+    // `largest.1` is an LBA count from the GPT allocator; multiplying by the
+    // sector size can overflow on a pathological geometry, so do it checked and
+    // fall back to the disk-too-small path.
+    let rootfs_bytes = largest
+        .1
+        .checked_mul(LOGICAL_BLOCK_SIZE)
+        .ok_or_else(too_small)?;
     if rootfs_bytes < DEFAULT_ROOTFS_MIN_SIZE_BYTES {
         return Err(too_small());
     }
@@ -313,7 +334,7 @@ pub(crate) fn populate_esp(
     extra_cmdline: &str,
 ) -> Result<(), CompileError> {
     let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
-    let mut view = PartitionView::new(file, esp_start_bytes, esp_size_bytes);
+    let mut view = PartitionView::new(file, esp_start_bytes, esp_size_bytes, "ESP");
     view.seek(SeekFrom::Start(0))?;
     fatfs::format_volume(
         &mut view,
@@ -416,7 +437,7 @@ pub(crate) fn write_rootfs_partition(
     rootfs_dir: &Path,
 ) -> Result<(), CompileError> {
     let file = OpenOptions::new().read(true).write(true).open(disk_path)?;
-    let mut view = PartitionView::new(file, partition_start, partition_size);
+    let mut view = PartitionView::new(file, partition_start, partition_size, "ROOTFS");
     view.seek(SeekFrom::Start(0))?;
     let report = write_squashfs_from_dir(rootfs_dir, &mut view)?;
     info!(
@@ -442,17 +463,23 @@ pub struct PartitionView {
     start_bytes: u64,
     length_bytes: u64,
     pos_bytes: u64,
+    /// Partition name used in the "<label> partition full" overflow error. A
+    /// `PartitionView` backs both the ESP and the ROOTFS write, so the label
+    /// keeps the diagnostic from misreporting which one filled up.
+    label: &'static str,
 }
 
 impl PartitionView {
     /// Wrap `file`, exposing the `length_bytes`-long window starting at
-    /// `start_bytes` as a device that begins at offset 0.
-    pub fn new(file: File, start_bytes: u64, length_bytes: u64) -> Self {
+    /// `start_bytes` as a device that begins at offset 0. `label` names the
+    /// partition in the overflow diagnostic (e.g. `"ESP"` / `"ROOTFS"`).
+    pub fn new(file: File, start_bytes: u64, length_bytes: u64, label: &'static str) -> Self {
         Self {
             file,
             start_bytes,
             length_bytes,
             pos_bytes: 0,
+            label,
         }
     }
 
@@ -481,7 +508,7 @@ impl Write for PartitionView {
         if max == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
-                "ESP partition full",
+                format!("{} partition full", self.label),
             ));
         }
         self.file
@@ -536,7 +563,7 @@ mod tests {
             .write(true)
             .open(&path)
             .expect("reopen");
-        let mut view = PartitionView::new(file, 256, 256);
+        let mut view = PartitionView::new(file, 256, 256, "ROOTFS");
         view.write_all(b"hello world").expect("write");
         view.seek(SeekFrom::Start(0)).expect("rewind");
         let mut buf = vec![0u8; 11];
@@ -561,10 +588,16 @@ mod tests {
             .write(true)
             .open(&path)
             .expect("reopen");
-        let mut view = PartitionView::new(file, 0, 16);
+        let mut view = PartitionView::new(file, 0, 16, "ROOTFS");
         view.write_all(b"sixteen-bytes!!!").expect("write 16");
         let err = view.write(b"X").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        // The overflow diagnostic names the actual partition, not a hardcoded
+        // "ESP": `PartitionView` backs the ROOTFS write too.
+        assert!(
+            err.to_string().contains("ROOTFS partition full"),
+            "message: {err}"
+        );
     }
 
     #[test]
@@ -603,6 +636,19 @@ mod tests {
             esp_size_bytes: 500 * 1024 * 1024,
         })
         .expect_err("must reject");
+        assert!(matches!(err, CompileError::DiskTooSmall { .. }));
+    }
+
+    #[test]
+    fn compute_disk_plan_rejects_absurd_esp_size_without_overflow() {
+        // An ESP size near u64::MAX overflows the `esp + GPT overhead` sum. The
+        // checked math must reject it cleanly (Err, no panic) instead of
+        // wrapping to a tiny `required` that would sneak past the guard.
+        let err = compute_disk_plan(&DiskGeometry {
+            disk_size_bytes: DEFAULT_DISK_SIZE_BYTES,
+            esp_size_bytes: u64::MAX,
+        })
+        .expect_err("absurd esp_size must be rejected");
         assert!(matches!(err, CompileError::DiskTooSmall { .. }));
     }
 
@@ -655,7 +701,7 @@ mod tests {
             .write(true)
             .open(&out)
             .expect("reopen");
-        let view = PartitionView::new(file, proj.esp_start_bytes, proj.esp_size_bytes);
+        let view = PartitionView::new(file, proj.esp_start_bytes, proj.esp_size_bytes, "ESP");
         let espfs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
         let root = espfs.root_dir();
 
@@ -724,7 +770,7 @@ mod tests {
             .write(true)
             .open(&out)
             .expect("reopen");
-        let view = PartitionView::new(file, proj.esp_start_bytes, proj.esp_size_bytes);
+        let view = PartitionView::new(file, proj.esp_start_bytes, proj.esp_size_bytes, "ESP");
         let espfs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
         let root = espfs.root_dir();
 

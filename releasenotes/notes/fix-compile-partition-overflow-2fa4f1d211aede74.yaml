@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    ``umf compile`` now rejects an absurd ``--esp-size`` cleanly instead of
+    overflowing the partition-size arithmetic. Previously a debug build
+    panicked and a release build silently wrapped to a tiny required-size that
+    bypassed the undersized-disk guard and let a broken geometry through. The
+    disk-plan and ROOTFS sizing math is now checked and surfaces the existing
+    disk-too-small error on overflow, and the "partition full" write diagnostic
+    now names the partition that actually overflowed (ESP or ROOTFS) rather than
+    always reporting the ESP.

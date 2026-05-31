@@ -451,6 +451,7 @@ mod tests {
             file,
             report.projection.esp_start_bytes,
             report.projection.esp_size_bytes,
+            "ESP",
         );
         let fs = FileSystem::new(view, FsOptions::new()).expect("mount esp");
         let mut vmlinuz = fs
