@@ -55,6 +55,6 @@ pub mod runtime;
 pub use error::VmError;
 pub use handle::VmHandle;
 pub use runtime::{
-    BootSource, ControlMode, DisplayMode, Firmware, NinePShare, PortForward, SerialMode, VmInfo,
-    VmRuntime, VmSpec, VmStatus,
+    BootSource, ControlMode, DisplayMode, Firmware, NinePShare, PortForward, SerialMode, VmArch,
+    VmInfo, VmRuntime, VmSpec, VmStatus,
 };

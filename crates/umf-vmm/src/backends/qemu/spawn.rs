@@ -14,7 +14,7 @@ use tracing::debug;
 use crate::error::VmError;
 use crate::handle::VmHandle;
 use crate::runtime::{
-    BootSource, ControlMode, DisplayMode, Firmware, PortForward, SerialMode, VmSpec,
+    BootSource, ControlMode, DisplayMode, Firmware, PortForward, SerialMode, VmArch, VmSpec,
 };
 
 // `validate_spec_inputs` lives in `crate::backends::common` — shared
@@ -143,9 +143,12 @@ fn prepare_firmware(spec: &VmSpec) -> Result<(Option<TempDir>, VmSpec), VmError>
 /// Split out so we can unit-test argv construction without spawning
 /// anything. The behaviour matches what an operator would type by hand:
 ///
-/// * `-machine q35,accel=kvm` when `spec.kvm` is set (falls back to TCG
-///   when KVM was requested but not accessible — that's the runtime's
-///   job to check; here we honour the spec at face value).
+/// * `-machine <board>,accel=kvm` when `spec.kvm` is set (falls back to
+///   TCG when KVM was requested but not accessible — that's the runtime's
+///   job to check; here we honour the spec at face value). The board is
+///   arch-driven: `q35` on x86_64, `virt` on aarch64. aarch64's `virt`
+///   has no default CPU, so a `-cpu` is mandatory there; we set one on
+///   both arches anyway — `host` under KVM, `max` under TCG.
 /// * `-m <MiB>` + `-smp <cpus>`.
 /// * `-display none -serial mon:stdio` when [`DisplayMode::None`] so the
 ///   serial console + QMP monitor share stdio without a graphical window.
@@ -164,14 +167,28 @@ pub(crate) fn build_qemu_args(spec: &VmSpec, qmp_socket: Option<&Path>, id: &str
     args.push("-name".into());
     args.push(id.to_string());
 
+    // Machine board is arch-specific: x86 uses `q35`, aarch64 uses `virt`
+    // (there is no aarch64 equivalent of `q35`). The accelerator suffix is
+    // honoured verbatim from `spec.kvm` — the runtime decides whether KVM
+    // is actually reachable before building the spec.
+    let board = match spec.arch {
+        VmArch::X86_64 => "q35",
+        VmArch::Aarch64 => "virt",
+    };
+    let accel = if spec.kvm { "kvm" } else { "tcg" };
     args.push("-machine".into());
-    args.push(if spec.kvm {
-        "q35,accel=kvm".into()
-    } else {
-        "q35,accel=tcg".into()
-    });
+    args.push(format!("{board},accel={accel}"));
+    // `-cpu` is mandatory on aarch64 `virt` (no default CPU) and harmless
+    // on x86 `q35`, so we always set it. `host` passes the physical CPU
+    // through under KVM; `max` exposes the richest model the TCG emulator
+    // can synthesise (the conservative aarch64 fallback would be
+    // `cortex-a57`, but `max` is broadly supported and what x86 already
+    // used). `-enable-kvm` stays x86-shaped — on aarch64 the `accel=kvm`
+    // suffix already selects it and a bare `-enable-kvm` is redundant.
     if spec.kvm {
-        args.push("-enable-kvm".into());
+        if matches!(spec.arch, VmArch::X86_64) {
+            args.push("-enable-kvm".into());
+        }
         args.push("-cpu".into());
         args.push("host".into());
     } else {
@@ -548,5 +565,95 @@ mod tests {
         let args = build_qemu_args(&base_spec(), None, "my-vm-id");
         let name_idx = args.iter().position(|a| a == "-name").expect("`-name`");
         assert_eq!(args[name_idx + 1], "my-vm-id");
+    }
+
+    /// Read the value following the first occurrence of `flag` in `args`.
+    fn arg_after<'a>(args: &'a [String], flag: &str) -> &'a str {
+        let idx = args
+            .iter()
+            .position(|a| a == flag)
+            .unwrap_or_else(|| panic!("missing {flag} in {args:?}"));
+        &args[idx + 1]
+    }
+
+    #[test]
+    fn x86_64_kvm_uses_q35_machine_and_enable_kvm() {
+        // Default base_spec is x86_64 + kvm: q35 board, accel=kvm, the x86
+        // `-enable-kvm`, and `-cpu host`.
+        let mut spec = base_spec();
+        spec.arch = VmArch::X86_64;
+        spec.kvm = true;
+        let args = build_qemu_args(&spec, None, "test");
+        assert_eq!(arg_after(&args, "-machine"), "q35,accel=kvm");
+        assert!(args.iter().any(|a| a == "-enable-kvm"));
+        assert_eq!(arg_after(&args, "-cpu"), "host");
+    }
+
+    #[test]
+    fn aarch64_kvm_uses_virt_machine_cpu_host_no_enable_kvm() {
+        // aarch64 + kvm: the `virt` board (no q35 on ARM), accel=kvm, and
+        // `-cpu host`. The x86-only `-enable-kvm` must NOT appear — on ARM
+        // `accel=kvm` already selects it and a bare `-enable-kvm` is wrong.
+        let mut spec = base_spec();
+        spec.arch = VmArch::Aarch64;
+        spec.kvm = true;
+        let args = build_qemu_args(&spec, None, "test");
+        assert_eq!(arg_after(&args, "-machine"), "virt,accel=kvm");
+        assert_eq!(arg_after(&args, "-cpu"), "host");
+        assert!(
+            !args.iter().any(|a| a == "-enable-kvm"),
+            "aarch64 must not emit the x86 `-enable-kvm`: {args:?}",
+        );
+        // `virt` has no default CPU — a `-cpu` is mandatory, so it must exist.
+        assert!(args.iter().any(|a| a == "-cpu"), "{args:?}");
+    }
+
+    #[test]
+    fn aarch64_tcg_uses_virt_machine_and_cpu_max() {
+        // No KVM (software emulation): `virt` board with accel=tcg and the
+        // richest synthesised CPU model, `max`.
+        let mut spec = base_spec();
+        spec.arch = VmArch::Aarch64;
+        spec.kvm = false;
+        let args = build_qemu_args(&spec, None, "test");
+        assert_eq!(arg_after(&args, "-machine"), "virt,accel=tcg");
+        assert_eq!(arg_after(&args, "-cpu"), "max");
+        assert!(!args.iter().any(|a| a == "-enable-kvm"));
+    }
+
+    #[test]
+    fn x86_64_tcg_uses_q35_machine_and_cpu_max() {
+        let mut spec = base_spec();
+        spec.arch = VmArch::X86_64;
+        spec.kvm = false;
+        let args = build_qemu_args(&spec, None, "test");
+        assert_eq!(arg_after(&args, "-machine"), "q35,accel=tcg");
+        assert_eq!(arg_after(&args, "-cpu"), "max");
+        assert!(!args.iter().any(|a| a == "-enable-kvm"));
+    }
+
+    #[test]
+    fn aarch64_pflash_firmware_emits_two_pflash_drives_not_bios() {
+        // aarch64 AAVMF arrives as a CODE/VARS pflash pair; it renders as two
+        // `if=pflash` drives, never `-bios` (which is invalid on ARM).
+        let spec = VmSpec {
+            arch: VmArch::Aarch64,
+            boot: BootSource::Disk {
+                path: PathBuf::from("/disk.raw"),
+                firmware: Some(Firmware::Pflash {
+                    code: PathBuf::from("/usr/share/AAVMF/AAVMF_CODE.fd"),
+                    vars: PathBuf::from("/run/umf/AAVMF_VARS.fd"),
+                }),
+            },
+            ..base_spec()
+        };
+        let args = build_qemu_args(&spec, None, "test");
+        assert!(!args.iter().any(|a| a == "-bios"), "{args:?}");
+        let pflash: Vec<&String> = args.iter().filter(|a| a.contains("if=pflash")).collect();
+        assert_eq!(pflash.len(), 2, "expected CODE + VARS pflash: {args:?}");
+        assert!(pflash[0].contains("file=/usr/share/AAVMF/AAVMF_CODE.fd"));
+        assert!(pflash[0].contains("readonly=on"));
+        assert!(pflash[1].contains("file=/run/umf/AAVMF_VARS.fd"));
+        assert!(!pflash[1].contains("readonly=on"));
     }
 }

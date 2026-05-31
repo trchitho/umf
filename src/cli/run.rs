@@ -8,7 +8,7 @@ use oci_client::Reference;
 use thiserror::Error;
 use tracing::info;
 use umf_oci::registry::ImageLayout;
-use umf_vmm::Firmware;
+use umf_vmm::{Firmware, VmArch};
 
 use crate::cli::util::{self, CredentialError};
 
@@ -65,10 +65,16 @@ pub(crate) enum CliRunError {
     #[error("compile: {0}")]
     Compile(#[from] umf_compile::CompileError),
     #[error(
-        "no OVMF/UEFI firmware found at the usual host paths — install OVMF (e.g. the `ovmf` \
-         package) or pass --firmware PATH to boot this image"
+        "no UEFI firmware for {arch} found at the usual host paths — {hint}, \
+         or pass --firmware PATH to boot this image"
     )]
-    NoOvmfFirmware,
+    NoUefiFirmware {
+        /// Target architecture the firmware lookup was for (`x86_64` /
+        /// `aarch64`).
+        arch: String,
+        /// Arch-specific install hint (which package ships the firmware).
+        hint: String,
+    },
 }
 
 impl From<CredentialError> for CliRunError {
@@ -120,7 +126,10 @@ pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
     if let (Some(backend), Some(disk)) = (args.vmm, args.disk) {
         // A `--firmware PATH` override is always a single-file blob (`-bios`).
         let firmware = args.firmware.map(|p| Firmware::Bios(p.to_path_buf()));
-        return run_vm(backend, disk.to_path_buf(), firmware, &args);
+        // A raw `--disk` carries no OCI arch metadata; assume the host's
+        // architecture. (A cross-arch raw-disk boot via TCG is an advanced
+        // case the OCI-introspected `run_bootable` path covers.)
+        return run_vm(backend, disk.to_path_buf(), firmware, VmArch::host(), &args);
     }
 
     let layout_dir = match args.layout_dir_override {
@@ -215,6 +224,7 @@ fn run_vm(
     backend: &str,
     disk: PathBuf,
     firmware: Option<Firmware>,
+    arch: VmArch,
     args: &RunArgs<'_>,
 ) -> Result<i32, CliRunError> {
     use umf_vmm::{
@@ -228,6 +238,7 @@ fn run_vm(
     }
 
     let spec = VmSpec {
+        arch,
         boot: BootSource::Disk {
             path: disk.clone(),
             firmware,
@@ -315,20 +326,32 @@ fn run_bootable(
     }
     println!("Compiled {reference} -> {} ; booting…", block.display());
 
+    // Boot the disk on the host's architecture. (The projected disk is
+    // byte-identical across VM/bare-metal, but the firmware + machine type
+    // are arch-specific; cross-arch boot of a foreign image is out of scope
+    // for the auto-boot path.)
+    let arch = VmArch::host();
+
     // UEFI firmware: the `--firmware` override (always a single-file blob),
-    // else OVMF discovered on the host (single-file or split CODE/VARS).
-    // QEMU defaults to SeaBIOS, which can't boot a UEFI/GPT disk.
+    // else firmware discovered on the host for this arch — x86 OVMF
+    // (single-file or split CODE/VARS) or aarch64 AAVMF (always a CODE/VARS
+    // pflash pair). QEMU defaults to SeaBIOS / no firmware, which can't boot
+    // a UEFI/GPT disk.
     let firmware = match args.firmware {
         Some(p) => Firmware::Bios(p.to_path_buf()),
-        None => find_ovmf_firmware().ok_or(CliRunError::NoOvmfFirmware)?,
+        None => find_uefi_firmware(arch).ok_or_else(|| CliRunError::NoUefiFirmware {
+            arch: arch_label(arch),
+            hint: firmware_install_hint(arch),
+        })?,
     };
     let backend = args.vmm.unwrap_or("qemu");
-    run_vm(backend, block, Some(firmware), args)
+    run_vm(backend, block, Some(firmware), arch, args)
 }
 
-/// Single-file OVMF/EDK II blobs usable with QEMU's `-bios`. Relative to a
-/// filesystem root (`/` in production) so the resolver can be unit-tested
-/// against a fake directory tree.
+/// Single-file OVMF/EDK II blobs usable with QEMU's `-bios` (x86_64 only —
+/// aarch64 AAVMF is always wired as pflash). Relative to a filesystem root
+/// (`/` in production) so the resolver can be unit-tested against a fake
+/// directory tree.
 const OVMF_SINGLE_CANDIDATES: &[&str] = &[
     "usr/share/OVMF/OVMF.fd",
     "usr/share/qemu/OVMF.fd",
@@ -337,11 +360,12 @@ const OVMF_SINGLE_CANDIDATES: &[&str] = &[
     "usr/share/ovmf/OVMF.fd",
 ];
 
-/// Split CODE/VARS OVMF pairs: the default layout on modern Debian, Fedora,
-/// and Arch, where a read-only `*_CODE*` blob pairs with a writable `*_VARS*`
-/// variable store. Paths are relative to a filesystem root so the resolver is
-/// unit-testable; the first pair whose *both* halves exist wins. Ordered most
-/// to least specific (the `.4m`/sized variants before the bare names).
+/// Split CODE/VARS OVMF pairs (x86_64): the default layout on modern Debian,
+/// Fedora, and Arch, where a read-only `*_CODE*` blob pairs with a writable
+/// `*_VARS*` variable store. Paths are relative to a filesystem root so the
+/// resolver is unit-testable; the first pair whose *both* halves exist wins.
+/// Ordered most to least specific (the `.4m`/sized variants before the bare
+/// names).
 const OVMF_SPLIT_CANDIDATES: &[(&str, &str)] = &[
     // Debian / Ubuntu (`ovmf` package).
     (
@@ -370,25 +394,69 @@ const OVMF_SPLIT_CANDIDATES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Discover host UEFI firmware for QEMU. Prefers a single-file `OVMF.fd`
-/// (`-bios`), then falls back to a split CODE/VARS pflash pair (the default
-/// on modern distros, which previously forced users to pass `--firmware`).
-/// Returns `None` when neither layout is present.
-fn find_ovmf_firmware() -> Option<Firmware> {
-    resolve_ovmf(Path::new("/"))
+/// Split CODE/VARS AAVMF pairs (aarch64). The ARM UEFI firmware is always
+/// wired as pflash — there is no `-bios` form. Distros ship it either as a
+/// proper `AAVMF_CODE.fd` / `AAVMF_VARS.fd` pair (Debian/Ubuntu's
+/// `qemu-efi-aarch64`, Fedora's `edk2-aarch64`) or as the single
+/// `QEMU_EFI.fd` blob alongside a `QEMU_VARS.fd` template. Both halves of a
+/// pair must exist for it to match.
+const AAVMF_SPLIT_CANDIDATES: &[(&str, &str)] = &[
+    // Debian / Ubuntu (`qemu-efi-aarch64`).
+    (
+        "usr/share/AAVMF/AAVMF_CODE.fd",
+        "usr/share/AAVMF/AAVMF_VARS.fd",
+    ),
+    // Fedora / RHEL (`edk2-aarch64`).
+    (
+        "usr/share/edk2/aarch64/QEMU_EFI-silent-pflash.raw",
+        "usr/share/edk2/aarch64/vars-template-pflash.raw",
+    ),
+    (
+        "usr/share/edk2/aarch64/QEMU_EFI-pflash.raw",
+        "usr/share/edk2/aarch64/vars-template-pflash.raw",
+    ),
+    // Arch (`edk2-aarch64`).
+    (
+        "usr/share/edk2/aarch64/QEMU_CODE.fd",
+        "usr/share/edk2/aarch64/QEMU_VARS.fd",
+    ),
+    // Debian's `qemu-efi-aarch64` also drops the bundled blob here.
+    (
+        "usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
+        "usr/share/qemu-efi-aarch64/QEMU_VARS.fd",
+    ),
+];
+
+/// Discover host UEFI firmware for QEMU, for `arch`. On x86_64 this prefers a
+/// single-file `OVMF.fd` (`-bios`), then a split CODE/VARS pflash pair (the
+/// default on modern distros). On aarch64 only the split AAVMF pflash layout
+/// exists (there is no `-bios` form). Returns `None` when no usable layout is
+/// present.
+fn find_uefi_firmware(arch: VmArch) -> Option<Firmware> {
+    resolve_uefi_firmware(Path::new("/"), arch)
 }
 
-/// Resolve OVMF under `root` (`/` in production). The split-layout candidates
-/// only match when *both* the CODE and VARS halves exist, so a half-installed
-/// package never yields an unbootable pflash pair.
-fn resolve_ovmf(root: &Path) -> Option<Firmware> {
-    for rel in OVMF_SINGLE_CANDIDATES {
-        let p = root.join(rel);
-        if p.is_file() {
-            return Some(Firmware::Bios(p));
+/// Resolve UEFI firmware under `root` (`/` in production) for `arch`. The
+/// split-layout candidates only match when *both* the CODE and VARS halves
+/// exist, so a half-installed package never yields an unbootable pflash pair.
+fn resolve_uefi_firmware(root: &Path, arch: VmArch) -> Option<Firmware> {
+    match arch {
+        VmArch::X86_64 => {
+            for rel in OVMF_SINGLE_CANDIDATES {
+                let p = root.join(rel);
+                if p.is_file() {
+                    return Some(Firmware::Bios(p));
+                }
+            }
+            resolve_split(root, OVMF_SPLIT_CANDIDATES)
         }
+        VmArch::Aarch64 => resolve_split(root, AAVMF_SPLIT_CANDIDATES),
     }
-    for (code_rel, vars_rel) in OVMF_SPLIT_CANDIDATES {
+}
+
+/// First split CODE/VARS pair under `root` whose *both* halves exist.
+fn resolve_split(root: &Path, candidates: &[(&str, &str)]) -> Option<Firmware> {
+    for (code_rel, vars_rel) in candidates {
         let code = root.join(code_rel);
         let vars = root.join(vars_rel);
         if code.is_file() && vars.is_file() {
@@ -396,6 +464,25 @@ fn resolve_ovmf(root: &Path) -> Option<Firmware> {
         }
     }
     None
+}
+
+/// Human-readable arch label for diagnostics (`x86_64` / `aarch64`).
+fn arch_label(arch: VmArch) -> String {
+    match arch {
+        VmArch::X86_64 => "x86_64".to_string(),
+        VmArch::Aarch64 => "aarch64".to_string(),
+    }
+}
+
+/// Arch-specific firmware-package install hint for the "no firmware found"
+/// diagnostic.
+fn firmware_install_hint(arch: VmArch) -> String {
+    match arch {
+        VmArch::X86_64 => "install OVMF (e.g. the `ovmf` package)".to_string(),
+        VmArch::Aarch64 => {
+            "install AAVMF (e.g. the `qemu-efi-aarch64` or `edk2-aarch64` package)".to_string()
+        }
+    }
 }
 
 /// Parse `host:guest` or `host:guest/proto` (proto in {tcp, udp},
@@ -498,7 +585,7 @@ mod tests {
         touch(root, "usr/share/OVMF/OVMF.fd");
         touch(root, "usr/share/OVMF/OVMF_CODE.fd");
         touch(root, "usr/share/OVMF/OVMF_VARS.fd");
-        match resolve_ovmf(root) {
+        match resolve_uefi_firmware(root, VmArch::X86_64) {
             Some(Firmware::Bios(p)) => assert_eq!(p, root.join("usr/share/OVMF/OVMF.fd")),
             other => panic!("expected single-file Bios, got {other:?}"),
         }
@@ -512,7 +599,7 @@ mod tests {
         let root = dir.path();
         touch(root, "usr/share/OVMF/OVMF_CODE.fd");
         touch(root, "usr/share/OVMF/OVMF_VARS.fd");
-        match resolve_ovmf(root) {
+        match resolve_uefi_firmware(root, VmArch::X86_64) {
             Some(Firmware::Pflash { code, vars }) => {
                 assert_eq!(code, root.join("usr/share/OVMF/OVMF_CODE.fd"));
                 assert_eq!(vars, root.join("usr/share/OVMF/OVMF_VARS.fd"));
@@ -528,7 +615,7 @@ mod tests {
         let root = dir.path();
         touch(root, "usr/share/edk2/x64/OVMF_CODE.4m.fd");
         touch(root, "usr/share/edk2/x64/OVMF_VARS.4m.fd");
-        match resolve_ovmf(root) {
+        match resolve_uefi_firmware(root, VmArch::X86_64) {
             Some(Firmware::Pflash { code, vars }) => {
                 assert_eq!(code, root.join("usr/share/edk2/x64/OVMF_CODE.4m.fd"));
                 assert_eq!(vars, root.join("usr/share/edk2/x64/OVMF_VARS.4m.fd"));
@@ -545,7 +632,7 @@ mod tests {
         let root = dir.path();
         touch(root, "usr/share/OVMF/OVMF_CODE.fd");
         assert!(
-            resolve_ovmf(root).is_none(),
+            resolve_uefi_firmware(root, VmArch::X86_64).is_none(),
             "a lone CODE half must not resolve",
         );
     }
@@ -553,6 +640,59 @@ mod tests {
     #[test]
     fn resolve_returns_none_on_empty_root() {
         let dir = tempfile::tempdir().expect("tempdir");
-        assert!(resolve_ovmf(dir.path()).is_none());
+        assert!(resolve_uefi_firmware(dir.path(), VmArch::X86_64).is_none());
+        assert!(resolve_uefi_firmware(dir.path(), VmArch::Aarch64).is_none());
+    }
+
+    #[test]
+    fn resolve_aarch64_finds_aavmf_pflash_pair() {
+        // The aarch64 happy path: AAVMF CODE + VARS present, wired as pflash
+        // (there is no `-bios` form on ARM).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        touch(root, "usr/share/AAVMF/AAVMF_CODE.fd");
+        touch(root, "usr/share/AAVMF/AAVMF_VARS.fd");
+        match resolve_uefi_firmware(root, VmArch::Aarch64) {
+            Some(Firmware::Pflash { code, vars }) => {
+                assert_eq!(code, root.join("usr/share/AAVMF/AAVMF_CODE.fd"));
+                assert_eq!(vars, root.join("usr/share/AAVMF/AAVMF_VARS.fd"));
+            }
+            other => panic!("expected AAVMF split Pflash, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_aarch64_never_returns_bios() {
+        // Even with an x86 single-file OVMF.fd lying around, an aarch64
+        // lookup must not pick it (wrong arch + `-bios` is invalid on ARM).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        touch(root, "usr/share/OVMF/OVMF.fd");
+        touch(root, "usr/share/OVMF/OVMF_CODE.fd");
+        touch(root, "usr/share/OVMF/OVMF_VARS.fd");
+        assert!(
+            resolve_uefi_firmware(root, VmArch::Aarch64).is_none(),
+            "x86 OVMF must not satisfy an aarch64 firmware lookup",
+        );
+    }
+
+    #[test]
+    fn resolve_aarch64_skips_half_installed_aavmf() {
+        // CODE present but VARS missing: not a usable pflash pair.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        touch(root, "usr/share/AAVMF/AAVMF_CODE.fd");
+        assert!(
+            resolve_uefi_firmware(root, VmArch::Aarch64).is_none(),
+            "a lone AAVMF CODE half must not resolve",
+        );
+    }
+
+    #[test]
+    fn firmware_hints_are_arch_specific() {
+        assert!(firmware_install_hint(VmArch::X86_64).contains("OVMF"));
+        assert!(firmware_install_hint(VmArch::Aarch64).contains("AAVMF"));
+        assert_eq!(arch_label(VmArch::X86_64), "x86_64");
+        assert_eq!(arch_label(VmArch::Aarch64), "aarch64");
     }
 }

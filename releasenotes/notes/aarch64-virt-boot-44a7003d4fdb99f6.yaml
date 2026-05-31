@@ -1,0 +1,22 @@
+---
+features:
+  - |
+    The bundled QEMU backend (``umf-vmm``) is now architecture-aware, so
+    aarch64 bootable images boot via ``umf run`` instead of being forced onto
+    an x86-only ``-machine q35`` argv. The machine board, CPU model, and
+    firmware wiring are picked from the spec's architecture: x86_64 keeps
+    ``-machine q35`` (with the x86 ``-enable-kvm``), while aarch64 gets
+    ``-machine virt`` plus a mandatory ``-cpu`` (the ``virt`` board has no
+    default CPU) — ``host`` under KVM, ``max`` under TCG software emulation.
+    The ``qemu-system-<arch>`` binary is likewise derived from the spec's
+    architecture when it is not pinned explicitly, so an aarch64 spec reaches
+    for ``qemu-system-aarch64``.
+  - |
+    ``umf run`` now discovers aarch64 UEFI firmware (AAVMF) at the usual host
+    paths (``/usr/share/AAVMF/AAVMF_CODE.fd`` + ``AAVMF_VARS.fd``, the Fedora
+    ``edk2/aarch64`` pflash images, and the bundled ``QEMU_EFI.fd`` blob).
+    ARM firmware is always wired as a read-only CODE + writable VARS
+    ``-drive if=pflash`` pair (there is no ``-bios`` form on aarch64). When no
+    AAVMF is found, the error names the architecture and the package to
+    install (``qemu-efi-aarch64`` / ``edk2-aarch64``) rather than failing with
+    an x86-flavoured OVMF hint. ``--firmware PATH`` still overrides discovery.

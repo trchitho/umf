@@ -24,13 +24,15 @@ use crate::runtime::{VmInfo, VmRuntime, VmSpec, VmStatus};
 /// QEMU/KVM impl of [`VmRuntime`].
 ///
 /// Stateless apart from the binary name — instances are cheap to clone
-/// and share. The binary name is configurable so cross-arch callers can
-/// pick `qemu-system-aarch64` etc.
+/// and share. The binary can be pinned (`with_binary`, e.g. an absolute
+/// `qemu-system-aarch64` path) or left unset, in which case it's derived
+/// from the spec's [`crate::VmArch`] at spawn time so an aarch64 spec
+/// reaches for `qemu-system-aarch64` rather than the x86 binary.
 #[derive(Debug, Clone)]
 pub struct QemuRuntime {
-    /// Name of the `qemu-system-<arch>` binary on `PATH`. Default
-    /// `qemu-system-x86_64`.
-    binary: String,
+    /// Explicit `qemu-system-<arch>` binary (name on `PATH` or absolute
+    /// path). `None` ⇒ derive from `spec.arch` at `create` time.
+    binary: Option<String>,
     /// Grace period for ACPI `system_powerdown` before we fall back to
     /// `quit`. Default 30 s.
     graceful_shutdown_timeout: Duration,
@@ -39,27 +41,39 @@ pub struct QemuRuntime {
 impl Default for QemuRuntime {
     fn default() -> Self {
         Self {
-            binary: "qemu-system-x86_64".to_string(),
+            binary: None,
             graceful_shutdown_timeout: Duration::from_secs(30),
         }
     }
 }
 
 impl QemuRuntime {
-    /// Build a runtime that uses `binary` (e.g. `qemu-system-aarch64`)
-    /// for cross-arch invocations.
+    /// Build a runtime pinned to `binary` (e.g. an absolute
+    /// `qemu-system-aarch64` path). Overrides the per-spec arch
+    /// derivation — use it when the caller already resolved the binary.
     #[must_use]
     pub fn with_binary(binary: impl Into<String>) -> Self {
         Self {
-            binary: binary.into(),
+            binary: Some(binary.into()),
             ..Self::default()
         }
     }
 
-    /// Borrow the binary name (for `umf doctor` surfacing).
+    /// Resolve the `qemu-system-<arch>` binary to spawn for `spec`: the
+    /// pinned override when one was set, otherwise the default binary name
+    /// for the spec's architecture.
+    fn binary_for(&self, spec: &VmSpec) -> String {
+        match &self.binary {
+            Some(b) => b.clone(),
+            None => spec.arch.qemu_binary_name().to_string(),
+        }
+    }
+
+    /// Borrow the pinned binary name, if one was set (for `umf doctor`
+    /// surfacing). `None` when the binary is derived per-spec.
     #[must_use]
-    pub fn binary(&self) -> &str {
-        &self.binary
+    pub fn binary(&self) -> Option<&str> {
+        self.binary.as_deref()
     }
 }
 
@@ -127,10 +141,10 @@ fn run_state_to_vm_status(state: RunState) -> VmStatus {
 
 #[async_trait]
 impl VmRuntime for QemuRuntime {
-    #[tracing::instrument(level = "info",
-        name = "umf.vmm.qemu.create", skip(self, spec), fields(binary = %self.binary))]
+    #[tracing::instrument(level = "info", name = "umf.vmm.qemu.create", skip(self, spec))]
     async fn create(&self, spec: &VmSpec) -> Result<VmHandle, VmError> {
-        spawn::spawn_qemu(&self.binary, spec).await
+        let binary = self.binary_for(spec);
+        spawn::spawn_qemu(&binary, spec).await
     }
 
     #[tracing::instrument(level = "info",
@@ -245,15 +259,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_runtime_uses_x86_64_binary() {
+    fn default_runtime_has_no_pinned_binary() {
+        // No explicit binary ⇒ derived per-spec at spawn time.
         let rt = QemuRuntime::default();
-        assert_eq!(rt.binary(), "qemu-system-x86_64");
+        assert_eq!(rt.binary(), None);
     }
 
     #[test]
-    fn with_binary_overrides() {
-        let rt = QemuRuntime::with_binary("qemu-system-aarch64");
-        assert_eq!(rt.binary(), "qemu-system-aarch64");
+    fn default_runtime_derives_binary_from_spec_arch() {
+        use crate::runtime::VmArch;
+        let rt = QemuRuntime::default();
+        let mut spec = VmSpec::from_disk(std::path::PathBuf::from("/disk.img"));
+        spec.arch = VmArch::X86_64;
+        assert_eq!(rt.binary_for(&spec), "qemu-system-x86_64");
+        spec.arch = VmArch::Aarch64;
+        assert_eq!(rt.binary_for(&spec), "qemu-system-aarch64");
+    }
+
+    #[test]
+    fn with_binary_pins_and_overrides_spec_arch() {
+        use crate::runtime::VmArch;
+        let rt = QemuRuntime::with_binary("/opt/qemu/bin/qemu-system-aarch64");
+        assert_eq!(rt.binary(), Some("/opt/qemu/bin/qemu-system-aarch64"));
+        // A pinned binary wins even if the spec says x86_64.
+        let mut spec = VmSpec::from_disk(std::path::PathBuf::from("/disk.img"));
+        spec.arch = VmArch::X86_64;
+        assert_eq!(rt.binary_for(&spec), "/opt/qemu/bin/qemu-system-aarch64");
     }
 
     #[test]

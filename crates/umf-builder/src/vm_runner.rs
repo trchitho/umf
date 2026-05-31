@@ -34,7 +34,9 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use umf_vmm::backends::qemu::QemuRuntime;
-use umf_vmm::{BootSource, ControlMode, DisplayMode, NinePShare, SerialMode, VmRuntime, VmSpec};
+use umf_vmm::{
+    BootSource, ControlMode, DisplayMode, NinePShare, SerialMode, VmArch, VmRuntime, VmSpec,
+};
 
 use crate::initrd::{InitramfsFlavor, InitrdError, generate_initramfs_with_flavor};
 use crate::kernel::KernelLayout;
@@ -205,6 +207,11 @@ pub async fn run_step_vm(
     //    (the guest powers itself off when the command finishes).
     let serial_path = scratch.path().join("serial.log");
     let spec = VmSpec {
+        // The qemu binary path already encodes the target arch (the host
+        // preflight resolved `qemu-system-<arch>` for the build's
+        // platform); derive the machine type from it so an aarch64 build's
+        // micro-VM gets `-machine virt` rather than x86 `q35`.
+        arch: arch_from_qemu_path(&config.qemu_path),
         boot: BootSource::DirectKernel {
             kernel: kernel.vmlinuz.clone(),
             initrd: initrd_path.clone(),
@@ -274,6 +281,26 @@ pub async fn run_step_vm(
         serial_output,
         duration,
     })
+}
+
+/// Infer the guest [`VmArch`] from the resolved `qemu-system-<arch>`
+/// binary path. The host preflight already picked the binary matching the
+/// build's target platform, so its filename is the authoritative arch
+/// signal here. Defaults to [`VmArch::host`] when the name carries no
+/// recognised arch token (e.g. a wrapper script) — the same loud-default
+/// posture the rest of the codebase takes.
+fn arch_from_qemu_path(qemu_path: &std::path::Path) -> VmArch {
+    let name = qemu_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    if name.contains("aarch64") || name.contains("arm64") {
+        VmArch::Aarch64
+    } else if name.contains("x86_64") || name.contains("amd64") {
+        VmArch::X86_64
+    } else {
+        VmArch::host()
+    }
 }
 
 fn short_command(cmd: &str) -> String {

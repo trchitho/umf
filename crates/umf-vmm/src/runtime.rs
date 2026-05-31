@@ -7,6 +7,57 @@ use async_trait::async_trait;
 use crate::error::VmError;
 use crate::handle::VmHandle;
 
+/// Guest CPU architecture the VMM should emulate / virtualise.
+///
+/// `umf-vmm` is deliberately free of any `umf-core` dependency (it's a
+/// pure VMM control surface), so it carries its own minimal arch enum
+/// rather than reusing `umf_core::Architecture`. The caller maps its own
+/// architecture type onto this one when it builds the [`VmSpec`].
+///
+/// The architecture drives three argv decisions in the QEMU backend that
+/// x86 and ARM disagree on:
+///
+/// * the machine type — `q35` (x86) vs `virt` (aarch64, which has no
+///   board with a default CPU, hence the explicit `-cpu` below);
+/// * the `-cpu` model — `host` under KVM, `max` under TCG, on both;
+/// * the firmware wiring — x86 can take a single-file blob via `-bios`,
+///   while aarch64 AAVMF is always a CODE/VARS pflash pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VmArch {
+    /// 64-bit x86 (Intel / AMD). QEMU machine `q35`.
+    #[default]
+    X86_64,
+    /// 64-bit ARM (Apple Silicon, AWS Graviton, Raspberry Pi). QEMU
+    /// machine `virt`.
+    Aarch64,
+}
+
+impl VmArch {
+    /// Architecture matching the build host, resolved at compile time.
+    /// Hosts on an arch this crate doesn't model fall back to
+    /// [`VmArch::X86_64`] — the loudest failure surface, mirroring
+    /// `umf_core::Architecture::host`.
+    #[must_use]
+    pub const fn host() -> Self {
+        if cfg!(target_arch = "aarch64") {
+            Self::Aarch64
+        } else {
+            Self::X86_64
+        }
+    }
+
+    /// Name of the `qemu-system-<arch>` binary for this architecture.
+    /// Used by [`crate::backends::qemu::QemuRuntime`] to pick its
+    /// subprocess when the caller didn't pin one explicitly.
+    #[must_use]
+    pub const fn qemu_binary_name(self) -> &'static str {
+        match self {
+            Self::X86_64 => "qemu-system-x86_64",
+            Self::Aarch64 => "qemu-system-aarch64",
+        }
+    }
+}
+
 /// UEFI firmware payload for a disk boot, in one of the two layouts
 /// shipped by host distributions.
 ///
@@ -129,6 +180,10 @@ pub enum SerialMode {
 /// The spec a [`VmRuntime`] consumes to spawn one VM.
 #[derive(Debug, Clone)]
 pub struct VmSpec {
+    /// Guest CPU architecture. Selects the QEMU machine type (`q35` vs
+    /// `virt`), the `-cpu` model, and how firmware is wired (`-bios` vs
+    /// pflash). Defaults to the build host's architecture.
+    pub arch: VmArch,
     /// What to boot.
     pub boot: BootSource,
     /// Guest RAM in MiB.
@@ -164,6 +219,7 @@ impl VmSpec {
     #[must_use]
     pub fn from_disk(disk: PathBuf) -> Self {
         Self {
+            arch: VmArch::host(),
             boot: BootSource::Disk {
                 path: disk,
                 firmware: None,
