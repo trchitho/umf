@@ -136,6 +136,31 @@ fn print_doctor_report(detected: &DetectedRuntimes) {
          — always available; powers both `umf build` and `umf run` \
          without any external container CLI",
     );
+    println!("  seccomp: {}", seccomp_report());
+}
+
+/// Best-effort verdict on the seccomp syscall filter applied to RUN steps.
+///
+/// The default profile is compiled into the binary and applied by
+/// libcontainer (built with its `libseccomp` feature), so a healthy build
+/// always carries it. We still parse the embedded profile here so a
+/// corrupted resource shows up as a clear doctor finding rather than a
+/// surprise at the first RUN. The runtime side links `libseccomp.so`; if it
+/// were missing the binary would not have started, so this line is advisory.
+fn seccomp_report() -> String {
+    match umf_engine::seccomp::default_profile() {
+        Ok(profile) => {
+            let allowed: usize = profile
+                .syscalls()
+                .as_ref()
+                .map(|blocks| blocks.iter().map(|b| b.names().len()).sum())
+                .unwrap_or(0);
+            format!(
+                "default profile active (deny-by-default, {allowed} syscalls allowed) on RUN steps"
+            )
+        }
+        Err(err) => format!("UNAVAILABLE — vendored default profile failed to load: {err}"),
+    }
 }
 
 /// Report host readiness for NAT'd egress on container `RUN` steps. None of

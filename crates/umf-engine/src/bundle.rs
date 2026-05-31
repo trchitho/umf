@@ -627,6 +627,17 @@ fn build_runtime_spec(
     if !options.rootless {
         linux_builder = linux_builder.resources(build_run_resources()?);
     }
+
+    // Apply the vendored containerd/Docker default seccomp profile to every
+    // RUN step (#231): deny-by-default with a large safe-syscall allowlist,
+    // so a RUN step can't reach the dangerous tail of the host syscall surface
+    // (`kexec_load`, `bpf`, arbitrary `ptrace`, ...). Applied for both root and
+    // rootless builds. A parse failure is a build-time bug in the embedded
+    // resource, not a host condition, so it propagates as a hard error rather
+    // than silently leaving the RUN step unfiltered. libcontainer enforces it
+    // via its `libseccomp` feature (enabled in the workspace `Cargo.toml`).
+    linux_builder = linux_builder.seccomp(crate::seccomp::default_profile()?);
+
     let linux = linux_builder
         .namespaces(namespaces)
         // Mask + read-only the conventional /proc and /sys paths a sandboxed
@@ -1023,6 +1034,47 @@ mod tests {
             .and_then(|r| r.pids().as_ref())
             .expect("pids cap present for a root build");
         assert_eq!(pids.limit(), 4096);
+    }
+
+    #[test]
+    fn runtime_spec_carries_default_seccomp_profile() {
+        use oci_spec::runtime::LinuxSeccompAction;
+
+        // The seccomp profile must be attached for both root and rootless
+        // builds (#231): deny-by-default + a non-empty syscall allowlist.
+        for rootless in [false, true] {
+            let opts = BundleOptions {
+                rootless,
+                host_uid: if rootless { 1000 } else { 0 },
+                host_gid: if rootless { 1000 } else { 0 },
+                ..BundleOptions::default()
+            };
+            let spec = build_runtime_spec(
+                std::path::Path::new("/tmp/umf-seccomp-test"),
+                &ImageConfigDoc::default(),
+                &opts,
+            )
+            .expect("spec");
+            let seccomp = spec
+                .linux()
+                .as_ref()
+                .and_then(|l| l.seccomp().as_ref())
+                .unwrap_or_else(|| panic!("seccomp profile must be set (rootless={rootless})"));
+            assert_eq!(
+                seccomp.default_action(),
+                LinuxSeccompAction::ScmpActErrno,
+                "default action must deny (errno) for rootless={rootless}",
+            );
+            let allowlist = seccomp
+                .syscalls()
+                .as_ref()
+                .expect("syscall allowlist present");
+            let total: usize = allowlist.iter().map(|b| b.names().len()).sum();
+            assert!(
+                total > 100,
+                "allowlist must be non-empty/substantial, got {total} (rootless={rootless})",
+            );
+        }
     }
 
     #[test]

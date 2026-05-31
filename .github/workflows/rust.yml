@@ -36,6 +36,12 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Install libseccomp
+        # umf-engine builds libcontainer with its `libseccomp` feature on, which
+        # links the system libseccomp C library + headers. Install them before
+        # any cargo step that compiles the workspace (#231).
+        run: sudo apt-get update && sudo apt-get install -y libseccomp-dev
+
       - name: cargo fmt --check
         run: cargo fmt --all -- --check
 

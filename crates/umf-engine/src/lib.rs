@@ -41,6 +41,9 @@
 //!   `umf run <ref>`. Translates an image's ENTRYPOINT + CMD into a
 //!   runtime spec (with caller overrides on top) and drives libcontainer
 //!   end-to-end.
+//! - [`seccomp`] — the vendored containerd/Docker default seccomp profile
+//!   (deny-by-default + safe-syscall allowlist) applied to every RUN step's
+//!   runtime spec.
 //! - [`error`] — [`EngineError`] is the crate's single
 //!   public error type; backends map their native errors into it.
 
@@ -54,6 +57,7 @@ mod mount_util;
 pub mod overlay;
 pub mod run;
 pub mod runtime;
+pub mod seccomp;
 
 pub use error::EngineError;
 pub use hooks::{BuildHook, HookAction, NoopHook, SharedHook, StepInfo, StepKind, noop_shared};

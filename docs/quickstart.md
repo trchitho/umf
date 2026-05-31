@@ -15,6 +15,8 @@ install -m755 target/release/umf ~/.local/bin/umf    # or anywhere on $PATH
 
 Edition 2024, stable toolchain (pinned in `rust-toolchain.toml`, auto-installed by rustup on first build).
 
+One system build dependency: the **libseccomp** library and headers. The build engine links `libcontainer` with its `libseccomp` feature so that every container `RUN` step gets the default seccomp syscall filter. Install the dev package before building, for example `sudo apt-get install -y libseccomp-dev` on Debian/Ubuntu, or `sudo dnf install -y libseccomp-devel` on Fedora.
+
 ## Check your host
 
 `umf doctor` reports which host runtimes UMF can use. The container target needs nothing external — the build/run engine is linked in:

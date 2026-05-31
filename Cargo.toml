@@ -84,12 +84,12 @@ tracing-subscriber = "0.3"
 oci-client = { version = "0.16", default-features = false, features = ["rustls-tls"] }
 # youki's libcontainer + OCI runtime-spec types — used by umf-engine.
 # Pin to 0.6: 0.6.0 (Feb 2026) carried breaking changes from 0.5.x, so re-test
-# on every minor bump. We opt out of the `libseccomp` default feature so a
-# stock developer machine doesn't need `libseccomp-dev` installed; the
-# tradeoff is no seccomp-syscall filtering on RUN steps until the
-# `libseccomp` feature is re-enabled (a future hardening task — open
-# issue when revisiting).
-libcontainer = { version = "0.6", default-features = false, features = ["systemd", "v1", "v2"] }
+# on every minor bump. The `libseccomp` feature is on (#231): it links the
+# system `libseccomp` C library so the runtime applies our vendored default
+# seccomp profile (containerd/Docker allowlist, default-deny) to every RUN
+# step. Building therefore needs `libseccomp-dev` headers present (CI installs
+# it; see docs/quickstart.md and docs/architecture.md build prerequisites).
+libcontainer = { version = "0.6", default-features = false, features = ["systemd", "v1", "v2", "libseccomp"] }
 oci-spec = { version = "0.9", features = ["runtime"] }
 # Safe wrappers over libc — used by umf-engine to query the current uid/gid
 # for rootless mapping defaults. Avoids an unsafe-extern block.

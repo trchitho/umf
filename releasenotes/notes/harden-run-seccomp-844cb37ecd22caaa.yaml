@@ -1,0 +1,22 @@
+---
+security:
+  - |
+    Re-enabled seccomp syscall filtering on container ``RUN`` steps
+    (``umf-engine``), on by default. ``libcontainer`` is now built with its
+    ``libseccomp`` feature and every ``RUN`` step's runtime spec carries the
+    well-tested containerd/Docker default seccomp profile (vendored verbatim
+    from moby/moby): a ``SCMP_ACT_ERRNO`` default action with a large
+    allowlist of safe syscalls. This denies the dangerous tail of the host
+    syscall surface (``kexec_load``, ``bpf``, arbitrary ``ptrace``, raw
+    ``mount``, and similar) to build instructions, for both rootful and
+    rootless builds. Previously the runtime applied no seccomp profile, so a
+    ``RUN`` step ran against the full host syscall surface.
+upgrade:
+  - |
+    Building UMF from source now requires the system ``libseccomp`` library
+    and its development headers, because ``umf-engine`` links
+    ``libcontainer`` with its ``libseccomp`` feature. Install the dev package
+    before building, for example ``sudo apt-get install -y libseccomp-dev``
+    on Debian/Ubuntu or ``sudo dnf install -y libseccomp-devel`` on Fedora.
+    No change to the produced image format, the on-disk OCI layout, or the
+    command-line surface.
