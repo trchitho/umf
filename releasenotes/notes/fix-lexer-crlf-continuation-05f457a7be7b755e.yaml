@@ -1,0 +1,10 @@
+---
+fixes:
+  - |
+    The lexer now accepts CRLF (``\r\n``) line continuations. Previously only a
+    backslash immediately followed by a bare ``\n`` joined the next physical
+    line, so a Windows-authored recipe whose continuations ended in ``\\`` +
+    ``\r\n`` failed with an ``unexpected character`` error on every continued
+    line. Additionally, an integer literal wider than 64 bits now emits an
+    ``integer literal too large`` diagnostic instead of silently saturating to
+    ``u64::MAX`` and changing the author's value.

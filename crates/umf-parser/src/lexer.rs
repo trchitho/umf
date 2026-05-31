@@ -12,8 +12,9 @@
 //!   and RUN's exec-form list.
 //! - Long options: `--name[=value]` — the value runs until the next whitespace.
 //! - Comments: `#` to end of line; skipped.
-//! - Line continuation: `\\\n` joins the next physical line into the current
-//!   logical line (no [`TokenKind::Newline`] emitted at the `\\`).
+//! - Line continuation: `\\\n` (or `\\\r\n` for CRLF-authored sources) joins the
+//!   next physical line into the current logical line (no [`TokenKind::Newline`]
+//!   emitted at the `\\`).
 //! - Newlines: emit [`TokenKind::Newline`]; the grammar uses these to know
 //!   when a directive ends.
 //!
@@ -186,8 +187,13 @@ impl<'a> Lexer<'a> {
                 b' ' | b'\t' | b'\r' => self.pos += 1,
                 b'\n' => self.emit(TokenKind::Newline, 1),
                 b'\\' if self.peek(1) == Some(b'\n') => {
-                    // Line continuation: drop the backslash AND the newline.
+                    // Line continuation (LF): drop the backslash AND the newline.
                     self.pos += 2;
+                }
+                b'\\' if self.peek(1) == Some(b'\r') && self.peek(2) == Some(b'\n') => {
+                    // Line continuation (CRLF): drop the backslash, CR, AND the LF,
+                    // so Windows-authored recipes join lines just like LF ones.
+                    self.pos += 3;
                 }
                 b'#' => self.skip_comment(),
                 b'"' | b'\'' => self.lex_string(c),
@@ -298,13 +304,34 @@ impl<'a> Lexer<'a> {
     fn lex_number(&mut self) {
         let start = self.pos;
         let mut n: u64 = 0;
+        let mut overflowed = false;
         while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_digit() {
-            n = n
-                .saturating_mul(10)
-                .saturating_add(u64::from(self.bytes[self.pos] - b'0'));
+            let digit = u64::from(self.bytes[self.pos] - b'0');
+            match n.checked_mul(10).and_then(|m| m.checked_add(digit)) {
+                Some(next) => n = next,
+                None => {
+                    // Literal is wider than u64; clamp to u64::MAX but keep
+                    // consuming the digit run so the span and lexer position
+                    // stay correct, then report it once below.
+                    overflowed = true;
+                    n = u64::MAX;
+                }
+            }
             self.pos += 1;
         }
         let span = Span::new(start, self.pos);
+        if overflowed {
+            self.errors.push(
+                Diagnostic::error(
+                    "integer literal too large",
+                    Annotation::new(span, "does not fit in a 64-bit unsigned integer"),
+                )
+                .with_hint(format!(
+                    "the maximum supported value is {}; the literal was clamped to it",
+                    u64::MAX
+                )),
+            );
+        }
         self.tokens.push(Token {
             kind: TokenKind::Number(n),
             span,
@@ -521,6 +548,34 @@ mod tests {
         assert_eq!(
             newlines, 1,
             "line continuation should collapse to 1 newline"
+        );
+    }
+
+    #[test]
+    fn crlf_line_continuation_joins_lines() {
+        // A Windows-authored recipe ends continued lines with `\\\r\n`. `kinds`
+        // asserts there are zero lex errors, so this fails outright if the lone
+        // backslash falls through to the `unexpected character` catch-all.
+        let ks = kinds("RUN apt-get update && \\\r\n    apt-get install -y nginx\r\n");
+        let newlines = ks
+            .iter()
+            .filter(|k| matches!(k, TokenKind::Newline))
+            .count();
+        assert_eq!(
+            newlines, 1,
+            "CRLF line continuation should collapse to 1 newline"
+        );
+    }
+
+    #[test]
+    fn oversized_numeric_literal_is_an_error() {
+        // A digit run wider than u64 clamps to u64::MAX but must report a
+        // diagnostic rather than silently changing the author's value.
+        let (tokens, errors) = tokenize("EXPOSE 99999999999999999999999\n");
+        assert_eq!(errors.len(), 1, "expected exactly one overflow error");
+        assert!(
+            tokens.iter().any(|t| t.kind == TokenKind::Number(u64::MAX)),
+            "the literal should still be emitted, clamped to u64::MAX"
         );
     }
 
