@@ -7,11 +7,14 @@ docs_dir: docs
 nav:
   - Overview: index.md
   - Quickstart: quickstart.md
+  - Prerequisites: prerequisites.md
   - Compatibility: compatibility.md
   - Specification: specification.md
   - Examples: examples.md
   - CLI Reference: cli.md
   - Architecture: architecture.md
+  - Troubleshooting: troubleshooting.md
+  - Known limitations: known-limitations.md
 
 theme:
   name: material

@@ -8,16 +8,15 @@ A Dockerfile-inspired DSL that uses OCI image mechanics — layered, content-add
 
 📖 **Docs & specification**: <https://umf.imagilux.org/>
 
-**Status** — spec **v0.4.0** (draft) · reference implementation **v2.6.0**. The container target is feature-complete (build + run + registry + OCI archives, all in-process). A bootable build (`FROM` a kernel artifact) emits a plain OCI image that `umf compile` / `umf run` then projects to a VM or bare-metal disk — classic boot or UKI, init-system or single-binary appliance; real-kernel boot validation is the remaining gap. The spec and the binary version independently and ship from the same git history.
+**Status** — spec **v0.5.0** (draft) · reference implementation **v2.7.0**. The container target is feature-complete (build + run + registry + OCI archives, all in-process). A bootable build (`FROM` a kernel artifact) emits a plain OCI image that `umf compile` / `umf run` then projects to a VM or bare-metal disk: classic boot or UKI, init-system or single-binary appliance; real-kernel boot validation is in progress ([#271](https://github.com/imagilux/umf/issues/271)). The spec and the binary version independently and ship from the same git history. See [Known limitations](docs/known-limitations.md) for the not-yet-supported paths.
 
 This repository holds both the **specification** (MkDocs site under `docs/`) and the **reference implementation** (Rust workspace — `umf` CLI in `src/`, libraries in `crates/`).
 
 ## What it does
 
 ```dockerfile
-# hello.umf — FROM scratch, no boot chain ⇒ container target
-FROM scratch
-ROOTFS alpine:3.21
+# hello.umf: FROM a base image (not a kernel) ⇒ container target
+FROM alpine:3.21
 RUN apk add --no-cache nginx
 ENTRYPOINT ["/usr/sbin/nginx", "-g", "daemon off;"]
 ```

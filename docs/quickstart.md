@@ -1,6 +1,6 @@
 # Quickstart
 
-Zero to a built-and-running artifact. This page is about the `umf` reference implementation (**v2.6.0**); for the DSL it builds, see the [Specification](specification.md).
+Zero to a built-and-running artifact. This page is about the `umf` reference implementation (**v2.7.0**); for the DSL it builds, see the [Specification](specification.md).
 
 ## Install
 
@@ -27,6 +27,7 @@ Detected runtimes on this host:
   qemu-system-x86_64: /usr/bin/qemu-system-x86_64
   /dev/kvm: accessible
   container runtime: linked-in (umf-engine + libcontainer) — always available; powers both `umf build` and `umf run` without any external container CLI
+  seccomp: default profile active (deny-by-default, N syscalls allowed) on RUN steps
 
 Container RUN-step network egress (NAT out through the host):
   nft: /usr/sbin/nft
@@ -34,16 +35,15 @@ Container RUN-step network egress (NAT out through the host):
   FORWARD policy: unknown — re-run as root (`sudo umf doctor`) to inspect the nftables ruleset
 ```
 
-Pass a recipe — or a directory holding a `Containerfile`/`Dockerfile` — to scope the check to one build: `umf doctor .`.
+Pass a recipe — or a directory holding a `Containerfile`/`Dockerfile` — to scope the check to one build: `umf doctor .`. For the full host checklist and fixes when one of these reads MISSING, see [Prerequisites](prerequisites.md) and [Troubleshooting](troubleshooting.md).
 
 ## Build a container
 
-Write a recipe — UMF reuses Dockerfile-familiar syntax. A `FROM` that resolves to a base image (or `scratch`) — not a kernel — makes this a [container target](compatibility.md#container):
+Write a recipe — UMF reuses Dockerfile-familiar syntax. A `FROM` that resolves to a base image (not a kernel) makes this a [container target](compatibility.md#container):
 
 ```dockerfile
 # Containerfile
-FROM scratch
-ADD alpine:3.21 /
+FROM alpine:3.21
 RUN apk add --no-cache nginx
 ADD nginx.conf /etc/nginx/nginx.conf
 EXPOSE 80/tcp
@@ -106,7 +106,10 @@ See [Examples](examples.md) for composing the kernel + rootfs + bootloader artif
 
 ## Next steps
 
+- [Prerequisites](prerequisites.md) — host packages and permissions (qemu, nftables, KVM group, OVMF, libseccomp).
 - [CLI Reference](cli.md) — every command and flag.
 - [Specification](specification.md) — the normative directive reference.
 - [Examples](examples.md) — kernels, curated rootfs, full VM composition, air-gapped operation.
 - [Architecture](architecture.md) — how the reference implementation fits together.
+- [Troubleshooting](troubleshooting.md) — common failures (RUN-step egress, rootless uid maps, missing OVMF).
+- [Known limitations](known-limitations.md) — the not-yet-supported paths.

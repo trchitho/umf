@@ -452,6 +452,19 @@ TIMEZONE <timezone>
 - `BOOTLOADER <x>` becomes `LABEL org.imagilux.umf.flavor=<systemd-boot|uki>`. Map the old `none` (UKI) to `uki`; `systemd-boot` / `grub` (classic) keep their names (`grub` is reserved). Omitting the label defaults to `systemd-boot` with a warning.
 - `ROOTFS <ref>` becomes `ADD <ref> /` (a bare `ADD` source, not `--from`).
 
+## Stability & versioning
+
+The UMF DSL is **pre-1.0 and draft**. Until v1.0 the directive surface is not frozen: directives, defaults, and semantics may change between minor versions, and a directive can be **removed** in a minor when the same outcome is better expressed in stock OCI primitives. Removals always ship with a migration note (see *Migrating to 0.5.0* above):
+
+- **0.4.0** dropped `FIRMWARE`. VM-vs-bare-metal stopped being a build choice: one byte-identical UEFI disk boots either way, so the axis no longer needed a directive. Container-vs-bootable became a pure consequence of what `FROM` resolves to.
+- **0.5.0** dropped `BOOTLOADER` and `ROOTFS`. Boot packaging moved to a normal `LABEL org.imagilux.umf.flavor` and the base userland to a bare `ADD <oci-ref> /`, leaving the boot chain with zero custom directives.
+
+The bias is deliberate: prefer reusing an OCI primitive over minting a UMF-specific directive, and remove anything that earns its keep only by habit. A directive survives to 1.0 only if it expresses something OCI cannot.
+
+**What v1.0 gates on.** v1.0 freezes the directive set and its semantics under a stability guarantee (removals would then require a major bump). The gate is: the directive surface has settled across a few real bootable builds, and the reference implementation validates the full bootable path end to end, including real-kernel boot (tracked at [#271](https://github.com/imagilux/umf/issues/271)). The currently not-yet-supported paths are catalogued in [Known limitations](known-limitations.md).
+
+**Why the spec and the binary version independently.** The spec (this document, currently **0.5.0**) and the reference implementation (the `umf` binary, currently **2.7.0**) carry separate version numbers and separate release tags (`spec-vX.Y[.Z]` for the docs, `vX.Y.Z` for the binary). They ship from one git history, so a spec change and the implementation that matches it land in the same commits, but they move at different cadences: the spec changes only when the DSL's normative meaning does, while the binary also advances on bug fixes, performance, audits, and CLI ergonomics that touch no directive. Decoupling the numbers keeps "what the language means" legible without dragging it forward on every implementation patch. A given binary states which spec version it implements; mixing a binary with a newer spec than it was built against is unsupported.
+
 ---
 
 *Spec version 0.5.0 (draft). The reference implementation lives in the same repository as this document; spec changes and the implementation that matches them ship together. Directives, defaults, and semantics are still subject to revision until v1.0.*
