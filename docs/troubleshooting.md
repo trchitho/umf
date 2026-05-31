@@ -92,6 +92,29 @@ Provide credentials by a supported channel instead:
 
 See [Known limitations](known-limitations.md#credsstore-credhelpers-registry-auth).
 
+## A `FROM` / base-image pull fails with "unauthenticated pull rate limit"
+
+```
+error: ... You have reached your unauthenticated pull rate limit.
+https://www.docker.com/increase-rate-limit
+```
+
+Docker Hub throttles **anonymous** pulls by client IP, so a first `umf build`
+whose `FROM` (or `ADD --from`) resolves to a `docker.io` image can hit this on
+an otherwise clean host. It is a registry policy, not a UMF fault: UMF resolved
+the reference correctly and the registry refused the pull. Authenticate the
+pull (a free Docker Hub account lifts the anonymous limit substantially):
+
+```bash
+printf '%s' "$DOCKERHUB_TOKEN" | umf build --username <you> --password-stdin \
+  --tag local/hello:1.0 ./hello.umf
+```
+
+or export `UMF_REGISTRY_USERNAME` / `UMF_REGISTRY_PASSWORD`, or add an inline
+`auth` entry for `https://index.docker.io/v1/` to `~/.docker/config.json`. A
+pull-through mirror, or hosting the base on a registry without anonymous
+throttling, avoids the limit entirely.
+
 ## `umf compile` rejects a non-squashfs rootfs
 
 ```

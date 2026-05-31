@@ -27,7 +27,7 @@ umf run local/hello:1.0                        # linked-in libcontainer runtime
 umf images                                     # inspect the local OCI layout
 ```
 
-Point `FROM` at a kernel artifact (and add a `BOOTLOADER`) and the same tool emits a bootable OCI image, which `umf compile` / `umf run` projects to a VM or bare-metal disk. See the [Quickstart](docs/quickstart.md) and [CLI Reference](docs/cli.md).
+Point `FROM` at a kernel artifact and the same tool emits a bootable OCI image (boot packaging is picked with a `LABEL org.imagilux.umf.flavor`: classic systemd-boot or UKI), which `umf compile` / `umf run` projects to a VM or bare-metal disk. See the [Quickstart](docs/quickstart.md) and [CLI Reference](docs/cli.md).
 
 ## Install
 
