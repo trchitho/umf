@@ -1,0 +1,16 @@
+---
+features:
+  - |
+    **The bootable target is now validated end to end under QEMU/KVM.** A new
+    boot-smoke integration test (gated on ``UMF_BOOT_SMOKE=1``) builds a real
+    bootable image from a minimal Alpine ``linux-virt`` kernel plus a static
+    busybox rootfs, ``umf compile``s it to a GPT/ESP/squashfs UKI disk, boots it
+    under QEMU (KVM when available, software emulation otherwise), and asserts a
+    userspace marker on the serial console. ``scripts/make-boot-fixture.sh``
+    builds the kernel/rootfs fixture reproducibly from a pinned Alpine image via
+    docker, and a ``boot-smoke`` CI workflow runs the whole path on a
+    KVM-capable runner. This closes the project's long-standing "real-kernel
+    boot validation" gap: the pipeline was already sound, it just lacked an
+    automated end-to-end boot. Bare-metal-specific hardware is not separately
+    tested; the projected UEFI disk is byte-identical whether it boots under a
+    VMM or on hardware.

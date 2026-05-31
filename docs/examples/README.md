@@ -47,6 +47,32 @@ ENTRYPOINT systemd
 `umf build` emits a plain `type=bootable` OCI image; `umf compile` / `umf run`
 projects it to a disk and boots it (QEMU/Cloud Hypervisor or bare metal).
 
+## Reproducing the bootable flow locally
+
+The `registry.bitswalk.net/examples/*` tags above are **illustrative**: they show
+the canonical publish-and-compose shape, but they are not guaranteed pullable
+from a public registry, and the `kernel/` recipe needs a multi-hour upstream
+compile. For a reproducible, minimal end-to-end bootable run that needs neither,
+the repository ships a fixture builder:
+
+```bash
+scripts/make-boot-fixture.sh /tmp/umf-boot-fixture   # Alpine linux-virt kernel + static-busybox rootfs
+```
+
+It writes a `kernel/` + `rootfs/` pair (a real `vmlinuz` plus modules and a
+busybox `/sbin/init`). The boot-smoke test ([#271](https://github.com/imagilux/umf/issues/271),
+`tests/boot_smoke.rs`) seeds that pair as OCI artifacts, runs `umf build` into a
+`type=bootable` image, `umf compile`s it to a UKI disk, and boots it under
+QEMU/KVM to a userspace marker:
+
+```bash
+UMF_BOOT_SMOKE=1 UMF_BOOT_FIXTURE=/tmp/umf-boot-fixture cargo test --release --test boot_smoke
+```
+
+This is the minimal, reproducible demo set; the `kernel-build-env` → `kernel` →
+`rootfs` chain above is the production-shaped equivalent (real toolchain, real
+compile).
+
 ## A note on `FROM scratch`
 
 The recipes here use real base images (`debian:bookworm-slim`, `busybox:1.36-musl`)

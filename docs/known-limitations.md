@@ -47,7 +47,7 @@ The bootable (disk) path is single-stage only. A bootable recipe with more than 
 
 ### Real-kernel boot validation
 
-The pipeline emits a `type=bootable` OCI image and `umf compile` projects it to a GPT/ESP/squashfs disk (classic systemd-boot or UKI), but **end-to-end real-kernel boot is still being validated** ([#271](https://github.com/imagilux/umf/issues/271)). Treat the bootable target as in-progress: build and compile work; a fully validated boot is the remaining gap.
+Real-kernel boot is validated end to end under **QEMU/KVM**: a CI boot-smoke test ([#271](https://github.com/imagilux/umf/issues/271)) builds a minimal kernel + busybox image, `umf compile`s it to a GPT/ESP/squashfs UKI disk, and boots it to a userspace marker on the serial console. Bare-metal-specific hardware is not separately tested in CI; the projected UEFI disk is byte-identical whether it boots under a VMM or on hardware, so the QEMU/KVM validation exercises the same boot contract.
 
 ## VM runtime (`umf run`)
 

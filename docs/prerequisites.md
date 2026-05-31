@@ -41,7 +41,7 @@ A **bootable** build (`FROM` a kernel artifact) runs its `RUN` steps in a micro-
 | **KVM** (`/dev/kvm`, group access) | Hardware acceleration. Without it QEMU falls back to TCG (much slower); the build still works. `umf doctor` reports `accessible`, `present, no permission`, or `absent`. | add your user to the `kvm` group: `sudo usermod -aG kvm $USER`, then re-login | same |
 | **OVMF / EDK II firmware** | UMF is UEFI-only; booting a compiled disk needs an OVMF firmware blob. `umf run` auto-discovers it at the usual host paths (`/usr/share/OVMF/OVMF.fd`, `/usr/share/qemu/OVMF.fd`, `/usr/share/edk2/ovmf/OVMF.fd`, `/usr/share/edk2-ovmf/OVMF.fd`, `/usr/share/ovmf/OVMF.fd`), or pass `--firmware PATH`. | `sudo apt-get install -y ovmf` | `sudo dnf install -y edk2-ovmf` |
 
-> **Real-kernel boot validation is in progress** ([#271](https://github.com/imagilux/umf/issues/271)). The bootable pipeline emits and compiles disks today; treat end-to-end boot as not-yet-validated. See [Known limitations](known-limitations.md).
+> **Real-kernel boot is validated under QEMU/KVM** ([#271](https://github.com/imagilux/umf/issues/271)): a CI boot-smoke test builds, compiles, and boots a minimal image to a userspace marker. Bare-metal-specific hardware is not separately tested; the projected UEFI disk is byte-identical either way. See [Known limitations](known-limitations.md).
 
 The **Cloud Hypervisor** backend (`--vmm=ch`) is an alternative to QEMU. It needs an explicit firmware path (`--firmware`) and does not auto-discover OVMF; some `umf run` flags do not apply to it (see [Known limitations](known-limitations.md)).
 
