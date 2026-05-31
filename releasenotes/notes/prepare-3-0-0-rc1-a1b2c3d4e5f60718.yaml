@@ -1,6 +1,6 @@
 ---
 prelude: >
-    UMF 3.0.0-rc.1 is the first release candidate for the 3.0.0 public release.
+    UMF 3.0.0-rc.2 is the first release candidate for the 3.0.0 public release.
     It closes the headline gap that kept the project pre-public: the bootable
     target is now validated end to end. A CI boot-smoke lane builds a minimal
     kernel + rootfs image, ``umf compile``s it to a GPT/ESP/UKI disk, and boots

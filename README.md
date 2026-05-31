@@ -8,7 +8,7 @@ A Dockerfile-inspired DSL that uses OCI image mechanics — layered, content-add
 
 📖 **Docs & specification**: <https://umf.imagilux.org/>
 
-**Status** — spec **v0.5.0** (draft) · reference implementation **v3.0.0-rc.1**. The container target is feature-complete (build + run + registry + OCI archives, all in-process). A bootable build (`FROM` a kernel artifact) emits a plain OCI image that `umf compile` / `umf run` then projects to a VM or bare-metal disk: classic boot or UKI, init-system or single-binary appliance; real-kernel boot is validated end to end under QEMU/KVM ([#271](https://github.com/imagilux/umf/issues/271)). The spec and the binary version independently and ship from the same git history. See [Known limitations](docs/known-limitations.md) for the not-yet-supported paths.
+**Status** — spec **v0.5.0** (draft) · reference implementation **v3.0.0-rc.2**. The container target is feature-complete (build + run + registry + OCI archives, all in-process). A bootable build (`FROM` a kernel artifact) emits a plain OCI image that `umf compile` / `umf run` then projects to a VM or bare-metal disk: classic boot or UKI, init-system or single-binary appliance; real-kernel boot is validated end to end under QEMU/KVM ([#271](https://github.com/imagilux/umf/issues/271)). The spec and the binary version independently and ship from the same git history. See [Known limitations](docs/known-limitations.md) for the not-yet-supported paths.
 
 This repository holds both the **specification** (MkDocs site under `docs/`) and the **reference implementation** (Rust workspace — `umf` CLI in `src/`, libraries in `crates/`).
 

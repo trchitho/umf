@@ -1,6 +1,6 @@
 # Quickstart
 
-Zero to a built-and-running artifact. This page is about the `umf` reference implementation (**v3.0.0-rc.1**); for the DSL it builds, see the [Specification](specification.md).
+Zero to a built-and-running artifact. This page is about the `umf` reference implementation (**v3.0.0-rc.2**); for the DSL it builds, see the [Specification](specification.md).
 
 ## Install
 
@@ -16,7 +16,7 @@ The script detects your OS and CPU, downloads the matching release tarball from 
 
 | Variable | Default | Effect |
 | --- | --- | --- |
-| `UMF_VERSION` | latest release | install a specific tag, e.g. `v3.0.0-rc.1` |
+| `UMF_VERSION` | latest release | install a specific tag, e.g. `v3.0.0-rc.2` |
 | `UMF_LIBC` | auto (`gnu`, or `musl` on Alpine) | force the libc flavor |
 | `UMF_INSTALL_DIR` | `/usr/local/bin` or `~/.local/bin` | install somewhere else |
 
@@ -57,7 +57,7 @@ One system build dependency: the **libseccomp** library and headers. The build e
 The installer does this for you, but you can also verify and place a binary manually. Each release publishes per-target tarballs plus a single `SHA256SUMS`:
 
 ```bash
-VERSION=v3.0.0-rc.1
+VERSION=v3.0.0-rc.2
 TARGET=x86_64-unknown-linux-gnu                                  # or -musl, aarch64-…
 base="https://github.com/imagilux/umf/releases/download/$VERSION"
 curl -fsSLO "$base/umf-${VERSION#v}-$TARGET.tar.gz"

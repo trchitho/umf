@@ -1,6 +1,6 @@
 # CLI Reference
 
-Every `umf` subcommand in the **v3.0.0-rc.1** reference implementation. This documents the tool; for the DSL it builds, see the [Specification](specification.md). `umf <command> --help` is always the authoritative, current flag list.
+Every `umf` subcommand in the **v3.0.0-rc.2** reference implementation. This documents the tool; for the DSL it builds, see the [Specification](specification.md). `umf <command> --help` is always the authoritative, current flag list.
 
 UMF is **daemonless** — no background service. Each invocation does its work in-process and records itself in a process registry (see [`umf ps`](#umf-ps)). The container build/run engine is **linked in** (youki's `libcontainer`); there is no `docker` / `podman` dependency on the host.
 
