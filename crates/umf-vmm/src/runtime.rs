@@ -7,6 +7,32 @@ use async_trait::async_trait;
 use crate::error::VmError;
 use crate::handle::VmHandle;
 
+/// UEFI firmware payload for a disk boot, in one of the two layouts
+/// shipped by host distributions.
+///
+/// Older / self-contained packages ship a single `OVMF.fd` that bundles
+/// the read-only firmware code and the variable store together;
+/// QEMU consumes it with `-bios`. Modern Debian/Fedora/Arch instead ship
+/// a *split* layout (a read-only `OVMF_CODE.fd` plus a writable template
+/// `OVMF_VARS.fd`) that must be wired as two `-drive if=pflash` units
+/// (Cloud Hypervisor takes the code half as its firmware payload). The
+/// caller resolves which shape the host has; the backend renders it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Firmware {
+    /// Single-file OVMF/EDK II blob (`-bios <path>`).
+    Bios(PathBuf),
+    /// Split CODE/VARS pflash layout. `code` is read-only; `vars` is the
+    /// writable variable store (the backend boots from a per-run copy so
+    /// concurrent VMs don't share NVRAM and the host template stays
+    /// pristine).
+    Pflash {
+        /// Read-only firmware code (`OVMF_CODE.fd`).
+        code: PathBuf,
+        /// Writable variable store (`OVMF_VARS.fd`).
+        vars: PathBuf,
+    },
+}
+
 /// What the runtime should boot.
 #[derive(Debug, Clone)]
 pub enum BootSource {
@@ -16,10 +42,11 @@ pub enum BootSource {
     Disk {
         /// Absolute path to the sparse raw disk image.
         path: PathBuf,
-        /// Optional firmware override (OVMF / EDK II). When `None`, the
-        /// backend uses its default UEFI firmware (`-bios` lookup for
-        /// QEMU, `--firmware` for Cloud Hypervisor).
-        firmware: Option<PathBuf>,
+        /// Optional firmware override (OVMF / EDK II), single-file or
+        /// split CODE/VARS pflash. When `None`, the backend uses its
+        /// default UEFI firmware (`-bios` lookup for QEMU, `--firmware`
+        /// for Cloud Hypervisor).
+        firmware: Option<Firmware>,
     },
     /// Direct kernel boot (the per-RUN micro-VM shape used by the build
     /// path's `vm_runner`). Skips firmware + bootloader entirely; the

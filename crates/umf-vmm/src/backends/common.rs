@@ -16,7 +16,7 @@ use std::path::Path;
 
 use crate::error::VmError;
 use crate::handle::VmHandle;
-use crate::runtime::{BootSource, VmInfo, VmSpec, VmStatus};
+use crate::runtime::{BootSource, Firmware, VmInfo, VmSpec, VmStatus};
 
 /// Validate that every path the spec references actually exists and
 /// is a regular file. Surfaces typed [`VmError::InputUnusable`] so the
@@ -25,8 +25,13 @@ pub(crate) fn validate_spec_inputs(spec: &VmSpec) -> Result<(), VmError> {
     match &spec.boot {
         BootSource::Disk { path, firmware } => {
             ensure_readable(path, "disk image")?;
-            if let Some(fw) = firmware {
-                ensure_readable(fw, "firmware")?;
+            match firmware {
+                Some(Firmware::Bios(fw)) => ensure_readable(fw, "firmware")?,
+                Some(Firmware::Pflash { code, vars }) => {
+                    ensure_readable(code, "firmware code (OVMF_CODE)")?;
+                    ensure_readable(vars, "firmware vars (OVMF_VARS)")?;
+                }
+                None => {}
             }
         }
         BootSource::DirectKernel { kernel, initrd, .. } => {

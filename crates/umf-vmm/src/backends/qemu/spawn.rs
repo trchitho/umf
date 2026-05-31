@@ -13,7 +13,9 @@ use tracing::debug;
 
 use crate::error::VmError;
 use crate::handle::VmHandle;
-use crate::runtime::{BootSource, ControlMode, DisplayMode, PortForward, SerialMode, VmSpec};
+use crate::runtime::{
+    BootSource, ControlMode, DisplayMode, Firmware, PortForward, SerialMode, VmSpec,
+};
 
 // `validate_spec_inputs` lives in `crate::backends::common` — shared
 // across the qemu + cloud-hypervisor backends so the fail-fast disk /
@@ -38,8 +40,14 @@ pub async fn spawn_qemu(binary: &str, spec: &VmSpec) -> Result<VmHandle, VmError
         ControlMode::None => (None, None),
     };
 
+    // Split OVMF needs a writable per-run copy of the VARS store; produce
+    // it here (filesystem IO) and hand `build_qemu_args` a spec whose VARS
+    // path points at the copy. The copy lives in `fw_dir`, leaked like the
+    // socket dir so it survives as long as the VM.
+    let (fw_dir, spec) = prepare_firmware(spec)?;
+
     let id = format!("umf-vmm-{}", std::process::id());
-    let args = build_qemu_args(spec, qmp_socket.as_deref(), &id);
+    let args = build_qemu_args(&spec, qmp_socket.as_deref(), &id);
     debug!(?args, "umf-vmm: qemu argv");
 
     let mut cmd = Command::new(binary);
@@ -76,10 +84,14 @@ pub async fn spawn_qemu(binary: &str, spec: &VmSpec) -> Result<VmHandle, VmError
         }
     })?;
 
-    // Leak the tempdir: the QMP socket needs to outlive this function.
-    // The handle owns the cleanup story (today we just let the OS
-    // reclaim on process exit; a future Drop impl could remove it).
+    // Leak the tempdirs: the QMP socket + the writable VARS copy need to
+    // outlive this function. The handle owns the cleanup story (today we
+    // just let the OS reclaim on process exit; a future Drop impl could
+    // remove them).
     if let Some(dir) = sock_dir {
+        let _ = dir.keep();
+    }
+    if let Some(dir) = fw_dir {
         let _ = dir.keep();
     }
 
@@ -88,6 +100,42 @@ pub async fn spawn_qemu(binary: &str, spec: &VmSpec) -> Result<VmHandle, VmError
         control_socket: qmp_socket,
         id,
     })
+}
+
+/// For a split-OVMF boot, copy the host VARS template into a fresh
+/// per-run tempdir and return a spec whose VARS path points at the copy
+/// (plus the tempdir to keep alive). QEMU opens the VARS pflash unit
+/// read-write to persist EFI variables, so booting the host template
+/// directly would mutate a shared, often root-owned file and let
+/// concurrent VMs stomp each other's NVRAM. Every other boot shape is a
+/// no-op: the spec is returned untouched and no tempdir is created.
+fn prepare_firmware(spec: &VmSpec) -> Result<(Option<TempDir>, VmSpec), VmError> {
+    let BootSource::Disk {
+        path,
+        firmware: Some(Firmware::Pflash { code, vars }),
+    } = &spec.boot
+    else {
+        return Ok((None, spec.clone()));
+    };
+
+    let dir = TempDir::new()?;
+    let vars_copy = dir.path().join("OVMF_VARS.fd");
+    std::fs::copy(vars, &vars_copy).map_err(|err| VmError::InputUnusable {
+        path: vars.clone(),
+        reason: format!("copying VARS store to a writable per-run location: {err}"),
+    })?;
+
+    let patched = VmSpec {
+        boot: BootSource::Disk {
+            path: path.clone(),
+            firmware: Some(Firmware::Pflash {
+                code: code.clone(),
+                vars: vars_copy,
+            }),
+        },
+        ..spec.clone()
+    };
+    Ok((Some(dir), patched))
 }
 
 /// Assemble the qemu argv from `spec`.
@@ -103,10 +151,11 @@ pub async fn spawn_qemu(binary: &str, spec: &VmSpec) -> Result<VmHandle, VmError
 ///   serial console + QMP monitor share stdio without a graphical window.
 /// * `-qmp unix:<sock>,server,nowait` whenever [`ControlMode::Channel`]
 ///   was requested.
-/// * Boot source: `-drive file=<disk>,if=virtio,format=raw` (+ `-bios`
-///   for explicit firmware override) for `BootSource::Disk`; or
-///   `-kernel <vmlinuz> -initrd <initrd> -append "<cmdline>"` for
-///   `BootSource::DirectKernel`.
+/// * Boot source: `-drive file=<disk>,if=virtio,format=raw` for
+///   `BootSource::Disk`, plus firmware when supplied (`-bios <fd>` for a
+///   single-file blob, or a read-only CODE + writable VARS `-drive
+///   if=pflash` pair for the split OVMF layout); or `-kernel <vmlinuz>
+///   -initrd <initrd> -append "<cmdline>"` for `BootSource::DirectKernel`.
 /// * `-netdev user,id=net0,hostfwd=tcp::<host>-:<guest>` (one `hostfwd`
 ///   per port forward) + `-device virtio-net-pci,netdev=net0`.
 pub(crate) fn build_qemu_args(spec: &VmSpec, qmp_socket: Option<&Path>, id: &str) -> Vec<String> {
@@ -159,9 +208,28 @@ pub(crate) fn build_qemu_args(spec: &VmSpec, qmp_socket: Option<&Path>, id: &str
         BootSource::Disk { path, firmware } => {
             args.push("-drive".into());
             args.push(format!("file={},if=virtio,format=raw", path.display(),));
-            if let Some(fw) = firmware {
-                args.push("-bios".into());
-                args.push(fw.display().to_string());
+            match firmware {
+                Some(Firmware::Bios(fw)) => {
+                    args.push("-bios".into());
+                    args.push(fw.display().to_string());
+                }
+                Some(Firmware::Pflash { code, vars }) => {
+                    // Split OVMF: read-only CODE plus writable VARS, each its
+                    // own pflash unit. `vars` is the per-run copy the caller
+                    // prepared (see `prepare_firmware`), so the host template
+                    // is never mutated and concurrent VMs don't share NVRAM.
+                    args.push("-drive".into());
+                    args.push(format!(
+                        "if=pflash,format=raw,unit=0,readonly=on,file={}",
+                        code.display(),
+                    ));
+                    args.push("-drive".into());
+                    args.push(format!(
+                        "if=pflash,format=raw,unit=1,file={}",
+                        vars.display(),
+                    ));
+                }
+                None => {}
             }
         }
         BootSource::DirectKernel {
@@ -364,13 +432,115 @@ mod tests {
         let spec = VmSpec {
             boot: BootSource::Disk {
                 path: PathBuf::from("/disk.raw"),
-                firmware: Some(PathBuf::from("/firmware/OVMF.fd")),
+                firmware: Some(Firmware::Bios(PathBuf::from("/firmware/OVMF.fd"))),
             },
             ..base_spec()
         };
         let args = build_qemu_args(&spec, None, "test");
         let bios_idx = args.iter().position(|a| a == "-bios").expect("`-bios`");
         assert_eq!(args[bios_idx + 1], "/firmware/OVMF.fd");
+        // The split-layout pflash drives must not appear for a single-file blob.
+        assert!(!args.iter().any(|a| a.contains("if=pflash")));
+    }
+
+    #[test]
+    fn split_firmware_emits_two_pflash_drives() {
+        let spec = VmSpec {
+            boot: BootSource::Disk {
+                path: PathBuf::from("/disk.raw"),
+                firmware: Some(Firmware::Pflash {
+                    code: PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
+                    vars: PathBuf::from("/run/umf/OVMF_VARS.fd"),
+                }),
+            },
+            ..base_spec()
+        };
+        let args = build_qemu_args(&spec, None, "test");
+        // No `-bios` for the split layout: firmware comes in via pflash.
+        assert!(!args.iter().any(|a| a == "-bios"));
+        let pflash: Vec<&String> = args.iter().filter(|a| a.contains("if=pflash")).collect();
+        assert_eq!(
+            pflash.len(),
+            2,
+            "expected CODE + VARS pflash units: {args:?}"
+        );
+        // CODE is unit 0, read-only.
+        assert!(pflash[0].contains("unit=0"), "{:?}", pflash[0]);
+        assert!(pflash[0].contains("readonly=on"), "{:?}", pflash[0]);
+        assert!(
+            pflash[0].contains("file=/usr/share/OVMF/OVMF_CODE.fd"),
+            "{:?}",
+            pflash[0]
+        );
+        // VARS is unit 1, writable (no readonly flag).
+        assert!(pflash[1].contains("unit=1"), "{:?}", pflash[1]);
+        assert!(!pflash[1].contains("readonly=on"), "{:?}", pflash[1]);
+        assert!(
+            pflash[1].contains("file=/run/umf/OVMF_VARS.fd"),
+            "{:?}",
+            pflash[1]
+        );
+    }
+
+    #[test]
+    fn prepare_firmware_copies_vars_and_repoints_spec() {
+        // A split-OVMF spec gets its VARS path rewritten to a fresh writable
+        // copy; CODE and the disk path are preserved.
+        let src = TempDir::new().expect("src tempdir");
+        let vars_src = src.path().join("OVMF_VARS.fd");
+        std::fs::write(&vars_src, b"nvram-template").expect("write template");
+
+        let spec = VmSpec {
+            boot: BootSource::Disk {
+                path: PathBuf::from("/disk.raw"),
+                firmware: Some(Firmware::Pflash {
+                    code: PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
+                    vars: vars_src.clone(),
+                }),
+            },
+            ..base_spec()
+        };
+        let (dir, patched) = prepare_firmware(&spec).expect("prepare");
+        let dir = dir.expect("split layout must allocate a tempdir");
+        let BootSource::Disk {
+            path,
+            firmware: Some(Firmware::Pflash { code, vars }),
+        } = &patched.boot
+        else {
+            panic!("expected a split-OVMF disk boot, got {:?}", patched.boot);
+        };
+        assert_eq!(path, &PathBuf::from("/disk.raw"));
+        assert_eq!(code, &PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"));
+        // VARS now points inside the per-run tempdir, not at the host template.
+        assert_ne!(vars, &vars_src);
+        assert!(vars.starts_with(dir.path()), "{vars:?}");
+        assert_eq!(
+            std::fs::read(vars).expect("read copy"),
+            b"nvram-template",
+            "the copy must duplicate the template contents",
+        );
+        // The host template is untouched.
+        assert!(vars_src.is_file());
+    }
+
+    #[test]
+    fn prepare_firmware_is_noop_for_single_file_bios() {
+        let spec = VmSpec {
+            boot: BootSource::Disk {
+                path: PathBuf::from("/disk.raw"),
+                firmware: Some(Firmware::Bios(PathBuf::from("/firmware/OVMF.fd"))),
+            },
+            ..base_spec()
+        };
+        let (dir, patched) = prepare_firmware(&spec).expect("prepare");
+        assert!(dir.is_none(), "single-file firmware needs no tempdir");
+        assert!(matches!(
+            patched.boot,
+            BootSource::Disk {
+                firmware: Some(Firmware::Bios(_)),
+                ..
+            }
+        ));
     }
 
     #[test]

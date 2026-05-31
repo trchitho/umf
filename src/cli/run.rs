@@ -8,6 +8,7 @@ use oci_client::Reference;
 use thiserror::Error;
 use tracing::info;
 use umf_oci::registry::ImageLayout;
+use umf_vmm::Firmware;
 
 use crate::cli::util::{self, CredentialError};
 
@@ -117,12 +118,9 @@ pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
     // Explicit raw-disk boot: `--vmm` + `--disk` shortcut. Skips OCI introspect
     // entirely — a raw disk path isn't OCI-cataloged.
     if let (Some(backend), Some(disk)) = (args.vmm, args.disk) {
-        return run_vm(
-            backend,
-            disk.to_path_buf(),
-            args.firmware.map(Path::to_path_buf),
-            &args,
-        );
+        // A `--firmware PATH` override is always a single-file blob (`-bios`).
+        let firmware = args.firmware.map(|p| Firmware::Bios(p.to_path_buf()));
+        return run_vm(backend, disk.to_path_buf(), firmware, &args);
     }
 
     let layout_dir = match args.layout_dir_override {
@@ -216,7 +214,7 @@ pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
 fn run_vm(
     backend: &str,
     disk: PathBuf,
-    firmware: Option<PathBuf>,
+    firmware: Option<Firmware>,
     args: &RunArgs<'_>,
 ) -> Result<i32, CliRunError> {
     use umf_vmm::{
@@ -317,29 +315,87 @@ fn run_bootable(
     }
     println!("Compiled {reference} -> {} ; booting…", block.display());
 
-    // UEFI firmware: the `--firmware` override, else an OVMF blob discovered on
-    // the host. QEMU defaults to SeaBIOS, which can't boot a UEFI/GPT disk.
+    // UEFI firmware: the `--firmware` override (always a single-file blob),
+    // else OVMF discovered on the host (single-file or split CODE/VARS).
+    // QEMU defaults to SeaBIOS, which can't boot a UEFI/GPT disk.
     let firmware = match args.firmware {
-        Some(p) => p.to_path_buf(),
+        Some(p) => Firmware::Bios(p.to_path_buf()),
         None => find_ovmf_firmware().ok_or(CliRunError::NoOvmfFirmware)?,
     };
     let backend = args.vmm.unwrap_or("qemu");
     run_vm(backend, block, Some(firmware), args)
 }
 
-/// Probe the well-known host paths for a single-file OVMF/UEFI firmware blob
-/// usable with QEMU's `-bios`, returning the first that exists. (Split
-/// CODE/VARS pflash layouts aren't wired into the spawn path yet — those hosts
-/// pass `--firmware` explicitly.)
-fn find_ovmf_firmware() -> Option<PathBuf> {
-    const CANDIDATES: &[&str] = &[
-        "/usr/share/OVMF/OVMF.fd",
-        "/usr/share/qemu/OVMF.fd",
-        "/usr/share/edk2/ovmf/OVMF.fd",
-        "/usr/share/edk2-ovmf/OVMF.fd",
-        "/usr/share/ovmf/OVMF.fd",
-    ];
-    CANDIDATES.iter().map(PathBuf::from).find(|p| p.is_file())
+/// Single-file OVMF/EDK II blobs usable with QEMU's `-bios`. Relative to a
+/// filesystem root (`/` in production) so the resolver can be unit-tested
+/// against a fake directory tree.
+const OVMF_SINGLE_CANDIDATES: &[&str] = &[
+    "usr/share/OVMF/OVMF.fd",
+    "usr/share/qemu/OVMF.fd",
+    "usr/share/edk2/ovmf/OVMF.fd",
+    "usr/share/edk2-ovmf/OVMF.fd",
+    "usr/share/ovmf/OVMF.fd",
+];
+
+/// Split CODE/VARS OVMF pairs: the default layout on modern Debian, Fedora,
+/// and Arch, where a read-only `*_CODE*` blob pairs with a writable `*_VARS*`
+/// variable store. Paths are relative to a filesystem root so the resolver is
+/// unit-testable; the first pair whose *both* halves exist wins. Ordered most
+/// to least specific (the `.4m`/sized variants before the bare names).
+const OVMF_SPLIT_CANDIDATES: &[(&str, &str)] = &[
+    // Debian / Ubuntu (`ovmf` package).
+    (
+        "usr/share/OVMF/OVMF_CODE_4M.fd",
+        "usr/share/OVMF/OVMF_VARS_4M.fd",
+    ),
+    ("usr/share/OVMF/OVMF_CODE.fd", "usr/share/OVMF/OVMF_VARS.fd"),
+    // Fedora / RHEL (`edk2-ovmf`).
+    (
+        "usr/share/edk2/ovmf/OVMF_CODE.fd",
+        "usr/share/edk2/ovmf/OVMF_VARS.fd",
+    ),
+    // Arch (`edk2-ovmf`), sized `.4m` variants.
+    (
+        "usr/share/edk2/x64/OVMF_CODE.4m.fd",
+        "usr/share/edk2/x64/OVMF_VARS.4m.fd",
+    ),
+    (
+        "usr/share/edk2/x64/OVMF_CODE.fd",
+        "usr/share/edk2/x64/OVMF_VARS.fd",
+    ),
+    // openSUSE (`qemu-ovmf-x86_64`).
+    (
+        "usr/share/qemu/ovmf-x86_64-code.bin",
+        "usr/share/qemu/ovmf-x86_64-vars.bin",
+    ),
+];
+
+/// Discover host UEFI firmware for QEMU. Prefers a single-file `OVMF.fd`
+/// (`-bios`), then falls back to a split CODE/VARS pflash pair (the default
+/// on modern distros, which previously forced users to pass `--firmware`).
+/// Returns `None` when neither layout is present.
+fn find_ovmf_firmware() -> Option<Firmware> {
+    resolve_ovmf(Path::new("/"))
+}
+
+/// Resolve OVMF under `root` (`/` in production). The split-layout candidates
+/// only match when *both* the CODE and VARS halves exist, so a half-installed
+/// package never yields an unbootable pflash pair.
+fn resolve_ovmf(root: &Path) -> Option<Firmware> {
+    for rel in OVMF_SINGLE_CANDIDATES {
+        let p = root.join(rel);
+        if p.is_file() {
+            return Some(Firmware::Bios(p));
+        }
+    }
+    for (code_rel, vars_rel) in OVMF_SPLIT_CANDIDATES {
+        let code = root.join(code_rel);
+        let vars = root.join(vars_rel);
+        if code.is_file() && vars.is_file() {
+            return Some(Firmware::Pflash { code, vars });
+        }
+    }
+    None
 }
 
 /// Parse `host:guest` or `host:guest/proto` (proto in {tcp, udp},
@@ -419,5 +475,84 @@ fn dispatch_runnable(reference: &str, kind: &umf_core::l0::L0Kind) -> Result<(),
                 kind: kind_str.into(),
             })
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// `touch <root>/<rel>`, creating parent directories.
+    fn touch(root: &Path, rel: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().expect("has parent")).expect("mkdir -p");
+        std::fs::write(&p, b"\0").expect("write fixture");
+    }
+
+    #[test]
+    fn resolve_prefers_single_file_bios() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        // Lay down BOTH a single-file blob and a split pair; single-file wins.
+        touch(root, "usr/share/OVMF/OVMF.fd");
+        touch(root, "usr/share/OVMF/OVMF_CODE.fd");
+        touch(root, "usr/share/OVMF/OVMF_VARS.fd");
+        match resolve_ovmf(root) {
+            Some(Firmware::Bios(p)) => assert_eq!(p, root.join("usr/share/OVMF/OVMF.fd")),
+            other => panic!("expected single-file Bios, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_finds_split_code_vars_when_no_single_file() {
+        // The modern-distro case: only the split layout is present. This is
+        // exactly the host shape that previously failed without `--firmware`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        touch(root, "usr/share/OVMF/OVMF_CODE.fd");
+        touch(root, "usr/share/OVMF/OVMF_VARS.fd");
+        match resolve_ovmf(root) {
+            Some(Firmware::Pflash { code, vars }) => {
+                assert_eq!(code, root.join("usr/share/OVMF/OVMF_CODE.fd"));
+                assert_eq!(vars, root.join("usr/share/OVMF/OVMF_VARS.fd"));
+            }
+            other => panic!("expected split Pflash, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_matches_arch_4m_split_layout() {
+        // Arch ships sized `.4m` variants under usr/share/edk2/x64.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        touch(root, "usr/share/edk2/x64/OVMF_CODE.4m.fd");
+        touch(root, "usr/share/edk2/x64/OVMF_VARS.4m.fd");
+        match resolve_ovmf(root) {
+            Some(Firmware::Pflash { code, vars }) => {
+                assert_eq!(code, root.join("usr/share/edk2/x64/OVMF_CODE.4m.fd"));
+                assert_eq!(vars, root.join("usr/share/edk2/x64/OVMF_VARS.4m.fd"));
+            }
+            other => panic!("expected Arch .4m split Pflash, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_skips_half_installed_split_pair() {
+        // CODE present but VARS missing: not a usable pflash pair, so the
+        // resolver must not return it (it would yield an unbootable VM).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        touch(root, "usr/share/OVMF/OVMF_CODE.fd");
+        assert!(
+            resolve_ovmf(root).is_none(),
+            "a lone CODE half must not resolve",
+        );
+    }
+
+    #[test]
+    fn resolve_returns_none_on_empty_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(resolve_ovmf(dir.path()).is_none());
     }
 }

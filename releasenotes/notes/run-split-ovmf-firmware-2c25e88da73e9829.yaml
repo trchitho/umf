@@ -1,0 +1,12 @@
+---
+fixes:
+  - |
+    ``umf run`` now discovers split OVMF firmware (a read-only ``OVMF_CODE``
+    blob paired with a writable ``OVMF_VARS`` variable store), the default
+    layout on modern Debian, Fedora, Ubuntu, Arch, and openSUSE. Previously
+    only a single-file ``OVMF.fd`` (wired via QEMU ``-bios``) was probed, so
+    booting a bootable image on those hosts failed unless ``--firmware`` was
+    passed explicitly. The split layout is wired as two ``-drive if=pflash``
+    units (read-only CODE plus a per-run writable copy of VARS, so the host
+    template is never mutated and concurrent VMs do not share NVRAM); the
+    single-file ``-bios`` path remains the first choice when present.

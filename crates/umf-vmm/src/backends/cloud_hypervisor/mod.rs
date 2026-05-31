@@ -23,7 +23,7 @@ use tracing::{debug, info, warn};
 
 use crate::error::VmError;
 use crate::handle::VmHandle;
-use crate::runtime::{BootSource, VmInfo, VmRuntime, VmSpec, VmStatus};
+use crate::runtime::{BootSource, Firmware, VmInfo, VmRuntime, VmSpec, VmStatus};
 
 /// Cloud Hypervisor impl of [`VmRuntime`].
 ///
@@ -128,8 +128,16 @@ fn build_vm_config(spec: &VmSpec) -> Result<VmConfig, VmError> {
                     None,
                 )
             })?;
+            // Cloud Hypervisor takes a single firmware payload. A single-file
+            // blob maps directly; for a split CODE/VARS layout we hand it the
+            // CODE half (its `CLOUDHV.fd` / OVMF builds carry the variable
+            // store internally, so there is no separate VARS pflash to wire).
+            let fw_path = match firmware {
+                Firmware::Bios(p) => p,
+                Firmware::Pflash { code, .. } => code,
+            };
             let mut p = PayloadConfig::new();
-            p.firmware = Some(firmware.to_string_lossy().into_owned());
+            p.firmware = Some(fw_path.to_string_lossy().into_owned());
             p
         }
         BootSource::DirectKernel {
@@ -366,7 +374,9 @@ mod tests {
         let spec = VmSpec {
             boot: BootSource::Disk {
                 path: PathBuf::from("/tmp/disk.img"),
-                firmware: Some(PathBuf::from("/usr/share/edk2/x64/CLOUDHV.fd")),
+                firmware: Some(Firmware::Bios(PathBuf::from(
+                    "/usr/share/edk2/x64/CLOUDHV.fd",
+                ))),
             },
             ..VmSpec::from_disk(PathBuf::from("/unused"))
         };
@@ -378,11 +388,32 @@ mod tests {
     }
 
     #[test]
+    fn build_vm_config_split_firmware_uses_code_half() {
+        // Cloud Hypervisor has no separate VARS pflash; the split layout
+        // collapses to its CODE path as the single firmware payload.
+        let spec = VmSpec {
+            boot: BootSource::Disk {
+                path: PathBuf::from("/tmp/disk.img"),
+                firmware: Some(Firmware::Pflash {
+                    code: PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
+                    vars: PathBuf::from("/usr/share/OVMF/OVMF_VARS.fd"),
+                }),
+            },
+            ..VmSpec::from_disk(PathBuf::from("/unused"))
+        };
+        let cfg = build_vm_config(&spec).expect("should build");
+        assert_eq!(
+            cfg.payload.firmware.as_deref(),
+            Some("/usr/share/OVMF/OVMF_CODE.fd"),
+        );
+    }
+
+    #[test]
     fn build_vm_config_propagates_cpus_and_memory() {
         let spec = VmSpec {
             boot: BootSource::Disk {
                 path: PathBuf::from("/disk"),
-                firmware: Some(PathBuf::from("/fw")),
+                firmware: Some(Firmware::Bios(PathBuf::from("/fw"))),
             },
             memory_mib: 2048,
             cpus: 4,
@@ -400,7 +431,7 @@ mod tests {
         let spec = VmSpec {
             boot: BootSource::Disk {
                 path: PathBuf::from("/disk"),
-                firmware: Some(PathBuf::from("/fw")),
+                firmware: Some(Firmware::Bios(PathBuf::from("/fw"))),
             },
             port_forwards: vec![crate::runtime::PortForward {
                 host_port: 8080,
