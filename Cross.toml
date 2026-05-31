@@ -15,14 +15,16 @@
 #
 # What the pre-build does
 # -----------------------
-# Each musl target's `pre-build` runs as `RUN ./pre-build $CROSS_TARGET` inside
-# the (Ubuntu-based) cross image, with `$CROSS_TARGET` set to the target triple
-# (e.g. `x86_64-unknown-linux-musl`). It:
+# Each musl target's `pre-build` runs as a Docker `RUN` inside the (Ubuntu-based)
+# cross image. It:
 #   1. installs `gperf` (libseccomp's build needs it; the image lacks it),
-#   2. derives the musl toolchain host triple `<arch>-linux-musl` from
-#      `$CROSS_TARGET` (the cross images name their compiler
-#      `<arch>-linux-musl-gcc` and root its sysroot at
-#      `/usr/local/<arch>-linux-musl`),
+#   2. uses the musl toolchain host triple `<arch>-linux-musl` (hardcoded per
+#      target below: `x86_64-linux-musl` / `aarch64-linux-musl`). The cross
+#      images name their compiler `<arch>-linux-musl-gcc` and root its sysroot
+#      at `/usr/local/<arch>-linux-musl`. It is hardcoded rather than derived
+#      from `$CROSS_TARGET` because cross does not reliably export that variable
+#      into the pre-build shell, and reading it under `set -u` aborted the
+#      build right after the gperf install.
 #   3. builds libseccomp 2.6.0 from source against that musl compiler as a
 #      *static* archive and installs it at a fixed, arch-independent prefix
 #      (`/usr/local`, libdir `/usr/local/lib`) so a single `LIBSECCOMP_LIB_PATH`
@@ -56,17 +58,16 @@ passthrough = [
 
 # NOTE: each `pre-build` list entry is emitted as its own Docker `RUN`
 # instruction, so shell variables and the working directory do NOT carry across
-# entries (only `$CROSS_TARGET`, which cross passes as a build ARG on every
-# RUN, survives). The whole recipe therefore lives in ONE entry / one shell.
-# The two musl targets share an identical script: it only branches on
-# `$CROSS_TARGET`, from which it derives `<arch>-linux-musl`.
+# entries. The whole recipe therefore lives in ONE entry / one shell. The two
+# musl targets run near-identical scripts differing only in the hardcoded
+# `<arch>-linux-musl` host triple.
 
 [target.x86_64-unknown-linux-musl]
 pre-build = [
-    "set -eux; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install --assume-yes --no-install-recommends gperf; arch=\"${CROSS_TARGET%%-*}\"; muslhost=\"${arch}-linux-musl\"; ver=2.6.0; cd /tmp; curl -fsSL \"https://github.com/seccomp/libseccomp/releases/download/v${ver}/libseccomp-${ver}.tar.gz\" | tar xz; cd \"libseccomp-${ver}\"; ./configure --host=\"${muslhost}\" --prefix=/usr/local --libdir=/usr/local/lib --enable-static --disable-shared --disable-python CC=\"${muslhost}-gcc\"; make -j\"$(nproc)\"; make install",
+    "set -eux; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install --assume-yes --no-install-recommends gperf; muslhost=\"x86_64-linux-musl\"; ver=2.6.0; cd /tmp; curl -fsSL \"https://github.com/seccomp/libseccomp/releases/download/v${ver}/libseccomp-${ver}.tar.gz\" | tar xz; cd \"libseccomp-${ver}\"; ./configure --host=\"${muslhost}\" --prefix=/usr/local --libdir=/usr/local/lib --enable-static --disable-shared --disable-python CC=\"${muslhost}-gcc\"; make -j\"$(nproc)\"; make install",
 ]
 
 [target.aarch64-unknown-linux-musl]
 pre-build = [
-    "set -eux; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install --assume-yes --no-install-recommends gperf; arch=\"${CROSS_TARGET%%-*}\"; muslhost=\"${arch}-linux-musl\"; ver=2.6.0; cd /tmp; curl -fsSL \"https://github.com/seccomp/libseccomp/releases/download/v${ver}/libseccomp-${ver}.tar.gz\" | tar xz; cd \"libseccomp-${ver}\"; ./configure --host=\"${muslhost}\" --prefix=/usr/local --libdir=/usr/local/lib --enable-static --disable-shared --disable-python CC=\"${muslhost}-gcc\"; make -j\"$(nproc)\"; make install",
+    "set -eux; export DEBIAN_FRONTEND=noninteractive; apt-get update; apt-get install --assume-yes --no-install-recommends gperf; muslhost=\"aarch64-linux-musl\"; ver=2.6.0; cd /tmp; curl -fsSL \"https://github.com/seccomp/libseccomp/releases/download/v${ver}/libseccomp-${ver}.tar.gz\" | tar xz; cd \"libseccomp-${ver}\"; ./configure --host=\"${muslhost}\" --prefix=/usr/local --libdir=/usr/local/lib --enable-static --disable-shared --disable-python CC=\"${muslhost}-gcc\"; make -j\"$(nproc)\"; make install",
 ]
