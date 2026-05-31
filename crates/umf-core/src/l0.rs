@@ -68,8 +68,9 @@ pub enum L0Kind {
 ///
 /// Each variant corresponds to a downstream consumer:
 /// - [`Self::Kernel`] is consumed by `FROM` in bootable builds.
-/// - [`Self::Rootfs`] is consumed by the `ROOTFS` directive.
-/// - [`Self::Bootloader`] is consumed by the `BOOTLOADER` directive.
+/// - [`Self::Rootfs`] is consumed via `ADD --from=<ref>` (the base userland).
+/// - [`Self::Bootloader`] is consumed by `umf compile` (a bootloader `.efi` the
+///   projector installs onto the ESP per the flavor label).
 /// - [`Self::Firmware`] is reserved for future use (the builder currently ships
 ///   firmware as part of host runtime requirements, not as an OCI artifact).
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
@@ -79,11 +80,11 @@ pub enum Payload {
     /// container build that writes those binaries and labels itself accordingly.
     /// Used as `FROM` in VM builds.
     Kernel,
-    /// `rootfs` — distro-specific base userland. Consumed by the `ROOTFS`
-    /// directive.
+    /// `rootfs` — distro-specific base userland. Consumed via
+    /// `ADD --from=<ref>` in a bootable build.
     Rootfs,
     /// `bootloader` — bootloader artifact (shim, GRUB, systemd-boot, …).
-    /// Consumed by the `BOOTLOADER` directive.
+    /// Consumed by `umf compile` per the flavor label.
     Bootloader,
     /// `firmware` — UEFI firmware blob (typically OVMF / EDK II). Reserved
     /// for future use.

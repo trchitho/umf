@@ -1,5 +1,4 @@
 FROM alpine:3.21
-ROOTFS alpine:3.21
 ENTRYPOINT none
 RUN apk add --no-cache nginx
 ADD nginx.conf /etc/nginx/nginx.conf

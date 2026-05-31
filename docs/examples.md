@@ -92,15 +92,15 @@ Publish under your org's rootfs namespace:
 umf build --tag registry.example.com/rootfs/myorg-base:1.0 --push .
 ```
 
-Downstream builds reference it as a normal ROOTFS:
+Downstream builds add it as their userland with a bare `ADD`:
 
 ```dockerfile
-ROOTFS myorg-base:1.0
+ADD registry.example.com/rootfs/myorg-base:1.0 /
 ```
 
 ### Building a bootloader
 
-Bootloaders follow the same shape: a UMF build whose output is the bootloader binary + assets, published under your registry. Downstream builds reference it via `BOOTLOADER <name>`. Use this when you need a signed or pinned bootloader (Secure Boot, fleet-locked GRUB config) instead of the upstream-tracking default.
+Bootloaders follow the same shape: a UMF build whose output is the bootloader binary + assets, published under your registry. A downstream bootable build ships it inside its own rootfs (with `ADD <bootloader-ref> ...`), so that `umf compile` reads the bootloader for the classic flavor from inside the image. The classic-flavor bootloader is in-image only (there is no host fallback), so shipping it in the rootfs is how you pin a signed bootloader (Secure Boot, fleet-locked GRUB config) instead of relying on the userland's stock systemd-boot package.
 
 ```dockerfile
 # Containerfile
@@ -117,7 +117,7 @@ LABEL org.imagilux.umf.bootloader.flavor=grub
 LABEL org.imagilux.umf.bootloader.version="2.12"
 ```
 
-This is a container build that writes GRUB binaries and config into its filesystem, then labels itself a bootloader artifact. Downstream bootable builds reference it via `BOOTLOADER <ref>` — the `BOOTLOADER` directive in *those* builds records the bootloader in the boot manifest, and `umf compile` installs the binaries into the L0 boot partition when projecting the disk.
+This is a container build that writes GRUB binaries and config into its filesystem, then labels itself a bootloader artifact. A downstream bootable build pulls those binaries into its own rootfs with `ADD <ref> ...`; `umf compile` then installs the in-image bootloader into the L0 boot partition when projecting the disk. (Note: `org.imagilux.umf.bootloader.flavor` here is an *artifact* label describing this bootloader build. It is a different key from the image-level `org.imagilux.umf.flavor` a bootable build sets to choose classic-vs-UKI packaging.)
 
 The choice of `debian:bookworm` as the base here isn't preferential — it just happens to ship `grub-mkconfig`. The same build `FROM fedora:42` with `RUN dnf install -y grub2 && grub2-mkconfig` would publish an equally-valid GRUB artifact. UMF doesn't favour any distro; the base is just an OCI image the resolver looks up.
 
@@ -127,12 +127,12 @@ The choice of `debian:bookworm` as the base here isn't preferential — it just 
 
 ### Full bootable image from custom components
 
-Once your kernel and rootfs are published, a downstream bootable build composes them by reference. `FROM` and `ROOTFS` resolution both hit the registry — no source rebuild, no upstream pull.
+Once your kernel and rootfs are published, a downstream bootable build composes them by reference. `FROM` and `ADD <oci-ref>` resolution both hit the registry — no source rebuild, no upstream pull.
 
 ```dockerfile
 FROM registry.example.com/kernels/linux:7.0
-BOOTLOADER systemd-boot
-ROOTFS myorg-base:1.0
+ADD registry.example.com/rootfs/myorg-base:1.0 /
+LABEL org.imagilux.umf.flavor=systemd-boot
 ENTRYPOINT systemd
 
 LABEL org.imagilux.umf.author="Gaël THEROND / Imagilux"
@@ -148,7 +148,7 @@ HOSTNAME webserver
 TIMEZONE Europe/Paris
 ```
 
-`FROM` resolving to a kernel artifact is what marks this as a **bootable** build: the boot chain (BOOTLOADER, ROOTFS) is unlocked. `ENTRYPOINT systemd` selects the init system; the builder generates the initramfs implicitly at L3 — no separate INITRD directive. `umf build` emits a plain OCI image (`type=bootable`); `umf compile` / `umf run` projects it to a disk later. This is the payoff of OCI-native distribution: the heavy artifacts (kernel, rootfs) are built once per release and pulled by every downstream build, and the bootable image is itself just another pushable OCI image.
+`FROM` resolving to a kernel artifact is what marks this as a **bootable** build. The userland comes from a bare `ADD <oci-ref>`, and `LABEL org.imagilux.umf.flavor=systemd-boot` selects classic-vs-UKI packaging (these replace the former `ROOTFS` / `BOOTLOADER` directives). `ENTRYPOINT systemd` selects the init system; the builder generates the initramfs implicitly at L3, with no separate INITRD directive. `umf build` emits a plain OCI image (`type=bootable`); `umf compile` / `umf run` projects it to a disk later. This is the payoff of OCI-native distribution: the heavy artifacts (kernel, rootfs) are built once per release and pulled by every downstream build, and the bootable image is itself just another pushable OCI image.
 
 ---
 
@@ -158,20 +158,19 @@ The same component artifacts compose into different targets by varying the boot 
 
 ### Appliance — single binary as PID 1 (UKI)
 
-A binary-path ENTRYPOINT runs the executable directly as PID 1 via the kernel's `init=` — no init system, no initramfs. `BOOTLOADER none` makes it a UKI: UMF wraps the kernel + command line in a `systemd-stub` `.efi` the firmware boots directly (assembled at compile time). `FROM` still references the kernel artifact; the same image boots as a VM (`umf run`, OVMF auto-supplied) or on bare metal (write the compiled disk to hardware).
+A binary-path ENTRYPOINT runs the executable directly as PID 1 via the kernel's `init=`, with no init system and no initramfs. `LABEL org.imagilux.umf.flavor=uki` makes it a UKI: UMF wraps the kernel + command line in a `systemd-stub` `.efi` the firmware boots directly (assembled at compile time). `FROM` still references the kernel artifact; the same image boots as a VM (`umf run`, OVMF auto-supplied) or on bare metal (write the compiled disk to hardware). No `ADD --from` userland is needed here, the appliance binary is the only payload.
 
 ```dockerfile
 FROM registry.example.com/kernels/linux:7.0
-BOOTLOADER none        # UKI — no separate bootloader
-ROOTFS none
-ENTRYPOINT /myapp      # runs as PID 1 via init=/myapp
+LABEL org.imagilux.umf.flavor=uki   # Unified Kernel Image, no separate bootloader
+ENTRYPOINT /myapp                   # runs as PID 1 via init=/myapp
 
 ADD myapp /myapp
 ```
 
 ### Container (degenerate case)
 
-Drop the boot chain entirely — `FROM` a base image, no BOOTLOADER. The result is an ordinary OCI container image; either supply an explicit ENTRYPOINT path or set `ENTRYPOINT none` to let the runtime provide PID 1.
+Drop the boot chain entirely: `FROM` a base image (not a kernel), no flavor label. The result is an ordinary OCI container image; either supply an explicit ENTRYPOINT path or set `ENTRYPOINT none` to let the runtime provide PID 1.
 
 ```dockerfile
 FROM alpine:3.21
@@ -186,7 +185,7 @@ EXPOSE 80/tcp
 
 ## Air-gapped operation
 
-UMF builds resolve every `FROM`, `ROOTFS`, and `BOOTLOADER` reference through a uniform `registry → local cache → source build` chain. When the local cache is populated, no remote registry is contacted — which is the principle behind the [sovereignty-first pillar](index.md): an air-gapped node, given a pre-populated layout, can build new images from cached components alone.
+UMF builds resolve every `FROM` and `ADD <oci-ref>` reference through a uniform `registry → local cache → source build` chain. When the local cache is populated, no remote registry is contacted — which is the principle behind the [sovereignty-first pillar](index.md): an air-gapped node, given a pre-populated layout, can build new images from cached components alone.
 
 ### Pre-warming a layout from a connected node
 

@@ -1,9 +1,10 @@
 //! Bootable-OS target — assemble a bootable build's staging tree and emit it as
 //! a plain layered OCI image.
 //!
-//! [`build_vm`] resolves the boot chain (FROM kernel, ROOTFS), builds the L1+L2
-//! staging tree (rootfs unpack, kernel install, RUN steps in micro-VMs, runtime
-//! config), generates the initramfs when `ENTRYPOINT` selects an init system,
+//! [`build_vm`] resolves the boot chain (FROM kernel, plus any
+//! `ADD --from=<image>` userland), builds the L1+L2 staging tree (userland
+//! unpack, kernel install, RUN steps in micro-VMs, runtime config), generates
+//! the initramfs when `ENTRYPOINT` selects an init system,
 //! then emits a single-layer OCI image carrying the boot-manifest labels
 //! (`org.imagilux.umf.*`) that fully describe the projection. The image is
 //! `type=bootable`: no disk is produced here — `umf compile` projects one on
@@ -21,17 +22,17 @@ use std::path::{Path, PathBuf};
 
 use oci_client::manifest::ImageIndexEntry;
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 use umf_core::architecture::Architecture;
-use umf_core::ast::{Ast, BootloaderKind, EntrypointInit, FromSource};
+use umf_core::ast::{AddSource, Ast, Directive, EntrypointInit, FromSource};
 use umf_core::l0::L0Kind;
 use umf_core::label;
 
 use crate::initrd::{InitrdError, InitrdReport, generate_initramfs};
 use crate::kernel::{KernelLayout, KernelLayoutError, detect_kernel_layout};
 use crate::resolver::{
-    BootloaderResolveError, FromKernelProvenance, FromKernelResolveError, RootfsProvenance,
-    RootfsResolveError, resolve_from_kernel, resolve_rootfs,
+    AddProvenance, AddResolveError, FromKernelProvenance, FromKernelResolveError, resolve_add,
+    resolve_from_kernel,
 };
 use crate::runtime_config::{RuntimeConfigError, RuntimeConfigReport, apply_runtime_config};
 use crate::vm_runner::RunStepResult;
@@ -43,9 +44,7 @@ mod run;
 mod validate;
 
 use run::run_all_run_directives;
-use validate::{
-    check_unwired_directives, pick_bootloader, pick_entrypoint, pick_rootfs, validate_ast_for_vm,
-};
+use validate::{check_unwired_directives, pick_entrypoint, pick_flavor, validate_ast_for_vm};
 
 // ── Constants ───────────────────────────────────────────────────────────────
 
@@ -80,11 +79,6 @@ pub enum DiskBuildError {
     )]
     VmRequiresKernelFromRef,
 
-    /// BOOTLOADER kind isn't implemented in this release. `systemd-boot` and
-    /// `none` ship; `grub` lands later.
-    #[error("BOOTLOADER {0} is not implemented in this release")]
-    UnsupportedBootloader(&'static str),
-
     /// A directive that isn't yet wired into the bootable target was
     /// encountered. ADD / SHELL / USER / WORKDIR are deferred to follow-ups;
     /// this error makes the situation visible rather than silently dropping
@@ -97,14 +91,9 @@ pub enum DiskBuildError {
         hint: &'static str,
     },
 
-    /// Bootloader resolution failed (registry, cache, and host fallbacks all
-    /// missed).
-    #[error("bootloader resolution: {0}")]
-    Resolve(#[from] BootloaderResolveError),
-
-    /// Rootfs resolution failed (registry and cache both missed).
-    #[error("rootfs resolution: {0}")]
-    RootfsResolve(#[from] RootfsResolveError),
+    /// `ADD --from=<image>` resolution failed (registry and cache both missed).
+    #[error("ADD --from resolution: {0}")]
+    AddResolve(#[from] AddResolveError),
 
     /// FROM-kernel resolution failed (registry and cache both missed, or the
     /// resolved artifact wasn't labelled as a kernel).
@@ -173,12 +162,13 @@ pub enum DiskBuildError {
 /// Disk geometry is no longer here — a disk is a `umf compile` projection.
 #[derive(Debug, Clone)]
 pub struct DiskBuildOptions {
-    /// Explicit path to a rootfs tarball (gzipped or plain) on the host.
-    /// Short-circuits the ROOTFS resolver chain — primarily a test seam.
+    /// Explicit path to a userland tarball (gzipped or plain) on the host.
+    /// Short-circuits the `ADD --from=<image>` resolver chain for the first
+    /// such directive — primarily a test seam.
     pub rootfs_path_override: Option<PathBuf>,
-    /// Registry reference to try when resolving the rootfs, e.g.
-    /// `"registry.example.com/library/alpine:3.21.0"`. `None` skips
-    /// the registry step of the chain (cache still runs).
+    /// Registry reference to try when resolving the `ADD --from=<image>`
+    /// userland, e.g. `"registry.example.com/library/alpine:3.21.0"`. `None`
+    /// skips the registry step of the chain (cache still runs).
     pub rootfs_registry_ref: Option<String>,
     /// Explicit path to a kernel tarball (gzipped or plain). The tarball
     /// is expected to expose `boot/vmlinuz-<release>` and
@@ -235,13 +225,13 @@ pub struct BootableBuildOutput {
     /// The emitted image's `index.json` entry (digest + ref-name annotation) —
     /// immediately consumable by `push` or external tooling.
     pub image: ImageIndexEntry,
-    /// Selected bootloader kind (echo of the BOOTLOADER directive, or the
-    /// directive's default when absent) — recorded in the boot manifest; the
-    /// projector resolves and installs the binary at compile time.
-    pub bootloader: BootloaderKind,
-    /// Where the rootfs tarball came from (`None` when ROOTFS was absent
-    /// or `ROOTFS none`).
-    pub rootfs_source: Option<RootfsProvenance>,
+    /// Boot-packaging flavor recorded in the boot manifest (`systemd-boot` /
+    /// `uki`), from the `LABEL org.imagilux.umf.flavor` or the default. The
+    /// projector reads it back to install the bootloader (or assemble a UKI).
+    pub flavor: String,
+    /// Where each `ADD --from=<image>` userland came from, in directive order
+    /// (empty when the build adds no external image).
+    pub add_sources: Vec<AddProvenance>,
     /// Where the FROM kernel artifact came from. Always present on a
     /// successful bootable build — the kernel is mandatory.
     pub kernel_source: FromKernelProvenance,
@@ -342,12 +332,19 @@ pub async fn build_vm(
     options: &DiskBuildOptions,
 ) -> Result<BootableBuildOutput, DiskBuildError> {
     let stage = validate_ast_for_vm(ast)?;
-    let bootloader = pick_bootloader(stage);
-    let rootfs_directive = pick_rootfs(stage);
+    let (flavor, flavor_defaulted) = pick_flavor(stage);
+    let flavor = flavor.to_string();
     let entrypoint_init = pick_entrypoint(stage)
         .cloned()
         .unwrap_or(EntrypointInit::Systemd);
     check_unwired_directives(stage)?;
+    if flavor_defaulted {
+        warn!(
+            reference = %tag,
+            "no `LABEL org.imagilux.umf.flavor` set; defaulting to `systemd-boot` (classic). \
+             Set it to `systemd-boot` or `uki` to be explicit."
+        );
+    }
 
     // FROM is the kernel artifact for bootable builds; `validate_ast_for_vm`
     // has already rejected the `FROM scratch` case.
@@ -359,13 +356,14 @@ pub async fn build_vm(
     info!(
         reference = %tag,
         from_kernel = %from_kernel_ref,
-        bootloader = ?bootloader,
+        flavor = %flavor,
         "building bootable-OS image",
     );
 
-    // The BOOTLOADER kind is recorded in the boot manifest (below); resolving
-    // and installing the bootloader binary onto the ESP is the projector's job
-    // (`umf compile`), not the builder's — `build` stays pure-OCI.
+    // The flavor is recorded in the boot manifest (below); resolving and
+    // installing the bootloader onto the ESP (or assembling a UKI) is the
+    // projector's job (`umf compile`), not the builder's — `build` stays
+    // pure-OCI.
 
     // Resolve FROM as a kernel artifact (label-checked at introspection time).
     let from_kernel = resolve_from_kernel(
@@ -379,26 +377,37 @@ pub async fn build_vm(
     let kernel_source = from_kernel.provenance.clone();
 
     // Build the union L1 + L2 staging:
-    //   1. ROOTFS layers (L1, optional — `ROOTFS none` skips this).
+    //   1. `ADD --from=<image>` userland layers (L1, optional), in directive
+    //      order — the rootfs(es). A build with no such directive (e.g. an
+    //      appliance) skips this.
     //   2. FROM kernel layers (L2, mandatory — vmlinuz + modules).
     let mut staging = BuildStaging::new()?;
-    let rootfs_source = if let Some(reference) = rootfs_directive {
-        let art = resolve_rootfs(
-            reference,
+    let mut add_sources = Vec::new();
+    // The test-seam override (no CLI flag) applies to the first `ADD <oci-ref>`.
+    let mut override_path = options.rootfs_path_override.as_deref();
+    for directive in &stage.directives {
+        let Directive::Add(add) = directive else {
+            continue;
+        };
+        // The userland is laid down by `ADD <oci-ref> /` (the rootfs). Resolve
+        // the image through the registry → cache chain and unpack its layers.
+        let AddSource::Oci(image_ref) = &add.source else {
+            continue;
+        };
+        let art = resolve_add(
+            image_ref.value.as_str(),
             options.architecture,
             registry,
             layout,
-            options.rootfs_path_override.as_deref(),
+            override_path.take(),
             options.rootfs_registry_ref.as_deref(),
         )
         .await?;
         for layer in &art.layers {
             staging.unpack_tarball(layer)?;
         }
-        Some(art.provenance.clone())
-    } else {
-        None
-    };
+        add_sources.push(art.provenance.clone());
+    }
     for layer in &from_kernel.layers {
         staging.unpack_tarball(layer)?;
     }
@@ -464,7 +473,7 @@ pub async fn build_vm(
         );
     }
     labels.insert(label::ROOTFS_FS.to_string(), "squashfs".to_string());
-    labels.insert(label::BOOTLOADER.to_string(), bootloader_label(&bootloader));
+    labels.insert(label::FLAVOR.to_string(), flavor.clone());
 
     // Emit the bootable-OS image: the whole staging tree (rootfs + embedded
     // kernel + initramfs) as one layer, carrying the boot manifest. `type=
@@ -490,8 +499,8 @@ pub async fn build_vm(
 
     Ok(BootableBuildOutput {
         image,
-        bootloader,
-        rootfs_source,
+        flavor,
+        add_sources,
         kernel_source,
         kernel_layout,
         initrd_report,
@@ -518,17 +527,6 @@ fn entrypoint_label(init: &EntrypointInit) -> String {
         EntrypointInit::OpenRc => "openrc",
         EntrypointInit::Path(_) | EntrypointInit::Exec(_) => "appliance",
         EntrypointInit::None => "none",
-    }
-    .to_string()
-}
-
-/// Boot-manifest `bootloader` value: the kind the projector installs onto the
-/// ESP (`systemd-boot`, `grub`, or `none` for a direct UKI boot).
-fn bootloader_label(kind: &BootloaderKind) -> String {
-    match kind {
-        BootloaderKind::SystemdBoot => "systemd-boot",
-        BootloaderKind::Grub => "grub",
-        BootloaderKind::None => "none",
     }
     .to_string()
 }
@@ -644,8 +642,7 @@ mod tests {
 
     /// Source used by the "minimal" tests below. ENTRYPOINT is a binary path
     /// (appliance), so initramfs generation is skipped (no rootfs to feed it).
-    const VM_SOURCE: &str =
-        "FROM imagilux/kernel-linux:7.0\nBOOTLOADER systemd-boot\nENTRYPOINT /myapp\n";
+    const VM_SOURCE: &str = "FROM imagilux/kernel-linux:7.0\nLABEL org.imagilux.umf.flavor=systemd-boot\nENTRYPOINT /myapp\n";
 
     #[tokio::test]
     async fn rejects_unwired_directive() {
@@ -712,7 +709,7 @@ mod tests {
             Some("/boot/vmlinuz-7.0")
         );
         assert_eq!(
-            profile.labels.get(label::BOOTLOADER).map(String::as_str),
+            profile.labels.get(label::FLAVOR).map(String::as_str),
             Some("systemd-boot")
         );
 
@@ -731,8 +728,8 @@ mod tests {
         let release = "7.0";
         let ast = parse(
             "FROM imagilux/kernel-linux:7.0\n\
-             BOOTLOADER systemd-boot\n\
-             ROOTFS alpine:3.21.0\n\
+             LABEL org.imagilux.umf.flavor=systemd-boot\n\
+             ADD alpine:3.21.0 /\n\
              ENTRYPOINT systemd\n",
         )
         .expect("parse");
@@ -760,11 +757,11 @@ mod tests {
         .await
         .expect("build_vm");
 
-        match out.rootfs_source {
-            Some(crate::resolver::RootfsProvenance::Override(p)) => {
-                assert_eq!(p, rootfs_tarball)
+        match out.add_sources.as_slice() {
+            [crate::resolver::AddProvenance::Override(p)] => {
+                assert_eq!(p, &rootfs_tarball)
             }
-            other => panic!("expected RootfsProvenance::Override, got {other:?}"),
+            other => panic!("expected one AddProvenance::Override, got {other:?}"),
         }
         match out.kernel_source {
             crate::resolver::FromKernelProvenance::Override(_) => {}
@@ -772,7 +769,7 @@ mod tests {
         }
         assert_eq!(out.kernel_layout.release, release);
 
-        // ROOTFS (L1) + FROM kernel (L2) unioned into one staging tree — the
+        // ADD --from userland (L1) + FROM kernel (L2) unioned into one staging tree — the
         // single layer the bootable image ships.
         let kept = out.staging_path.expect("staging persisted");
         assert!(kept.join("etc/os-release").is_file());
@@ -792,8 +789,8 @@ mod tests {
         // /boot and records its path in the boot manifest.
         let ast = parse(
             "FROM imagilux/kernel-linux:7.0\n\
-             BOOTLOADER systemd-boot\n\
-             ROOTFS alpine:3.21.0\n\
+             LABEL org.imagilux.umf.flavor=systemd-boot\n\
+             ADD alpine:3.21.0 /\n\
              ENTRYPOINT systemd\n",
         )
         .expect("parse");

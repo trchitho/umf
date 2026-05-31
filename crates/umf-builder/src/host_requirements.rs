@@ -49,35 +49,25 @@ pub struct RequiredRuntimes {
     pub kvm: bool,
 }
 
-/// Compute the runtime requirements for `ast`.
+/// Compute the runtime requirements for `ast`, given whether the build is
+/// `bootable` (the caller determines this by introspecting the resolved `FROM`
+/// artifact's type label — `FROM` a kernel ⇒ bootable).
 ///
-/// Bootable intent is signalled (best-effort, without `FROM` introspection) by
-/// a `BOOTLOADER` directive — the boot-chain directive the container engine
-/// rejects. Container builds need no host runtime (umf-engine is in-process). A
-/// bootable build with `RUN` directives executes them in a micro-VM, so it
-/// needs QEMU + KVM. The builder confirms bootable-ness by introspecting the
-/// resolved `FROM` label and errors precisely if QEMU is missing at RUN time,
-/// so this preflight is only an early hint.
-pub fn compute_requirements(ast: &Ast) -> RequiredRuntimes {
+/// Container builds need no host runtime (umf-engine is in-process). A bootable
+/// build with `RUN` directives executes them in a micro-VM, so it needs
+/// QEMU + KVM. This is a fast early hint; `build_vm` still errors precisely if
+/// QEMU is missing at RUN time.
+pub fn compute_requirements(ast: &Ast, bootable: bool) -> RequiredRuntimes {
     let mut req = RequiredRuntimes::default();
-    for stage in &ast.stages {
-        if has_bootloader_directive(stage) && has_run_directive(stage) {
-            req.qemu = true;
-            req.kvm = true;
+    if bootable {
+        for stage in &ast.stages {
+            if has_run_directive(stage) {
+                req.qemu = true;
+                req.kvm = true;
+            }
         }
     }
     req
-}
-
-/// A bootable build is signalled — without `FROM` introspection — by a
-/// `BOOTLOADER` directive (the boot-chain directive the container engine
-/// rejects; `ROOTFS` is not a signal, since container recipes use it too).
-/// Best-effort preflight hint only.
-fn has_bootloader_directive(stage: &Stage) -> bool {
-    stage
-        .directives
-        .iter()
-        .any(|d| matches!(d, Directive::Bootloader(_)))
 }
 
 fn has_run_directive(stage: &Stage) -> bool {
@@ -348,16 +338,15 @@ mod tests {
         // umf-engine + libcontainer — there's nothing to detect on
         // the host PATH for it.
         let ast = parse("FROM debian:bookworm\nRUN echo hi\n").expect("parse");
-        let req = compute_requirements(&ast);
+        let req = compute_requirements(&ast, false);
         assert!(!req.qemu);
         assert!(!req.kvm);
     }
 
     #[test]
     fn vm_build_with_no_run_needs_no_runtime() {
-        let ast =
-            parse("FROM imagilux/kernel-linux:7.0\nBOOTLOADER systemd-boot\n").expect("parse");
-        let req = compute_requirements(&ast);
+        let ast = parse("FROM imagilux/kernel-linux:7.0\n").expect("parse");
+        let req = compute_requirements(&ast, true);
         assert!(!req.qemu);
         assert!(!req.kvm);
     }
@@ -366,13 +355,12 @@ mod tests {
     fn vm_build_with_run_needs_qemu_and_kvm() {
         let ast = parse(
             "FROM imagilux/kernel-linux:7.0\n\
-             BOOTLOADER systemd-boot\n\
-             ROOTFS alpine:3.21.0\n\
+             ADD alpine:3.21.0 /\n\
              ENTRYPOINT systemd\n\
              RUN apk add curl\n",
         )
         .expect("parse");
-        let req = compute_requirements(&ast);
+        let req = compute_requirements(&ast, true);
         assert!(req.qemu);
         assert!(req.kvm);
     }
@@ -389,7 +377,7 @@ ADD --from=builder /work/output /usr/local/bin/output
 ",
         )
         .expect("parse");
-        let req = compute_requirements(&ast);
+        let req = compute_requirements(&ast, false);
         assert!(!req.qemu);
         assert!(!req.kvm);
     }

@@ -4,23 +4,25 @@ UMF produces a **container** image or a **bootable** image from a single DSL —
 
 ## Axis 1 — `FROM`: container vs bootable
 
-|              | container               | bootable                        |
-|--------------|-------------------------|---------------------------------|
-| `FROM`       | base image \| `scratch` | kernel artifact (`type=kernel`) |
-| `ROOTFS`     | optional                | optional                        |
-| `BOOTLOADER` | -                       | classic \| `none`               |
-| `ENTRYPOINT` | `<path>` \| `none`      | init \| `<path>`                |
+|                              | container               | bootable                        |
+|------------------------------|-------------------------|---------------------------------|
+| `FROM`                       | base image \| `scratch` | kernel artifact (`type=kernel`) |
+| `ADD <oci-ref> /`            | optional (userland)     | optional (userland)             |
+| `LABEL org.imagilux.umf.flavor` | -                    | `systemd-boot` \| `uki`         |
+| `ENTRYPOINT`                 | `<path>` \| `none`      | init \| `<path>`                |
 
-**Legend:** ✓ applies — `-` not applicable — *italic* fixed condition.
+**Legend:** ✓ applies — `-` not applicable — *italic* fixed condition. The boot chain has no dedicated directives: the userland is a stock `ADD <oci-ref> /` (there is no `ROOTFS` directive) and boot packaging is a stock `LABEL` (there is no `BOOTLOADER` directive).
 
 What `FROM` resolves to *is* the target marker: a `type=kernel` artifact makes the build **bootable** (the kernel is installed at L2 and the result carries a boot manifest); a base image or `scratch` makes it a **container**. There is no `FIRMWARE` directive — firmware is a *boot-environment* fact supplied when the disk is run or deployed (OVMF for a VM, the hardware's own firmware on bare metal), not build content. A bootable disk is byte-identical regardless of where it will boot.
 
-## Axis 2 — `BOOTLOADER`: how the kernel is loaded (bootable only)
+## Axis 2 — `org.imagilux.umf.flavor`: how the kernel is loaded (bootable only)
 
-- `systemd-boot` / `grub` (**classic**) — a bootloader is installed on the ESP and loads the kernel + initramfs via a loader entry.
-- `none` (**UKI**) — no bootloader; the kernel, initramfs, and command line are wrapped in a single `systemd-stub` `.efi` (a Unified Kernel Image) placed at the ESP fallback path, which the firmware boots directly. UMF assembles the UKI at **compile** time.
+Boot packaging is a stock `LABEL` on the image, not a directive:
 
-Classic-vs-UKI is purely this directive's value — *not* a property of the kernel artifact. The same `FROM` kernel works either way.
+- `systemd-boot` (**classic**) — a bootloader is installed on the ESP and loads the kernel + initramfs via a loader entry. `grub` is reserved (not yet implemented by the projector).
+- `uki` (**UKI**) — no bootloader; the kernel, initramfs, and command line are wrapped in a single `systemd-stub` `.efi` (a Unified Kernel Image) placed at the ESP fallback path, which the firmware boots directly. UMF assembles the UKI at **compile** time.
+
+Classic-vs-UKI is purely this label's value, *not* a property of the kernel artifact. The same `FROM` kernel works either way. `umf compile` reads the label: absent defaults to `systemd-boot` with a warning; an unrecognised value is an error.
 
 ## Axis 3 — `ENTRYPOINT`: what runs as PID 1 (bootable only)
 
@@ -35,10 +37,10 @@ The leading `/` (or the exec-array form) disambiguates a binary path from the `s
 The degenerate case: no boot chain. Standard OCI image with a rootfs; the runtime supplies PID 1 (`ENTRYPOINT none`) or runs the image's `ENTRYPOINT`.
 
 ### bootable
-`FROM` is a kernel artifact; `ROOTFS` supplies the userland; `BOOTLOADER` picks classic-vs-UKI; `ENTRYPOINT` picks PID 1. `build` emits an OCI image (`type=bootable`) carrying the embedded kernel + a boot manifest. [`umf compile`](cli.md#umf-compile) projects it to a GPT/ESP disk; the same disk runs **as a VM** (the VMM supplies OVMF — `umf run` does this automatically) or **on bare metal** (written to a physical disk with `dd` / an installer / a cloud provisioner, where the hardware's firmware boots it). VM-vs-bare-metal is purely where the disk boots, not a build-time choice.
+`FROM` is a kernel artifact; `ADD <oci-ref> /` supplies the userland; the `org.imagilux.umf.flavor` label picks classic-vs-UKI; `ENTRYPOINT` picks PID 1. `build` emits an OCI image (`type=bootable`) carrying the embedded kernel + a boot manifest. [`umf compile`](cli.md#umf-compile) projects it to a GPT/ESP disk; the same disk runs **as a VM** (the VMM supplies OVMF — `umf run` does this automatically) or **on bare metal** (written to a physical disk with `dd` / an installer / a cloud provisioner, where the hardware's firmware boots it). VM-vs-bare-metal is purely where the disk boots, not a build-time choice.
 
 ### Component artifacts
-Component artifacts (kernel, kernel-build-env, rootfs, bootloader) are produced by ordinary container builds that write the appropriate payload and label themselves with the right `org.imagilux.umf.type`. They aren't booted directly; downstream builds consume them via `FROM` (kernel, kernel-build-env, base) or a component directive (`ROOTFS`, `BOOTLOADER`). The kernel artifact stays a thin component (`vmlinuz` + modules) — UKI assembly happens in the *consuming* build's compile step, not at the kernel layer. See [L0 Introspection](specification.md#l0-introspection).
+Component artifacts (kernel, kernel-build-env, rootfs, bootloader) are produced by ordinary container builds that write the appropriate payload and label themselves with the right `org.imagilux.umf.type`. They aren't booted directly; downstream builds consume a kernel or base via `FROM` and a rootfs via `ADD <oci-ref> /`. The kernel artifact stays a thin component (`vmlinuz` + modules) — UKI assembly happens in the *consuming* build's compile step, not at the kernel layer. See [L0 Introspection](specification.md#l0-introspection).
 
 ---
 

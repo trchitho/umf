@@ -32,6 +32,11 @@ pub enum StagingError {
     #[error("unpacking tar: {0}")]
     Unpack(#[source] io::Error),
 
+    /// The archive is compressed with a codec the staging unpacker can't
+    /// decompress (only gzip and uncompressed tar are supported).
+    #[error("unsupported archive compression `{0}` (staging unpacks gzip or plain tar only)")]
+    UnsupportedCompression(&'static str),
+
     /// I/O error opening or reading a tarball source path.
     #[error("I/O: {0}")]
     Io(#[from] io::Error),
@@ -88,23 +93,27 @@ impl BuildStaging {
     }
 
     fn unpack_tar_stream<R: Read>(&self, source: R) -> Result<(), StagingError> {
-        // Peek the first two bytes via a small buffered wrapper so we can
-        // dispatch to GzDecoder when the archive is gzipped.
+        // Peek the leading bytes (enough for the longest compression magic, xz
+        // at 6) and fingerprint via `format::detect`, so we route gzip to the
+        // decoder, reject a compression we can't decompress with a clear error,
+        // and otherwise treat the stream as a plain tar.
         let mut reader = std::io::BufReader::new(source);
-        let mut peek = [0u8; 2];
+        let mut peek = [0u8; 6];
         let peeked = crate::materialize::read_full(&mut reader, &mut peek)?;
-        let gzipped = peeked == 2 && peek == [0x1f, 0x8b];
+        let format = crate::format::detect(&peek[..peeked]);
 
         // We can't easily put the peeked bytes back into the BufReader — work
         // around that by chaining a cursor over the peek with the rest of the
         // reader.
         let combined = std::io::Read::chain(&peek[..peeked], reader);
 
-        if gzipped {
-            let decoder = GzDecoder::new(combined);
-            self.unpack_tar_into_staging(decoder)
-        } else {
-            self.unpack_tar_into_staging(combined)
+        match format {
+            crate::format::Format::Gzip => self.unpack_tar_into_staging(GzDecoder::new(combined)),
+            // A 6-byte prefix can't see the `ustar` magic at offset 257, so a
+            // plain tar reads as `Unknown` here — that's fine, it falls through
+            // to the uncompressed-tar branch below.
+            f if f.is_compressed() => Err(StagingError::UnsupportedCompression(f.as_str())),
+            _ => self.unpack_tar_into_staging(combined),
         }
     }
 

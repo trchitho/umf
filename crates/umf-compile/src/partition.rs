@@ -336,7 +336,7 @@ pub(crate) fn populate_esp(
         let fallback = architecture.uefi_fallback_filename();
 
         match bootloader_efi {
-            // ── UKI (BOOTLOADER none): no bootloader. Wrap the kernel +
+            // ── UKI (flavor=uki): no bootloader. Wrap the kernel +
             //    initramfs + cmdline in a single systemd-stub `.efi` the
             //    firmware boots directly from the ESP fallback path. ──
             None => {

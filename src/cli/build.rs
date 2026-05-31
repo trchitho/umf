@@ -1,8 +1,8 @@
 //! `umf build` — end-to-end build of a `.umf` source into either an OCI
-//! container artifact or a sparse bootable disk image. The target is inferred
-//! from the source: a `FROM` that resolves to a kernel artifact (signalled
-//! transitionally by a `BOOTLOADER` directive) is a bootable build; otherwise
-//! it's a container.
+//! container artifact or a bootable-OS OCI image. The target is inferred from
+//! the source: a `FROM` that resolves to a `type=kernel` artifact is a bootable
+//! build; otherwise it's a container. (`umf compile` later projects a bootable
+//! image into a disk.)
 
 use std::path::{Path, PathBuf};
 
@@ -16,8 +16,10 @@ use umf_builder::engine_build::{
 use umf_builder::host_requirements::{
     MissingRuntimeError, compute_requirements, detect_all_for, verify_requirements_for,
 };
+use umf_builder::introspect::introspect;
+use umf_builder::resolver::resolve_add;
 use umf_core::architecture::Architecture;
-use umf_core::ast::{Ast, Directive, FromSource};
+use umf_core::ast::{Ast, FromSource};
 use umf_oci::registry::auth::resolve_auth_for;
 use umf_oci::registry::{ImageLayout, RegistryClient, RegistryError};
 
@@ -85,18 +87,14 @@ pub(crate) struct BuildArgs<'a> {
     pub(crate) insecure_registry: bool,
     pub(crate) username: Option<&'a str>,
     pub(crate) password_stdin: bool,
-    pub(crate) rootfs_tarball: Option<&'a Path>,
-    pub(crate) rootfs_ref: Option<&'a str>,
-    pub(crate) from_kernel_path: Option<&'a Path>,
-    pub(crate) from_kernel_ref: Option<&'a str>,
     pub(crate) staging_keep: Option<&'a Path>,
     pub(crate) metrics: MetricsFormat,
     pub(crate) metrics_output: Option<&'a Path>,
 }
 
 /// Parse the source, run host preflight, then dispatch to the bootable or
-/// container build path (a `BOOTLOADER` directive marks a bootable recipe;
-/// see `is_vm_build`).
+/// container build path (a `FROM` resolving to a `type=kernel` artifact marks a
+/// bootable recipe; see `probe_bootable`).
 pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
     // Resolve the recipe: explicit -f/--file, an explicit recipe file,
     // or Containerfile/Dockerfile discovery inside a directory (default
@@ -122,25 +120,11 @@ pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
         }
     };
 
-    // Verify the host carries every runtime this build will exercise
-    // *before* we resolve / stage / write anything. Fast feedback when
-    // (for VM builds) qemu is missing. Detection uses the target
-    // architecture (from --platform when supplied) so cross-arch builds
-    // look up `qemu-system-aarch64` not `qemu-system-x86_64`.
     let preflight_architecture = match &args.platform {
         Some(p) => Architecture::from_platform_str(p)
             .map_err(|e| CliBuildError::BadPlatform(p.clone(), e.to_string()))?,
         None => Architecture::host(),
     };
-    let required = compute_requirements(&ast);
-    let detected = verify_requirements_for(&required, preflight_architecture)?;
-    if required.qemu && !detected.kvm_status.is_accessible() {
-        eprintln!(
-            "warning: /dev/kvm is not accessible ({:?}); VM RUN steps will fall back to \
-             slow TCG software emulation",
-            detected.kvm_status,
-        );
-    }
 
     let layout_dir = match args.layout_dir_override {
         Some(p) => p.to_path_buf(),
@@ -150,6 +134,25 @@ pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
     info!(layout = %layout_dir.display(), "layout ready");
 
     let rt = tokio::runtime::Runtime::new()?;
+
+    // Target inference (spec 0.5.0): a `FROM` resolving to a `type=kernel`
+    // artifact is a bootable build; everything else is a container. This pulls
+    // `FROM` into the layout — the same fetch the build needs anyway.
+    let bootable = probe_bootable(&args, &ast, &layout, &rt);
+
+    // Verify the host carries every runtime this build will exercise. Fast
+    // feedback when a bootable build needs qemu. Detection uses the target
+    // architecture (from --platform when supplied) so cross-arch builds look up
+    // `qemu-system-aarch64` not `qemu-system-x86_64`.
+    let required = compute_requirements(&ast, bootable);
+    let detected = verify_requirements_for(&required, preflight_architecture)?;
+    if required.qemu && !detected.kvm_status.is_accessible() {
+        eprintln!(
+            "warning: /dev/kvm is not accessible ({:?}); VM RUN steps will fall back to \
+             slow TCG software emulation",
+            detected.kvm_status,
+        );
+    }
 
     // Record the build in the process registry (visible via `umf ps`).
     // We register here — past parse + host preflight — so user errors
@@ -170,7 +173,7 @@ pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
         args.tag.map(str::to_string),
         None,
     );
-    let result = if is_vm_build(&ast) {
+    let result = if bootable {
         run_vm_build(&args, &ast, &layout, &layout_dir, &rt)
     } else {
         run_container_build(&args, &ast, &layout, &layout_dir, &resolved.context, &rt)
@@ -187,20 +190,52 @@ pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
     }
 }
 
-/// `true` when the recipe is a bootable build. With `FIRMWARE` removed, this is
-/// signalled (best-effort, before `FROM` introspection) by a `BOOTLOADER`
-/// directive — the one boot-chain directive the container engine rejects, so
-/// its presence reliably marks bootable intent (`ROOTFS` is not a signal; it
-/// appears in container recipes too). The builder then confirms by
-/// introspecting the resolved `FROM` label. This dispatch is transitional:
-/// `build` collapses to a single OCI-emitting path in a follow-up, where the
-/// `FROM` label alone decides bootable-OS flavouring; a bootable recipe should
-/// carry an explicit `BOOTLOADER` until then.
-pub(crate) fn is_vm_build(ast: &Ast) -> bool {
-    ast.stages.first().is_some_and(|s| {
-        s.directives
-            .iter()
-            .any(|d| matches!(d, Directive::Bootloader(_)))
+/// Decide whether the recipe builds a bootable artifact: its `FROM` resolves to
+/// a `type=kernel` artifact (spec 0.5.0 — `FROM` is the sole shape signal; there
+/// is no `BOOTLOADER` / `FIRMWARE` directive).
+///
+/// - `FROM scratch` is never bootable.
+/// - Otherwise the `FROM` reference is pulled into the layout (best-effort,
+///   warming the cache the build needs anyway) and its `org.imagilux.umf.type`
+///   label is read. A resolution failure falls back to "not bootable" so the
+///   container path surfaces a precise error rather than this probe.
+fn probe_bootable(
+    args: &BuildArgs<'_>,
+    ast: &Ast,
+    layout: &ImageLayout,
+    rt: &tokio::runtime::Runtime,
+) -> bool {
+    let Some(stage) = ast.stages.first() else {
+        return false;
+    };
+    let reference = match &stage.from.source {
+        FromSource::Scratch => return false,
+        FromSource::Reference(r) => r.value.as_str().to_string(),
+    };
+    // Build the registry client from the parsed ref (picks up --insecure-registry
+    // for that host). An unparseable ref can't build anyway → not bootable.
+    let Ok(parsed) = reference.parse::<Reference>() else {
+        return false;
+    };
+    let client = util::registry_client_for(&parsed, args.insecure_registry);
+    // The layout cache is keyed by the canonical ref (`Reference::whole()`, e.g.
+    // `docker.io/imagilux/kernel-linux:7.0`), so introspect that form — not the
+    // literal source string — or a cached image is missed.
+    let canonical = parsed.whole();
+    rt.block_on(async {
+        // Pull (best-effort) so the type label is readable from the cache.
+        let _ = resolve_add(
+            &reference,
+            Architecture::host(),
+            Some(&client),
+            layout,
+            None,
+            None,
+        )
+        .await;
+        introspect(layout, &canonical)
+            .map(|p| p.kind.is_kernel())
+            .unwrap_or(false)
     })
 }
 
@@ -381,18 +416,6 @@ fn run_vm_build(
     };
 
     let mut options = DiskBuildOptions::default();
-    if let Some(p) = args.rootfs_tarball {
-        options.rootfs_path_override = Some(p.to_path_buf());
-    }
-    if let Some(r) = args.rootfs_ref {
-        options.rootfs_registry_ref = Some(r.to_string());
-    }
-    if let Some(p) = args.from_kernel_path {
-        options.from_kernel_path_override = Some(p.to_path_buf());
-    }
-    if let Some(r) = args.from_kernel_ref {
-        options.from_kernel_registry_ref = Some(r.to_string());
-    }
     if let Some(p) = args.staging_keep {
         options.staging_keep_path = Some(p.to_path_buf());
     }
@@ -401,20 +424,23 @@ fn run_vm_build(
     options.qemu_path = detected.qemu_path.clone();
     options.kvm_available = detected.kvm_status.is_accessible();
 
-    // Spin up a registry client whenever a registry-shaped lookup is
-    // configured. The FROM kernel + ROOTFS resolvers use it for the OCI pull
-    // unless `--from-kernel-path` / `--rootfs-tarball` short-circuit them.
-    let registry =
-        (args.rootfs_ref.is_some() || args.from_kernel_ref.is_some()).then(RegistryClient::new);
+    // The FROM kernel + `ADD <oci-ref>` userland resolve through registry →
+    // cache; construct a client. Resolution hits the cache first, so a
+    // fully-cached / air-gapped build never touches the network.
+    let registry = RegistryClient::new();
 
     info!(reference = %tag, "building bootable-OS image");
-    let out = rt.block_on(build_vm(ast, layout, registry.as_ref(), tag, &options))?;
+    let out = rt.block_on(build_vm(ast, layout, Some(&registry), tag, &options))?;
 
-    let rootfs_descr = out
-        .rootfs_source
-        .as_ref()
-        .map(|s| format!("{s:?}"))
-        .unwrap_or_else(|| "<none>".to_string());
+    let rootfs_descr = if out.add_sources.is_empty() {
+        "<none>".to_string()
+    } else {
+        out.add_sources
+            .iter()
+            .map(|s| format!("{s:?}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let kernel_descr = format!(
         "{:?} (release {})",
         out.kernel_source, out.kernel_layout.release
@@ -427,12 +453,12 @@ fn run_vm_build(
     println!(
         "Built bootable image {tag} -> {digest}\n  \
          type: bootable (project to a disk with `umf compile`)\n  \
-         bootloader: {bl:?}\n  \
+         flavor: {flavor}\n  \
          rootfs: {rsrc}\n  \
          kernel: {ksrc}\n  \
          staging: {staging}",
         digest = out.image.digest,
-        bl = out.bootloader,
+        flavor = out.flavor,
         rsrc = rootfs_descr,
         ksrc = kernel_descr,
         staging = staging_descr,

@@ -2,7 +2,6 @@
 //!
 //! All current spec directives, grouped:
 //! - **Metadata** — [`Label`], [`Env`], [`Arg`]
-//! - **Boot chain** — [`Bootloader`], [`Rootfs`]
 //! - **Build steps** — [`Shell`], [`User`], [`Workdir`], [`Run`], [`Add`]
 //! - **Runtime config** — [`Entrypoint`], [`Expose`], [`Enable`], [`Disable`],
 //!   [`Hostname`], [`Locale`], [`Timezone`]
@@ -10,8 +9,11 @@
 //! `FROM` is captured separately on [`super::Stage`] rather than as a variant
 //! here — it's structural, not a peer of the others. The kernel is sourced from
 //! `FROM` in bootable builds (see the spec's L0 Introspection section); there
-//! is no `KERNEL` directive. The initramfs is generated implicitly from
-//! `ENTRYPOINT` + `ROOTFS` context at L3; there is no `INITRD` directive.
+//! is no `KERNEL` directive. The base userland is added with `ADD --from=<ref>`
+//! (there is no `ROOTFS` directive); the initramfs is generated implicitly from
+//! `ENTRYPOINT` context at L3, and there is no `INITRD` directive. Boot
+//! packaging (classic vs UKI) is a `LABEL org.imagilux.umf.flavor` on the
+//! bootable image read by `umf compile`, not a `BOOTLOADER` directive.
 
 use super::{Span, Spanned};
 use crate::types::{
@@ -31,10 +33,6 @@ pub enum Directive {
     Env(Env),
     /// `ARG <name>[=<default>]`.
     Arg(Arg),
-    /// `BOOTLOADER <kind>`.
-    Bootloader(Bootloader),
-    /// `ROOTFS <ref>`.
-    Rootfs(Rootfs),
     /// `SHELL <kind>`.
     Shell(Shell),
     /// `USER <name>`.
@@ -68,8 +66,6 @@ impl Directive {
             Self::Label(d) => d.span,
             Self::Env(d) => d.span,
             Self::Arg(d) => d.span,
-            Self::Bootloader(d) => d.span,
-            Self::Rootfs(d) => d.span,
             Self::Shell(d) => d.span,
             Self::User(d) => d.span,
             Self::Workdir(d) => d.span,
@@ -122,51 +118,6 @@ pub struct Arg {
     pub default: Option<Spanned<EnvVarValue>>,
     /// Source span of the full directive.
     pub span: Span,
-}
-
-// === Boot chain ===
-
-/// `BOOTLOADER <kind>` — installs the chosen bootloader onto the L0 boot partition.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Bootloader {
-    /// Bootloader kind.
-    pub kind: BootloaderKind,
-    /// Source span of the full directive.
-    pub span: Span,
-}
-
-/// Bootloader variant.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum BootloaderKind {
-    /// `BOOTLOADER grub`.
-    Grub,
-    /// `BOOTLOADER systemd-boot`.
-    SystemdBoot,
-    /// `BOOTLOADER none` — no bootloader.
-    None,
-}
-
-/// `ROOTFS <distribution>:<release>` or `ROOTFS none` — L1 base userland.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Rootfs {
-    /// Rootfs source.
-    pub source: RootfsSource,
-    /// Source span of the full directive.
-    pub span: Span,
-}
-
-/// What ROOTFS resolves to.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum RootfsSource {
-    /// `ROOTFS <distribution>:<release>` or `ROOTFS <name>:<version>` —
-    /// any OCI distribution-spec reference.
-    Reference(Spanned<OciReference>),
-    /// `ROOTFS none` — no userland (useful for the appliance shape).
-    None,
 }
 
 // === Build steps ===
@@ -275,14 +226,16 @@ pub enum RunMountKind {
 
 /// `ADD <source> <destination>` — copy into the image.
 ///
-/// Single source-to-destination copy primitive. Source may be a local path,
-/// an HTTP/HTTPS URL (auto-fetched and extracted), or a stage-relative
-/// path when paired with `--from=<stage>`. The parser inspects the source
-/// string and chooses the appropriate [`AddSource`] variant at parse time.
+/// Single source-to-destination copy primitive. Source may be a local path, an
+/// HTTP/HTTPS URL (fetched and, when it sniffs as an archive, extracted), or an
+/// external OCI image (`ADD <image-ref> /` or `oci://…`, pulled and unpacked).
+/// The parser picks the [`AddSource`] variant from the source string's scheme
+/// and shape. `--from=<stage>` ([`Add::from`]) additionally roots the source in
+/// a sibling build stage.
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Add {
-    /// Source — discriminated by what the user wrote (URL vs. path).
+    /// Source — discriminated by what the user wrote (path / URL / OCI ref).
     pub source: AddSource,
     /// Destination path inside the image.
     ///
@@ -292,26 +245,36 @@ pub struct Add {
     /// `ADD foo /target/` always treats `/target` as a directory, while
     /// `ADD foo /target` may create a file `/target`.
     pub destination: Spanned<RecipePath>,
-    /// Optional `--from=<stage-name>` for multi-stage cross-stage copy.
+    /// Optional `--from=<stage-name>` for a multi-stage cross-stage copy. An
+    /// external OCI image is *not* a `--from`; it is an [`AddSource::Oci`]
+    /// source (`ADD <image-ref> /`), resolved like `FROM`.
     pub from: Option<Spanned<crate::types::StageName>>,
     /// Source span of the full directive.
     pub span: Span,
 }
 
-/// Where an [`Add`] directive's source comes from.
-///
-/// Discriminated at parse time by inspecting the source string. URL detection
-/// is by `http://` / `https://` prefix; everything else is treated as a
-/// filesystem path (local when `Add::from` is absent, stage-relative when
-/// it is present).
+/// Where an [`Add`] directive's source comes from, discriminated at parse time
+/// by the source string's scheme and shape:
+/// - `http://` / `https://` ⇒ [`Url`](Self::Url) (a remote blob).
+/// - `oci://` / `https+oci://`, or a bare reference carrying a `:tag` /
+///   `@digest` ⇒ [`Oci`](Self::Oci) (an external OCI image).
+/// - anything else (a `./`/`/`-style path, or a bare name) ⇒ [`Path`](Self::Path)
+///   (a local context path; also the form used with `--from=<stage>`).
 #[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AddSource {
-    /// `ADD https://example.com/payload.tar.gz /opt/payload`.
+    /// `ADD https://example.com/payload.tar.gz /opt/payload` — a remote blob,
+    /// fetched and (when it sniffs as an archive) extracted.
     Url(Spanned<HttpsUrl>),
-    /// `ADD ./local /dst` or `ADD /etc/foo /dst` or
-    /// `ADD --from=<stage> /usr/bin/myapp /dst`.
+    /// `ADD ./local /dst`, `ADD /etc/foo /dst`, or
+    /// `ADD --from=<stage> /usr/bin/myapp /dst` — a local context path (or a
+    /// path inside a sibling build stage when paired with `--from`).
     Path(Spanned<String>),
+    /// `ADD imagilux/rootfs:v7.0 /` or `ADD oci://<ref> /` — an external OCI
+    /// image, resolved through the same `registry → cache → source` chain
+    /// `FROM` uses and unpacked. The base-userland mechanism for bootable
+    /// builds (the replacement for the former `ROOTFS` directive).
+    Oci(Spanned<OciReference>),
 }
 
 impl AddSource {
@@ -321,6 +284,7 @@ impl AddSource {
         match self {
             Self::Url(s) => s.span,
             Self::Path(s) => s.span,
+            Self::Oci(s) => s.span,
         }
     }
 
@@ -330,6 +294,7 @@ impl AddSource {
         match self {
             Self::Url(s) => s.value.as_str(),
             Self::Path(s) => s.value.as_str(),
+            Self::Oci(s) => s.value.as_str(),
         }
     }
 }

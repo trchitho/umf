@@ -1,4 +1,4 @@
-//! UKI (Unified Kernel Image) assembly for `BOOTLOADER none` projections.
+//! UKI (Unified Kernel Image) assembly for `flavor=uki` projections.
 //!
 //! With no bootloader, the firmware can't supply a kernel command line or
 //! initrd — so they must be embedded. A UKI wraps the kernel, the (optional)
@@ -16,7 +16,7 @@ use tempfile::TempDir;
 
 use crate::error::CompileError;
 
-/// Whether `ukify` (systemd-ukify) is on `PATH`. Memoized. `BOOTLOADER none`
+/// Whether `ukify` (systemd-ukify) is on `PATH`. Memoized. `flavor=uki`
 /// requires it — there is no fallback, since a UKI is the only way to boot
 /// with no bootloader.
 #[must_use]

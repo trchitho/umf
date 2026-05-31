@@ -41,8 +41,8 @@ pub(crate) enum CliRunError {
     )]
     NotRunnableTarget { reference: String, kind: String },
     #[error(
-        "{reference} is a {kind} component artifact (consumed by `FROM` / `ROOTFS` / \
-         `BOOTLOADER` directives in downstream builds); it isn't intended to run \
+        "{reference} is a {kind} component artifact (consumed by `FROM` / `ADD --from=<image>` \
+         in downstream builds, or installed by `umf compile`); it isn't intended to run \
          standalone."
     )]
     NotRunnableComponent { reference: String, kind: String },

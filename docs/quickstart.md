@@ -41,7 +41,7 @@ Write a recipe — UMF reuses Dockerfile-familiar syntax. A `FROM` that resolves
 ```dockerfile
 # Containerfile
 FROM scratch
-ROOTFS alpine:3.21
+ADD alpine:3.21 /
 RUN apk add --no-cache nginx
 ADD nginx.conf /etc/nginx/nginx.conf
 EXPOSE 80/tcp
@@ -86,7 +86,7 @@ Credentials resolve in order: `--username` + `--password-stdin`, then `UMF_REGIS
 
 ## Build a bootable image
 
-Point `FROM` at a kernel artifact (and pick a `BOOTLOADER`) to switch to the [bootable target](compatibility.md#bootable). `build` still emits a **plain OCI image** — bootable is just additive metadata (an embedded kernel + a boot manifest). The bootable *disk* is a projection, produced on demand:
+Point `FROM` at a kernel artifact (and add a userland with `ADD <oci-ref> /`) to switch to the [bootable target](compatibility.md#bootable). `build` still emits a **plain OCI image** — bootable is just additive metadata (an embedded kernel + a boot manifest). Boot packaging is chosen with a `LABEL org.imagilux.umf.flavor` (`systemd-boot` or `uki`). The bootable *disk* is a projection, produced on demand:
 
 ```bash
 umf build --tag local/appliance:1.0 .            # → OCI image (type=bootable), pushable like any image

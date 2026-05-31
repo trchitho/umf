@@ -40,7 +40,7 @@ The build shape is inferred from the recipe — whether `FROM` resolves to a `ty
 **Bootable build** (`FROM` a `type=kernel` artifact): the boot-driven build order assembles the rootfs, plus an `org.imagilux.umf.*` boot manifest describing it —
 
 ```text
-L1  ROOTFS                    distro base userland
+L1  ADD <oci-ref> /           base userland from a stock OCI image
 L2  kernel install from FROM  FROM's boot/vmlinuz-* + lib/modules/* land on L1
 L3  initramfs (implicit)      generated when ENTRYPOINT is systemd/openrc;
                               skipped for a binary-path ENTRYPOINT (init=, appliance)
@@ -74,7 +74,7 @@ Each filesystem-modifying directive becomes one content-addressed layer; re-buil
 
 ## OCI everywhere
 
-Every component — base images, kernels, kernel-build-envs, rootfs, bootloaders — is an ordinary OCI artifact, and every reference (`FROM`, `ROOTFS`, `BOOTLOADER`) resolves through one chain:
+Every component — base images, kernels, kernel-build-envs, rootfs, bootloaders — is an ordinary OCI artifact, and every reference (`FROM`, `ADD <oci-ref>`) resolves through one chain:
 
 ```text
 registry  →  local layout cache  →  build from source

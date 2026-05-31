@@ -79,8 +79,6 @@ pub(crate) fn describe_directive(d: &Directive) -> String {
         Directive::Hostname(_) => "HOSTNAME".to_string(),
         Directive::Locale(_) => "LOCALE".to_string(),
         Directive::Timezone(_) => "TIMEZONE".to_string(),
-        Directive::Bootloader(_) => "BOOTLOADER".to_string(),
-        Directive::Rootfs(_) => "ROOTFS".to_string(),
         Directive::Shell(_) => "SHELL".to_string(),
     };
     truncate_for_prompt(&raw, 80)
@@ -169,13 +167,6 @@ pub(crate) fn apply_directive(
             Ok(StepFlow::Continue)
         }
         Directive::Entrypoint(ep) => apply_entrypoint(state, &ep.init).map(|()| StepFlow::Continue),
-        // Container-target rejections.
-        Directive::Bootloader(_) => Err(EngineBuildError::BootChainDirective {
-            directive: "BOOTLOADER",
-        }),
-        Directive::Rootfs(_) => Err(EngineBuildError::BootChainDirective {
-            directive: "ROOTFS",
-        }),
         Directive::Expose(e) => {
             apply_expose(state, e);
             Ok(StepFlow::Continue)
@@ -352,14 +343,17 @@ fn apply_add(
     let src_path_str = match &add.source {
         AddSource::Path(spanned) => spanned.value.as_str().to_string(),
         AddSource::Url(_) => return Err(EngineBuildError::AddUrlNotSupported),
+        AddSource::Oci(spanned) => {
+            return Err(EngineBuildError::AddOciSourceUnsupported {
+                image: spanned.value.as_str().to_string(),
+            });
+        }
     };
     let dst = add.destination.value.as_str().to_string();
 
-    // Dispatch on whether this is a cross-stage `ADD --from=<stage>`
-    // or a regular local-context ADD. Cross-stage sources resolve
-    // against the producing stage's rootfs (which we materialise from
-    // its OCI image in the layout); local sources resolve against
-    // `context_dir`.
+    // Cross-stage `ADD --from=<stage>` resolves against the producing stage's
+    // rootfs (materialised from its OCI image in the layout); a local source
+    // resolves against `context_dir`.
     if let Some(from) = add.from.as_ref() {
         return apply_add_from_stage(
             ctx,

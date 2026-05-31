@@ -36,6 +36,7 @@
 
 pub mod archive;
 pub mod erofs;
+pub mod format;
 pub mod image;
 pub mod materialize;
 pub mod registry;

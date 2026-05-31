@@ -1,10 +1,10 @@
 # A Linux kernel OCI artifact built from torvalds/linux at the v7.0 tag.
 #
-# An ordinary CONTAINER build (no FIRMWARE): every RUN executes in a container
-# on the build-env's toolchain — there is no special "kernel mode". The output
-# is a plain OCI image labelled `type=kernel`; a downstream *bootable* build
-# consumes it via `FROM`, and `FROM` resolving to a `type=kernel` artifact is
-# precisely what unlocks the boot chain.
+# An ordinary CONTAINER build (FROM a base image, not a kernel): every RUN
+# executes in a container on the build-env's toolchain — there is no special
+# "kernel mode". The output is a plain OCI image labelled `type=kernel`; a
+# downstream *bootable* build consumes it via `FROM`, and `FROM` resolving to a
+# `type=kernel` artifact is precisely what marks that build bootable.
 FROM registry.bitswalk.net/examples/kernel-build-env:1.0
 
 # Version knobs as ENV (not ARG): ENV values are present in each RUN's

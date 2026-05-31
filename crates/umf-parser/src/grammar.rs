@@ -16,18 +16,14 @@
 //! - **`RUN --mount=…`** options are accepted by the lexer but currently the
 //!   grammar drops them on the floor; the resulting [`Run`] has an empty
 //!   `mounts` field even if mounts were declared.
-//! - **`ADD --from=<stage>`** is accepted by the lexer but the grammar
-//!   ignores the option; `Add::from` is always `None`.
 //!
 //! These produce a working parser for the documented examples but need
-//! follow-up before multi-stage `ADD --from`, secrets, and exec-form `RUN`
-//! work end-to-end.
+//! follow-up before secrets and exec-form `RUN` work end-to-end.
 
 use umf_core::ast::{
-    Add, AddSource, Arg, Ast, Bootloader, BootloaderKind, Directive, Disable, Enable, Entrypoint,
-    EntrypointInit, Env, Expose, ExposeProtocol, FromArg, FromSource, Hostname, Label, Locale,
-    Rootfs, RootfsSource, Run, RunCommand, RunMount, RunMountKind, Shell, ShellKind, Span, Spanned,
-    Stage, Timezone, User, Workdir,
+    Add, AddSource, Arg, Ast, Directive, Disable, Enable, Entrypoint, EntrypointInit, Env, Expose,
+    ExposeProtocol, FromArg, FromSource, Hostname, Label, Locale, Run, RunCommand, RunMount,
+    RunMountKind, Shell, ShellKind, Span, Spanned, Stage, Timezone, User, Workdir,
 };
 use umf_core::types::{
     EnvVarName, EnvVarValue, HostnameValue, HttpsUrl, IanaTimezone, LabelKey, LabelValue,
@@ -220,8 +216,16 @@ impl<'a> Parser<'a> {
             Keyword::Label => self.parse_label(start),
             Keyword::Env => self.parse_env(start),
             Keyword::Arg => self.parse_arg(start),
-            Keyword::Bootloader => self.parse_bootloader(start),
-            Keyword::Rootfs => self.parse_rootfs(start),
+            Keyword::Bootloader => self.removed_directive(
+                tok.span,
+                "BOOTLOADER",
+                "set boot packaging with `LABEL org.imagilux.umf.flavor=systemd-boot|uki` instead",
+            ),
+            Keyword::Rootfs => self.removed_directive(
+                tok.span,
+                "ROOTFS",
+                "add the userland with `ADD --from=<ref> / /` instead",
+            ),
             Keyword::Shell => self.parse_shell(start),
             Keyword::User => self.parse_user(start),
             Keyword::Workdir => self.parse_workdir(start),
@@ -322,42 +326,25 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    // ----- boot-chain directives -----
+    // ----- removed directives -----
 
-    fn parse_bootloader(&mut self, start: usize) -> Option<Directive> {
-        let (text, span) = self.expect_ident_arg("BOOTLOADER")?;
-        let kind = match text.as_str() {
-            "grub" => BootloaderKind::Grub,
-            "systemd-boot" => BootloaderKind::SystemdBoot,
-            "none" => BootloaderKind::None,
-            other => {
-                self.errors.push(Diagnostic::error(
-                    format!("unknown BOOTLOADER value `{other}`"),
-                    Annotation::new(span, "BOOTLOADER accepts `grub`, `systemd-boot`, or `none`"),
-                ));
-                return None;
-            }
-        };
-        self.expect_newline_after("BOOTLOADER");
-        Some(Directive::Bootloader(Bootloader {
-            kind,
-            span: Span::new(start, span.end),
-        }))
-    }
-
-    fn parse_rootfs(&mut self, start: usize) -> Option<Directive> {
-        let (text, span) = self.expect_ident_arg("ROOTFS")?;
-        let source = if text == "none" {
-            RootfsSource::None
-        } else {
-            let oci = self.validated(&text, span, "ROOTFS", "reference", OciReference::new)?;
-            RootfsSource::Reference(oci)
-        };
-        self.expect_newline_after("ROOTFS");
-        Some(Directive::Rootfs(Rootfs {
-            source,
-            span: Span::new(start, span.end),
-        }))
+    /// A directive keyword removed in a later spec revision. Emits a migration
+    /// diagnostic naming the replacement, then returns `None` so the caller
+    /// recovers to end-of-line (the value tokens are skipped, not reparsed).
+    fn removed_directive(
+        &mut self,
+        span: Span,
+        name: &str,
+        replacement: &str,
+    ) -> Option<Directive> {
+        self.errors.push(
+            Diagnostic::error(
+                format!("`{name}` was removed in UMF 0.5.0"),
+                Annotation::new(span, "no longer a directive"),
+            )
+            .with_hint(replacement),
+        );
+        None
     }
 
     // ----- build-step directives -----
@@ -482,16 +469,16 @@ impl<'a> Parser<'a> {
     fn parse_add(&mut self, start: usize) -> Option<Directive> {
         // Long options: capture --from=<stage>; drop unrecognised options so
         // forward-compatible parsing doesn't fail on future flags.
+        // `--from=<stage>` roots the source in a sibling build stage. An
+        // external OCI image is an OCI *source* (`ADD <image-ref> /`), not a
+        // `--from`. Unrecognised long options are dropped (forward-compatible).
         let mut from: Option<Spanned<StageName>> = None;
         while let Some(TokenKind::LongOption { .. }) = self.peek_kind() {
             let tok = self.advance()?.clone();
             if let TokenKind::LongOption { name, value } = tok.kind
                 && name == "from"
             {
-                if let Some(v) = value {
-                    from = self.validated(&v, tok.span, "ADD", "--from value", StageName::new);
-                    from.as_ref()?;
-                } else {
+                let Some(v) = value else {
                     self.errors.push(
                         Diagnostic::error(
                             "ADD --from requires a value",
@@ -500,7 +487,14 @@ impl<'a> Parser<'a> {
                         .with_hint("example: `ADD --from=builder /src /dst`"),
                     );
                     return None;
-                }
+                };
+                from = Some(self.validated(
+                    &v,
+                    tok.span,
+                    "ADD",
+                    "--from stage name",
+                    StageName::new,
+                )?);
             }
         }
         let src_tok = self.advance_or_err(
@@ -517,14 +511,41 @@ impl<'a> Parser<'a> {
                 return None;
             }
         };
-        // Discriminate URL vs path by scheme prefix. URLs run through
-        // HttpsUrl validation; paths keep as plain Spanned<String> because
-        // the path may be local relative, local absolute, or stage-relative
-        // (depending on --from).
-        let source = if src_text.starts_with("http://") || src_text.starts_with("https://") {
-            let url =
-                self.validated(&src_text, src_tok.span, "ADD", "source URL", HttpsUrl::new)?;
-            AddSource::Url(url)
+        // Classify the source by scheme and shape (see `AddSource`):
+        //   oci:// | https+oci://        -> explicit OCI image
+        //   http:// | https://           -> remote blob (URL)
+        //   ./ ../ / ~ prefix            -> local path
+        //   bare ref with :tag / @digest -> OCI image (shape heuristic)
+        //   otherwise                    -> local path
+        let source = if let Some(rest) = src_text
+            .strip_prefix("oci://")
+            .or_else(|| src_text.strip_prefix("https+oci://"))
+        {
+            AddSource::Oci(self.validated(
+                rest,
+                src_tok.span,
+                "ADD",
+                "OCI image reference",
+                OciReference::new,
+            )?)
+        } else if src_text.starts_with("http://") || src_text.starts_with("https://") {
+            AddSource::Url(self.validated(
+                &src_text,
+                src_tok.span,
+                "ADD",
+                "source URL",
+                HttpsUrl::new,
+            )?)
+        } else if is_local_path(&src_text) {
+            AddSource::Path(Spanned::new(src_text, src_tok.span))
+        } else if looks_like_oci_ref(&src_text) {
+            AddSource::Oci(self.validated(
+                &src_text,
+                src_tok.span,
+                "ADD",
+                "OCI image reference",
+                OciReference::new,
+            )?)
         } else {
             AddSource::Path(Spanned::new(src_text, src_tok.span))
         };
@@ -1065,6 +1086,25 @@ fn describe(kind: &TokenKind) -> &'static str {
         TokenKind::LongOption { .. } => "a long option",
         TokenKind::Newline => "end of line",
     }
+}
+
+/// An `ADD` source is unambiguously a local path when it is `.`/`..` or starts
+/// with `./`, `../`, `/`, or `~/`. Checked before the OCI-ref shape heuristic so
+/// a local path containing a `:` (`./weird:name`) isn't mistaken for an image.
+fn is_local_path(s: &str) -> bool {
+    s == "."
+        || s == ".."
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with('/')
+        || s.starts_with("~/")
+}
+
+/// A bare `ADD` source (no scheme, not path-prefixed) is treated as an OCI image
+/// reference when it carries a `:tag` or `@digest` marker. `/` alone is *not* a
+/// signal: local paths contain it too. Use `oci://<ref>` for a bare-name image.
+fn looks_like_oci_ref(s: &str) -> bool {
+    s.contains(':') || s.contains('@')
 }
 
 /// Parse the value of a `RUN --mount=...` long option.

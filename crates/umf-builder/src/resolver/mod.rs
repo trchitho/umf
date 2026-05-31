@@ -1,45 +1,40 @@
 //! Component resolution: `registry → local cache → source build`.
 //!
-//! Applies uniformly to every OCI reference (FROM, BOOTLOADER, ROOTFS).
+//! Applies uniformly to every OCI reference (FROM, `ADD --from=<image>`).
 //! Sovereignty-first: an air-gapped node must be able to produce any artifact
 //! from source alone — registries and caches are accelerators, never
 //! preconditions.
 //!
 //! This module exposes:
 //!
-//! * [`resolve_bootloader`] — picks a UEFI bootloader binary.
-//! * [`resolve_rootfs`] — picks a rootfs OCI image. The ref shape is the
+//! * [`resolve_add`] — picks the OCI image an `ADD --from=<image>` references
+//!   (the base userland / rootfs for a bootable build). The ref shape is the
 //!   ordinary OCI reference form (`alpine:3.21.0`, `debian:bookworm`,
-//!   `myorg/curated-rootfs:1.0`); resolution flows through the
-//!   standard OCI distribution pipeline, not any per-distro special
-//!   case.
+//!   `myorg/curated-rootfs:1.0`); resolution flows through the standard OCI
+//!   distribution pipeline, not any per-distro special case.
 //! * [`resolve_from_kernel`] — picks the kernel artifact a bootable build's
-//!   `FROM` references. Same OCI pull pipeline as rootfs, plus an
+//!   `FROM` references. Same OCI pull pipeline as the add resolver, plus an
 //!   `org.imagilux.umf.type=kernel` label check on the resolved artifact.
 //!
 //! Initramfs assembly happens in [`crate::initrd`], not here — it operates
 //! on the staged kernel binaries rather than on a network-resolved artifact.
+//! The bootloader is no longer resolved here either: `umf compile` installs it
+//! at projection time per the image's flavor label (preferring a bootloader
+//! shipped inside the rootfs, falling back to the host).
 //!
-//! `resolve_rootfs` and `resolve_from_kernel` share the layer-artifact
-//! resolution ladder (`override → cache → registry`) through the private
-//! `LayerResolve` trait + `resolve_layers` core below; they differ only
-//! in their error/artifact types and in the post-pull introspection step
-//! (FROM-kernel verifies an `org.imagilux.umf.type=kernel` label; rootfs does
-//! not). The bootloader resolver is deliberately *not* folded in: it returns
-//! raw EFI bytes rather than layer paths and carries a host-install fallback,
-//! so it keeps its own chain.
+//! `resolve_add` and `resolve_from_kernel` share the layer-artifact resolution
+//! ladder (`override → cache → registry`) through the private `LayerResolve`
+//! trait + `resolve_layers` core below; they differ only in their
+//! error/artifact types and in the post-pull introspection step (FROM-kernel
+//! verifies an `org.imagilux.umf.type=kernel` label; the add resolver does not).
 
-mod bootloader;
+mod add;
 mod from_kernel;
-mod rootfs;
 
-pub use bootloader::{
-    BootloaderArtifact, BootloaderResolveError, BootloaderSource, resolve_bootloader,
-};
+pub use add::{AddArtifact, AddProvenance, AddResolveError, resolve_add};
 pub use from_kernel::{
     FromKernelArtifact, FromKernelProvenance, FromKernelResolveError, resolve_from_kernel,
 };
-pub use rootfs::{RootfsArtifact, RootfsProvenance, RootfsResolveError, resolve_rootfs};
 
 use std::path::{Path, PathBuf};
 

@@ -8,13 +8,12 @@
 use std::path::Path;
 
 use umf_core::ast::{
-    Ast, BootloaderKind, Directive, EntrypointInit, ExposeProtocol, FromSource, RootfsSource,
-    RunCommand, ShellKind, Stage,
+    Ast, Directive, EntrypointInit, ExposeProtocol, FromSource, RunCommand, ShellKind, Stage,
 };
 
 /// Column width reserved for the directive name. Wider than the longest
-/// keyword (`BOOTLOADER` = 10) by enough padding to keep `ENTRYPOINT` aligned
-/// with the rest.
+/// keyword (`ENTRYPOINT` = 10) by enough padding to keep it aligned with the
+/// rest.
 const DIRECTIVE_COL_WIDTH: usize = 11;
 
 /// Maximum width (in characters) for the rendered directive *value*. Long
@@ -80,21 +79,6 @@ fn render_directive(directive: &Directive, out: &mut String) {
             };
             push_row(out, "ARG", &value);
         }
-        Directive::Bootloader(d) => {
-            let v = match d.kind {
-                BootloaderKind::Grub => "grub",
-                BootloaderKind::SystemdBoot => "systemd-boot",
-                BootloaderKind::None => "none",
-            };
-            push_row(out, "BOOTLOADER", v);
-        }
-        Directive::Rootfs(d) => {
-            let v = match &d.source {
-                RootfsSource::None => "none".to_string(),
-                RootfsSource::Reference(r) => r.value.as_str().to_string(),
-            };
-            push_row(out, "ROOTFS", &v);
-        }
         Directive::Shell(d) => {
             let v = match d.kind {
                 ShellKind::Bash => "bash",
@@ -115,11 +99,11 @@ fn render_directive(directive: &Directive, out: &mut String) {
         }
         Directive::Add(d) => {
             let v = match &d.from {
-                Some(from) => format!(
+                Some(s) => format!(
                     "{} → {}  (--from={})",
                     d.source.as_str(),
                     d.destination.value,
-                    from.value
+                    s.value
                 ),
                 None => format!("{} → {}", d.source.as_str(), d.destination.value),
             };
@@ -199,13 +183,13 @@ mod tests {
     fn bootable_build_renders_directives() {
         let out = render(
             "FROM imagilux/kernel-linux:7.0\n\
-             BOOTLOADER systemd-boot\n\
-             ROOTFS debian:bookworm\n\
+             LABEL org.imagilux.umf.flavor=systemd-boot\n\
+             ADD debian:bookworm /\n\
              ENTRYPOINT systemd\n",
         );
         assert!(out.contains("imagilux/kernel-linux:7.0"));
-        assert!(out.contains("BOOTLOADER"));
-        assert!(out.contains("systemd-boot"));
+        assert!(out.contains("org.imagilux.umf.flavor"));
+        assert!(out.contains("debian:bookworm"));
         assert!(out.contains("ENTRYPOINT"));
         assert!(out.contains("systemd"));
     }
@@ -214,8 +198,7 @@ mod tests {
     fn entrypoint_path_renders_verbatim() {
         let out = render(
             "FROM imagilux/kernel-linux:7.0\n\
-             BOOTLOADER none\n\
-             ROOTFS none\n\
+             LABEL org.imagilux.umf.flavor=uki\n\
              ENTRYPOINT /myapp --flag value\n",
         );
         assert!(out.contains("/myapp --flag value"));
@@ -240,7 +223,7 @@ mod tests {
     #[test]
     fn multi_stage_renders_two_stage_headings() {
         let out = render(
-            "FROM debian:bookworm AS builder\nRUN echo hi\n\nFROM alpine:3.21\nROOTFS alpine:3.21\n",
+            "FROM debian:bookworm AS builder\nRUN echo hi\n\nFROM alpine:3.21\nADD alpine:3.21 /\n",
         );
         assert!(out.contains("Stage 1 (AS builder)"));
         assert!(out.contains("Stage 2"));

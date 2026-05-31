@@ -38,12 +38,13 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 [dev-dependencies]
 assert_cmd = { workspace = true }
 insta = { workspace = true }
+oci-client = { workspace = true }
 predicates = { workspace = true }
 tar = { workspace = true }
 tempfile = { workspace = true }
 # Used by `tests/cli.rs` to stage fake OCI artifacts under a temp layout
-# so dispatch-mismatch tests (e.g. `umf run` against a VM artifact) can
-# exercise the rejection path without spinning up a registry.
+# (seeding kernel / rootfs images so offline bootable builds resolve `FROM` /
+# `ADD <oci-ref>` from the cache) and exercise dispatch-mismatch rejections.
 umf-core = { workspace = true }
 umf-oci = { workspace = true }
 

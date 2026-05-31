@@ -114,15 +114,17 @@ pub enum EngineBuildError {
     #[error("FROM scratch is not supported yet — use a non-scratch base image")]
     FromScratchNotSupported,
 
-    /// A boot-chain directive made it past the parser; the engine
-    /// targets the container artifact only.
+    /// `ADD <oci-ref>` (an external OCI image as a source) on the container
+    /// target. Supported only for the bootable target so far, where it supplies
+    /// the base userland; on a container build use a `FROM <image>` base or a
+    /// `--from=<stage>` cross-stage copy instead.
     #[error(
-        "{directive} is a boot-chain directive (valid only in a bootable build) and is not \
-        valid for the container target"
+        "ADD {image} (an OCI image source) is not yet supported on the container target — \
+        use a base image or `--from=<stage>`"
     )]
-    BootChainDirective {
-        /// Name of the directive that was rejected.
-        directive: &'static str,
+    AddOciSourceUnsupported {
+        /// The image reference the directive asked for.
+        image: String,
     },
 
     /// `ADD <url>` source — not yet supported by the engine.

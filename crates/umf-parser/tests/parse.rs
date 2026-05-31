@@ -5,7 +5,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
-use umf_core::ast::{BootloaderKind, Directive, EntrypointInit, ExposeProtocol, FromSource};
+use umf_core::ast::{AddSource, Directive, EntrypointInit, ExposeProtocol, FromSource};
 use umf_parser::parse;
 
 #[test]
@@ -40,7 +40,6 @@ fn from_with_as_stage_name() {
 fn simple_container_build() {
     let src = "\
 FROM alpine:3.21
-ROOTFS alpine:3.21
 ENTRYPOINT none
 RUN apk add --no-cache nginx
 ADD nginx.conf /etc/nginx/nginx.conf
@@ -48,15 +47,15 @@ EXPOSE 80/tcp
 ";
     let ast = parse(src).expect("parse should succeed");
     assert_eq!(ast.stages.len(), 1);
-    assert_eq!(ast.stages[0].directives.len(), 5);
+    assert_eq!(ast.stages[0].directives.len(), 4);
 }
 
 #[test]
 fn full_bootable_build_with_all_directive_groups() {
     let src = "\
 FROM imagilux/kernel-linux:7.0
-BOOTLOADER systemd-boot
-ROOTFS myorg-base:1.0
+LABEL org.imagilux.umf.flavor=systemd-boot
+ADD myorg-base:1.0 /
 ENTRYPOINT systemd
 
 LABEL org.imagilux.umf.author=test
@@ -75,14 +74,21 @@ TIMEZONE Europe/Paris
     assert_eq!(ast.stages.len(), 1);
     let stage = &ast.stages[0];
 
-    let mut bootloader_seen = false;
+    let mut rootfs_add_seen = false;
+    let mut flavor_label_seen = false;
     let mut entrypoint_seen = false;
     let mut expose_tcp_count = 0;
     for d in &stage.directives {
         match d {
-            Directive::Bootloader(b) => {
-                assert_eq!(b.kind, BootloaderKind::SystemdBoot);
-                bootloader_seen = true;
+            Directive::Add(a) => {
+                if let AddSource::Oci(r) = &a.source {
+                    assert_eq!(r.value.as_str(), "myorg-base:1.0");
+                    rootfs_add_seen = true;
+                }
+            }
+            Directive::Label(l) if l.key.value.as_str() == "org.imagilux.umf.flavor" => {
+                assert_eq!(l.value.value.as_str(), "systemd-boot");
+                flavor_label_seen = true;
             }
             Directive::Entrypoint(e) => {
                 assert!(matches!(e.init, EntrypointInit::Systemd));
@@ -94,7 +100,8 @@ TIMEZONE Europe/Paris
             _ => {}
         }
     }
-    assert!(bootloader_seen, "BOOTLOADER should be parsed");
+    assert!(rootfs_add_seen, "ADD <oci-ref> rootfs should be parsed");
+    assert!(flavor_label_seen, "flavor LABEL should be parsed");
     assert!(entrypoint_seen, "ENTRYPOINT should be parsed");
     assert_eq!(expose_tcp_count, 2, "two EXPOSE …/tcp expected");
     // FROM is the kernel reference under the new spec.
@@ -108,8 +115,7 @@ TIMEZONE Europe/Paris
 fn appliance_pattern_shell_form() {
     let src = "\
 FROM imagilux/kernel-linux:7.0
-BOOTLOADER none
-ROOTFS none
+LABEL org.imagilux.umf.flavor=uki
 ENTRYPOINT /myapp
 
 ADD myapp /myapp
@@ -196,7 +202,6 @@ FROM debian:bookworm AS builder
 RUN make
 
 FROM scratch
-ROOTFS alpine:3.21
 ADD --from=builder /app /app
 ";
     let ast = parse(src).expect("parse should succeed");
@@ -240,6 +245,54 @@ fn add_without_from_has_no_from() {
         })
         .expect("ADD present");
     assert!(add.from.is_none());
+}
+
+#[test]
+fn add_oci_ref_source_is_oci() {
+    // A ref-shaped bare source (a `:tag`) is an external OCI image — the rootfs
+    // mechanism, replacing the removed ROOTFS directive. No `--from` needed.
+    let src = "FROM imagilux/kernel-linux:7.0\nADD imagilux/rootfs:v7.0 /\n";
+    let ast = parse(src).expect("parse should succeed");
+    let add = ast.stages[0]
+        .directives
+        .iter()
+        .find_map(|d| match d {
+            Directive::Add(a) => Some(a),
+            _ => None,
+        })
+        .expect("ADD present");
+    match &add.source {
+        AddSource::Oci(r) => assert_eq!(r.value.as_str(), "imagilux/rootfs:v7.0"),
+        other => panic!("expected OCI source, got {other:?}"),
+    }
+    assert!(add.from.is_none(), "a bare OCI source carries no --from");
+}
+
+#[test]
+fn add_source_scheme_and_path_discrimination() {
+    // `oci://` (and `https+oci://`) force an OCI source; a `./`-prefixed source
+    // is a local path even though the OCI heuristic would otherwise fire.
+    let ast = parse(
+        "FROM scratch\nADD oci://alpine:3.21 /\nADD ./local:weird /etc/x\nADD https://h/x.tar.gz /opt\n",
+    )
+    .expect("parse should succeed");
+    let adds: Vec<_> = ast.stages[0]
+        .directives
+        .iter()
+        .filter_map(|d| match d {
+            Directive::Add(a) => Some(a),
+            _ => None,
+        })
+        .collect();
+    assert!(matches!(adds[0].source, AddSource::Oci(_)), "oci:// → Oci");
+    assert!(
+        matches!(adds[1].source, AddSource::Path(_)),
+        "./ prefix → Path even with a colon",
+    );
+    assert!(
+        matches!(adds[2].source, AddSource::Url(_)),
+        "https:// → Url"
+    );
 }
 
 #[test]
@@ -612,10 +665,13 @@ fn from_with_host_and_port_is_accepted() {
 }
 
 #[test]
-fn rootfs_invalid_ref_is_rejected() {
-    let src = "FROM scratch\nROOTFS Alpine:3.21\n";
+fn rootfs_directive_is_removed() {
+    // `ROOTFS` was removed in 0.5.0; the parser emits a migration diagnostic
+    // pointing at the `ADD --from=<ref> / /` replacement.
+    let src = "FROM scratch\nROOTFS alpine:3.21\n";
     let diag = first_diag(src);
     assert!(diag.message.contains("ROOTFS"));
+    assert!(diag.message.contains("removed"));
 }
 
 #[test]
@@ -702,16 +758,13 @@ fn timezone_utc_is_accepted() {
 }
 
 #[test]
-fn bootloader_none_parses() {
-    // BOOTLOADER none (UKI packaging) parses; bootable coherence is a
-    // build-time introspection concern, not a parse-time one.
+fn bootloader_directive_is_removed() {
+    // `BOOTLOADER` was removed in 0.5.0; packaging is now a flavor LABEL, so
+    // the parser emits a migration diagnostic.
     let src = "FROM imagilux/kernel-linux:7.0\nBOOTLOADER none\nENTRYPOINT /app\n";
-    let ast = parse(src).expect("BOOTLOADER none should parse");
-    let has_bootloader = ast.stages[0]
-        .directives
-        .iter()
-        .any(|d| matches!(d, Directive::Bootloader(b) if matches!(b.kind, BootloaderKind::None)));
-    assert!(has_bootloader, "BOOTLOADER none should be parsed");
+    let diag = first_diag(src);
+    assert!(diag.message.contains("BOOTLOADER"));
+    assert!(diag.message.contains("removed"));
 }
 
 #[test]

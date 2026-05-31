@@ -10,9 +10,9 @@
 //!   (issue #8) — the validator here can only see source. So a bootable build
 //!   whose `FROM` resolves to a non-kernel image passes the validator, but the
 //!   builder rejects it when it introspects the label and finds type ≠ kernel.
-//! - `ADD --from=<stage>` reference checking. The grammar currently drops the
-//!   `--from` on the floor (see `grammar.rs` "Known limitations"), so there's
-//!   nothing to check yet.
+//! - `ADD --from=<stage>` reference checking — confirming the named stage
+//!   exists. The grammar parses `--from` (stage name or image ref), but
+//!   cross-stage existence isn't validated here yet.
 //!
 //! The checks here are pure functions over the AST and require no IO.
 
@@ -64,9 +64,9 @@ fn validate_stage(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
 /// Reject more than one of any directive that's structurally singular.
 ///
 /// Per `docs/specification.md`, the following accept at most one instance per
-/// stage: BOOTLOADER, ROOTFS, ENTRYPOINT, HOSTNAME, LOCALE, TIMEZONE.
-/// Multi-instance directives (LABEL, ENV, ARG, RUN, ADD, EXPOSE, ENABLE,
-/// DISABLE, SHELL, USER, WORKDIR) are not checked here.
+/// stage: ENTRYPOINT, HOSTNAME, LOCALE, TIMEZONE. Multi-instance directives
+/// (LABEL, ENV, ARG, RUN, ADD, EXPOSE, ENABLE, DISABLE, SHELL, USER, WORKDIR)
+/// are not checked here.
 fn check_no_duplicate_singletons(stage: &Stage, diagnostics: &mut Vec<Diagnostic>) {
     let mut firsts: HashMap<SingletonKind, Span> = HashMap::new();
     for directive in &stage.directives {
@@ -92,17 +92,14 @@ fn check_no_duplicate_singletons(stage: &Stage, diagnostics: &mut Vec<Diagnostic
     }
 }
 
-// Bootable / kernel / bootloader coherence (e.g. `FROM scratch` can't be
-// bootable, BOOTLOADER only applies to a kernel FROM) is checked at build time
-// by the builder's L0 introspection, which can read the resolved `FROM`
-// artifact's `type` label — the parser sees only source text and can't.
+// Bootable / kernel coherence (e.g. `FROM scratch` can't be bootable) is checked
+// at build time by the builder's L0 introspection, which can read the resolved
+// `FROM` artifact's `type` label — the parser sees only source text and can't.
 
 // ----- internal classification helpers -----
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum SingletonKind {
-    Bootloader,
-    Rootfs,
     Entrypoint,
     Hostname,
     Locale,
@@ -112,8 +109,6 @@ enum SingletonKind {
 impl SingletonKind {
     const fn label(self) -> &'static str {
         match self {
-            Self::Bootloader => "BOOTLOADER",
-            Self::Rootfs => "ROOTFS",
             Self::Entrypoint => "ENTRYPOINT",
             Self::Hostname => "HOSTNAME",
             Self::Locale => "LOCALE",
@@ -124,8 +119,6 @@ impl SingletonKind {
 
 const fn singleton_kind(d: &Directive) -> Option<SingletonKind> {
     Some(match d {
-        Directive::Bootloader(_) => SingletonKind::Bootloader,
-        Directive::Rootfs(_) => SingletonKind::Rootfs,
         Directive::Entrypoint(_) => SingletonKind::Entrypoint,
         Directive::Hostname(_) => SingletonKind::Hostname,
         Directive::Locale(_) => SingletonKind::Locale,
@@ -172,15 +165,15 @@ mod tests {
 
     #[test]
     fn simple_container_validates_clean() {
-        ok("FROM alpine:3.21\nROOTFS alpine:3.21\nENTRYPOINT none\nRUN apk add nginx\n");
+        ok("FROM alpine:3.21\nENTRYPOINT none\nRUN apk add nginx\n");
     }
 
     #[test]
     fn full_bootable_validates_clean() {
         ok("\
 FROM imagilux/kernel-linux:7.0
-BOOTLOADER systemd-boot
-ROOTFS debian:bookworm
+LABEL org.imagilux.umf.flavor=systemd-boot
+ADD debian:bookworm /
 ENTRYPOINT systemd
 ");
     }
@@ -189,8 +182,7 @@ ENTRYPOINT systemd
     fn minimal_appliance_validates_clean() {
         ok("\
 FROM imagilux/kernel-linux:7.0
-BOOTLOADER none
-ROOTFS none
+LABEL org.imagilux.umf.flavor=uki
 ENTRYPOINT /myapp
 ADD myapp /myapp
 ");
@@ -215,21 +207,21 @@ ADD myapp /myapp
     }
 
     #[test]
-    fn rootfs_on_non_scratch_is_allowed() {
-        ok("FROM debian:bookworm\nROOTFS debian:bookworm\n");
+    fn add_from_image_validates_clean() {
+        ok("FROM imagilux/kernel-linux:7.0\nADD debian:bookworm /\nENTRYPOINT systemd\n");
     }
 
     #[test]
     fn appliance_with_rootfs_validates_clean() {
-        // An appliance (binary ENTRYPOINT) runs as PID 1 on top of a rootfs;
-        // ROOTFS is Optional for every bootable build, not forbidden (#160).
-        ok("FROM imagilux/kernel-linux:7.0\nROOTFS debian:bookworm\nENTRYPOINT /myapp\n");
+        // An appliance (binary ENTRYPOINT) runs as PID 1 on top of a rootfs
+        // pulled with `ADD --from=<image>`; both are valid together (#160).
+        ok("FROM imagilux/kernel-linux:7.0\nADD debian:bookworm /\nENTRYPOINT /myapp\n");
     }
 
     #[test]
     fn appliance_exec_form_with_rootfs_validates_clean() {
         ok(
-            "FROM imagilux/kernel-linux:7.0\nROOTFS debian:bookworm\nENTRYPOINT [\"/myapp\", \"--flag\"]\n",
+            "FROM imagilux/kernel-linux:7.0\nADD debian:bookworm /\nENTRYPOINT [\"/myapp\", \"--flag\"]\n",
         );
     }
 

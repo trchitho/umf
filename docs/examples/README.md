@@ -10,10 +10,10 @@ each an ordinary **container** build that publishes an OCI artifact:
 | [`rootfs/`](rootfs/Containerfile) | a neutral [FHS 3.0](https://refspecs.linuxfoundation.org/FHS_3.0/fhs/index.html) root filesystem | `rootfs` |
 
 There is no special "kernel mode" or "rootfs mode": `umf build` infers the
-container shape purely from the *absence* of `FIRMWARE`, and the
-`org.imagilux.umf.type` label is the only thing that distinguishes the outputs.
-Each is a normal OCI image, resolved through the same `registry → cache →
-source` chain as everything else.
+container shape purely from what `FROM` resolves to (a base image or `scratch`,
+not a kernel), and the `org.imagilux.umf.type` label is the only thing that
+distinguishes the outputs. Each is a normal OCI image, resolved through the same
+`registry → cache → source` chain as everything else.
 
 ## Build and publish
 
@@ -33,14 +33,14 @@ umf build --tag registry.bitswalk.net/examples/rootfs-fhs:1.0 --push docs/exampl
 ## Composing them into a bootable image
 
 A downstream bootable build references the kernel via `FROM` and the rootfs via
-`ROOTFS`. `FROM` resolving to a `type=kernel` artifact is what unlocks the boot
-chain (`FIRMWARE`/`BOOTLOADER`/`ROOTFS`):
+a bare `ADD <oci-ref> /`. `FROM` resolving to a `type=kernel` artifact is what
+marks the build bootable; boot packaging is chosen with a stock
+`LABEL org.imagilux.umf.flavor` (`systemd-boot` or `uki`):
 
 ```dockerfile
 FROM registry.bitswalk.net/examples/linux:7.0
-FIRMWARE uefi
-BOOTLOADER systemd-boot
-ROOTFS registry.bitswalk.net/examples/rootfs-fhs:1.0
+ADD registry.bitswalk.net/examples/rootfs-fhs:1.0 /
+LABEL org.imagilux.umf.flavor=systemd-boot
 ENTRYPOINT systemd
 ```
 
@@ -50,11 +50,11 @@ projects it to a disk and boots it (QEMU/Cloud Hypervisor or bare metal).
 ## A note on `FROM scratch`
 
 The recipes here use real base images (`debian:bookworm-slim`, `busybox:1.36-musl`)
-rather than the `FROM scratch` + `ROOTFS <distro>` shape: the build engine does
-not yet support `FROM scratch` (it returns *"FROM scratch is not supported yet
+rather than the `FROM scratch` + `ADD <oci-ref> /` shape: the build engine
+does not yet support `FROM scratch` (it returns *"FROM scratch is not supported yet
 — use a non-scratch base image"*). When that lands, a producer build can start
-from nothing and pull its userland via `ROOTFS`; until then these examples are
-the working, end-to-end-validated shape.
+from nothing and pull its userland via `ADD <oci-ref> /`; until then these
+examples are the working, end-to-end-validated shape.
 
 ## A note on network during `RUN`
 

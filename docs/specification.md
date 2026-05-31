@@ -11,13 +11,13 @@ For the project pitch, design rationale, and target matrix, see [Overview](index
 The build pipeline processes directives in a strict dependency order; each phase contributes to the OCI image. For bootable builds the kernel binaries come from the artifact referenced by `FROM` — there is no separate `KERNEL` directive.
 
 ```
-ROOTFS (L1) → kernel install from FROM (L2) → initramfs (L3, init-system builds only) → RUN/ADD/... (L4+)
+ADD <oci-ref> / userland (L1) → kernel install from FROM (L2) → initramfs (L3, init-system builds only) → RUN/ADD/... (L4+)
         └─ umf build emits a plain OCI image (type=bootable);  L0 (boot partition) is laid down later by umf compile
 ```
 
-- **L1** — Root filesystem: distro-specific base rootfs unpacked onto the build's staging tree.
+- **L1** — Root filesystem: the base userland is added with `ADD <oci-ref> /`, which unpacks the referenced OCI image's filesystem onto the build's staging tree. There is no `ROOTFS` directive; the rootfs is a stock `ADD` of a base image (resolved through the same chain `FROM` uses).
 - **L2** — Kernel: the `FROM` artifact (a kernel OCI image) is pulled and its `boot/vmlinuz-*` and `lib/modules/*` payload is installed onto L1.
-- **L3** — Initramfs: generated implicitly from L2's modules and L1's filesystem context when `ENTRYPOINT` is an init system (`systemd` or `openrc`), and shipped inside the image rootfs. Skipped when `ENTRYPOINT` is a binary path (appliance shape) — the kernel jumps straight to the binary via `init=`. There is no separate INITRD directive; the builder picks the generator (dracut, mkinitramfs, mkinitfs, …) based on `ENTRYPOINT` and ROOTFS.
+- **L3** — Initramfs: generated implicitly from L2's modules and L1's filesystem context when `ENTRYPOINT` is an init system (`systemd` or `openrc`), and shipped inside the image rootfs. Skipped when `ENTRYPOINT` is a binary path (appliance shape) — the kernel jumps straight to the binary via `init=`. There is no separate INITRD directive; the builder picks the generator (dracut, mkinitramfs, mkinitfs, …) based on `ENTRYPOINT`.
 - **L4+** — User-space layers: RUN, ADD, ENV, etc. Each directive that produces a filesystem diff becomes one content-addressed layer; subsequent builds reuse layers whose input hash (the directive text plus the input context) matches a previously-emitted blob.
 
 `umf build` emits all of the above as a **plain OCI image** (`org.imagilux.umf.type=bootable`) carrying a [boot manifest](#boot-manifest-labels). **L0 — the boot partition** (GPT/ESP, plus a classic bootloader entry or a UKI) is *not* a build layer: it is laid down by `umf compile`, which projects the image into a disk on demand. Firmware (OVMF for a VM, the hardware's own on bare metal) is supplied at run/deploy time, never built in. UMF is UEFI-only (GPT/ESP, FAT32); BIOS / MBR is not supported.
@@ -26,7 +26,7 @@ Container builds skip L1–L3 (and L0) entirely: `FROM <image>` (or `FROM scratc
 
 ## Artifact Resolution
 
-Every reference to an OCI artifact — `FROM`, `BOOTLOADER`, `ROOTFS` — follows the same resolution chain:
+Every reference to an OCI artifact — `FROM`, `ADD <oci-ref>` — follows the same resolution chain:
 
 ```
 Registry lookup → Local cache → Build from source
@@ -44,7 +44,7 @@ The rule is single-sourced from the FROM type, rather than per-directive exclusi
 
 - **`FROM scratch`** — blank starting point. A container build: user-space layers (RUN, ADD, ENV, …) stack on top to construct the artifact from nothing. It has no kernel, so it is never bootable.
 - **`FROM` resolves to a container-shaped artifact** (no boot chain — `org.imagilux.umf.type=container` or label absent) — a container build. RUN executes in a container; user-space directives layer on top.
-- **`FROM` resolves to a kernel artifact** (`org.imagilux.umf.type=kernel`) — a bootable build: using a kernel as the base is exactly what makes the build bootable. Its `boot/vmlinuz-*` and `lib/modules/*` are installed at L2 (see [Build Order](#build-order)), `BOOTLOADER` / `ROOTFS` are unlocked, and RUN executes in a micro-VM. The result is `type=bootable`.
+- **`FROM` resolves to a kernel artifact** (`org.imagilux.umf.type=kernel`) — a bootable build: using a kernel as the base is exactly what makes the build bootable. Its `boot/vmlinuz-*` and `lib/modules/*` are installed at L2 (see [Build Order](#build-order)), the userland is added with `ADD <oci-ref> /` and boot packaging is selected with the `org.imagilux.umf.flavor` label, and RUN executes in a micro-VM. The result is `type=bootable`.
 - **`FROM` resolves to a bootable image** (`org.imagilux.umf.type=bootable`) — **valid**: a bootable image is a regular OCI image, so it can be extended like any base, and the result stays bootable. (It can also be projected straight to a disk with `umf compile`.) The old `type=vm` no longer exists — a projected disk is never an OCI artifact.
 
 Kernel and rootfs publishing are themselves ordinary container builds. A kernel build `FROM`s either `scratch` (and fetches, compiles, and installs the kernel through RUN steps) or a pre-built kernel-build-env (and runs a build script over the supplied `.config`). Either way, it writes `boot/vmlinuz-<release>` and `lib/modules/<release>/` to its filesystem and labels itself `org.imagilux.umf.type=kernel`. The output is a regular OCI image — what makes it a "kernel artifact" is the label plus the file layout, not a special build mode. Downstream bootable builds reference it via `FROM` exactly like any other OCI image. The same shape applies to rootfs and bootloader publishing.
@@ -63,9 +63,9 @@ A **bootable OS image** — one built `FROM` a `type=kernel` artifact — carrie
 | `org.imagilux.umf.kernel.cmdline` | Extra kernel cmdline appended at projection | the appliance `init=<path> [-- args]` fragment; empty for init systems |
 | `org.imagilux.umf.initramfs` | Path to the generated initramfs within the rootfs | absent ⇒ appliance (no initramfs) |
 | `org.imagilux.umf.rootfs.fs` | Root-partition filesystem the projector formats | `squashfs` · `erofs` · `ext4` |
-| `org.imagilux.umf.bootloader` | Kernel packaging the projector applies | `systemd-boot` / `grub` (classic) · `none` (UKI) |
+| `org.imagilux.umf.flavor` | Boot packaging the projector applies | `systemd-boot` (classic) · `uki` (Unified Kernel Image); `grub` reserved |
 
-The `root=` / `rootfstype=` / console portions of the kernel command line are derived by the projector from the partition layout and `rootfs.fs`; only `kernel.cmdline` is carried on the image. Because the disk is derived entirely from these labels plus the image's ordinary layers, the same OCI image is both a `podman`-runnable container **and** a projectable bootable artifact — "bootable" is additive metadata, not a distinct artifact kind.
+Unlike the other rows, which the builder emits, `org.imagilux.umf.flavor` is authored directly as a normal `LABEL` (see the [LABEL](#label) directive). `umf compile` reads it: **absent ⇒ `systemd-boot` (classic), with a warning**; an unrecognised value is an error. The `root=` / `rootfstype=` / console portions of the kernel command line are derived by the projector from the partition layout and `rootfs.fs`; only `kernel.cmdline` is carried on the image. Because the disk is derived entirely from these labels plus the image's ordinary layers, the same OCI image is both a `podman`-runnable container **and** a projectable bootable artifact — "bootable" is additive metadata, not a distinct artifact kind.
 
 ## Multi-Stage Builds
 
@@ -82,7 +82,7 @@ WORKDIR /src
 RUN cargo build --release
 
 FROM scratch
-ROOTFS alpine:3.21
+ADD alpine:3.21 /
 ADD --from=build /src/target/release/myapp /usr/local/bin/myapp
 ENTRYPOINT ["/usr/local/bin/myapp"]
 ```
@@ -134,7 +134,7 @@ References the starting OCI artifact for the build. What `FROM` resolves to **is
 - **Container build**: `FROM` is a base image; `scratch` means no base — user-space layers stack on top of an empty filesystem.
 - **Bootable build**: `FROM` resolves to a kernel artifact (`org.imagilux.umf.type=kernel`) — that is what makes the build bootable. The builder installs `boot/vmlinuz-*` and `lib/modules/*` from the resolved artifact onto L1 as part of the L2 kernel install phase. A `type=bootable` image is itself a valid `FROM` — extend it like any base; the result stays bootable.
 
-Mismatches are rejected at build start: e.g. a boot-chain directive (`BOOTLOADER`, `ROOTFS`) on a `FROM scratch` or a container base (no kernel source).
+Mismatches are rejected at build start: e.g. a bootable-only `org.imagilux.umf.flavor` label on a `FROM scratch` or a container base (no kernel source).
 
 #### Example
 
@@ -148,11 +148,12 @@ FROM ubuntu:24.04
 FROM scratch
 ```
 
-Bootable build:
+Bootable build (userland added with `ADD <oci-ref>`, packaging chosen by a `LABEL`):
 
 ```dockerfile
 FROM imagilux/kernel-linux:7.0
-BOOTLOADER systemd-boot
+ADD debian:bookworm /
+LABEL org.imagilux.umf.flavor=systemd-boot
 ```
 
 ### LABEL
@@ -207,40 +208,21 @@ Build-time only variables. Not kept in the final image.
 ARG <name>=<default>
 ```
 
-### BOOTLOADER
+### Boot chain (no dedicated directives)
 
-| Property | Value |
-|----------|-------|
-| Status   | Optional (bootable builds) |
-| Values   | `grub` \| `systemd-boot` \| `none` |
-| Default  | `systemd-boot` |
+The boot chain has zero custom directives. A bootable build is a plain OCI build that `FROM`s a kernel artifact and expresses everything else in stock OCI primitives:
 
-Selects how the kernel is loaded:
+- **Userland** is added with `ADD <oci-ref> /` (see [ADD](#add)). The referenced image is resolved through the same chain `FROM` uses; its filesystem becomes the root userland at L1. There is no `ROOTFS` directive.
+- **Boot packaging** is selected with a normal `LABEL org.imagilux.umf.flavor` on the image (see [Boot-manifest labels](#boot-manifest-labels)): `systemd-boot` for a classic bootloader, `uki` for a Unified Kernel Image. `grub` is reserved (not yet implemented by the projector). There is no `BOOTLOADER` directive. `umf compile` reads the label and assembles the boot partition accordingly: absent defaults to `systemd-boot` with a warning; an unrecognised value is an error.
 
-- `systemd-boot` / `grub` — **classic**: the chosen bootloader is installed on the L0 boot partition and loads the kernel + initramfs via a loader entry.
-- `none` — **UKI** (Unified Kernel Image): no bootloader. The kernel, initramfs, and command line are wrapped in a single `systemd-stub` `.efi` placed at the ESP fallback path, which the firmware boots directly. UMF assembles the UKI at **compile** time (via `ukify`), using the kernel from `FROM`, the initramfs (when the ENTRYPOINT is an init system), and the computed command line (`root=…`, plus `init=<binary>` for a binary ENTRYPOINT). Classic-vs-UKI is decided by this value alone — the `FROM` kernel artifact is unchanged either way.
+For the classic flavor, `umf compile` reads the bootloader `.efi` from inside the image rootfs (`/usr/lib/systemd/boot/efi/<arch>.efi`, e.g. from the userland's own systemd-boot package). There is no host fallback and no override flag: a classic-flavor image that ships no bootloader is an error (switch to `flavor=uki`, or install systemd-boot into the rootfs). For `uki`, the kernel, initramfs, and command line are wrapped in a single `systemd-stub` `.efi` placed at the ESP fallback path, which the firmware boots directly; UMF assembles the UKI at compile time (no bootloader needed).
 
 #### Example
 
 ```dockerfile
-BOOTLOADER systemd-boot   # classic
-BOOTLOADER none           # UKI — firmware boots the kernel .efi directly
-```
-
-### ROOTFS
-
-| Property | Value |
-|----------|-------|
-| Status   | Optional |
-| Values   | `distribution:release` \| `none` |
-| Default  | `none` |
-
-Unpacks a distro-specific root filesystem onto the root partition (L1). This provides the base userland (package manager, libc, core utilities) without a kernel.
-
-#### Example
-
-```dockerfile
-ROOTFS <distribution>:<release>
+FROM imagilux/kernel-linux:7.0
+ADD debian:bookworm /                 # userland (was the ROOTFS directive)
+LABEL org.imagilux.umf.flavor=systemd-boot   # classic; use uki for a Unified Kernel Image
 ```
 
 ### SHELL
@@ -317,11 +299,18 @@ RUN --mount=type=secret,id=<id>,target=<path> <command>
 | Status   | Optional |
 | Multiple | Yes |
 
-Single source-to-destination copy primitive. Source may be:
+Single source-to-destination copy primitive. The source **type** is auto-detected from its form (in this order):
 
-- a local path (file or directory in the build context),
-- an HTTP/HTTPS URL — the resource is fetched and, if it's a recognised archive (`.tar`, `.tar.gz`, `.tar.xz`, `.zip`), extracted to the destination,
-- a stage-relative path when paired with `--from=<stage>` (see [Multi-Stage Builds](#multi-stage-builds)).
+- an explicit scheme: `oci://<ref>` or `https+oci://<ref>` is an **OCI image**, resolved through the same `registry → cache → source` chain `FROM` uses;
+- `http://` or `https://` is a **remote blob** (a URL); the resource is fetched and, if it's a recognised archive (`.tar`, `.tar.gz`, `.tar.xz`, `.zip`), extracted to the destination;
+- a `./`, `../`, `/`, or `~/`-prefixed source is a **local path** (file or directory in the build context);
+- a bare source carrying a `:tag` or `@digest` (e.g. `debian:bookworm`, `registry.example.com/rootfs:1.0`, `name@sha256:…`) is an **OCI image** by shape heuristic. A leading `/` alone is **not** a signal here, local paths have one too; for a bare-name image with no tag, use the explicit `oci://<name>` form.
+
+After fetch, the content is confirmed by magic-number fingerprinting (a Rust-native `file(1)`-style sniffer), so a mislabeled source (e.g. a URL that turns out not to be the expected archive) is caught.
+
+`ADD <oci-ref> /` is the canonical way to lay down a base userland in a bootable build (it replaces the former `ROOTFS` directive): an external OCI image is a **bare `ADD` source**, never a `--from`.
+
+`--from=<stage>` is **stage-only**: it copies from an earlier **build stage** in this file (a bare stage name, e.g. `build`), exactly like Docker's `COPY --from=<stage>` (see [Multi-Stage Builds](#multi-stage-builds)). It is never used for an external image.
 
 Trailing `/` on the destination forces directory semantics — `ADD foo /target/` always treats `/target` as a directory. Relative destinations are resolved against the current `WORKDIR`.
 
@@ -330,6 +319,7 @@ Trailing `/` on the destination forces directory semantics — `ADD foo /target/
 ```dockerfile
 ADD <source> <destination>
 ADD --from=<stage> <source> <destination>
+ADD <oci-ref> /
 ```
 
 ### ENTRYPOINT
@@ -455,4 +445,13 @@ TIMEZONE <timezone>
 
 ---
 
-*Spec version 0.4.0 (draft). The reference implementation lives in the same repository as this document; spec changes and the implementation that matches them ship together. Directives, defaults, and semantics are still subject to revision until v1.0.*
+## Migrating to 0.5.0
+
+0.5.0 removes the `BOOTLOADER` and `ROOTFS` directives; the boot chain is now expressed in stock OCI primitives.
+
+- `BOOTLOADER <x>` becomes `LABEL org.imagilux.umf.flavor=<systemd-boot|uki>`. Map the old `none` (UKI) to `uki`; `systemd-boot` / `grub` (classic) keep their names (`grub` is reserved). Omitting the label defaults to `systemd-boot` with a warning.
+- `ROOTFS <ref>` becomes `ADD <ref> /` (a bare `ADD` source, not `--from`).
+
+---
+
+*Spec version 0.5.0 (draft). The reference implementation lives in the same repository as this document; spec changes and the implementation that matches them ship together. Directives, defaults, and semantics are still subject to revision until v1.0.*

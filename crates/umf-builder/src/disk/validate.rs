@@ -3,13 +3,12 @@
 //! Pulls the single build [`Stage`] out of the AST, enforces the bootable-build
 //! preconditions (single stage, `FROM` is a reference — the builder confirms it
 //! resolves to a kernel artifact via L0 introspection), and extracts the
-//! directives [`build_vm`](super::build_vm) consumes (BOOTLOADER, ROOTFS,
+//! directives [`build_vm`](super::build_vm) consumes (the `flavor` LABEL and
 //! ENTRYPOINT). [`check_unwired_directives`] rejects directives not yet wired
 //! into the bootable target.
 
-use umf_core::ast::{
-    Ast, BootloaderKind, Directive, EntrypointInit, FromSource, RootfsSource, Stage,
-};
+use umf_core::ast::{AddSource, Ast, Directive, EntrypointInit, FromSource, Stage};
+use umf_core::label;
 
 use super::DiskBuildError;
 
@@ -27,31 +26,21 @@ pub(super) fn validate_ast_for_vm(ast: &Ast) -> Result<&Stage, DiskBuildError> {
     }
 }
 
-pub(super) fn pick_bootloader(stage: &Stage) -> BootloaderKind {
-    for directive in &stage.directives {
-        if let Directive::Bootloader(b) = directive {
-            return b.kind.clone();
-        }
-    }
-    // Spec default — see specification.md BOOTLOADER section.
-    BootloaderKind::SystemdBoot
-}
-
-/// Pull the `ROOTFS <distribution>:<release>` directive out of the stage.
+/// Pull the boot-packaging flavor from a `LABEL org.imagilux.umf.flavor`
+/// directive on the stage.
 ///
-/// Returns `Some(reference)` for `ROOTFS <ref>`, and `None` for either an
-/// absent directive or the explicit `ROOTFS none` value (both mean "no L1
-/// userland", e.g. appliance builds).
-pub(super) fn pick_rootfs(stage: &Stage) -> Option<&str> {
+/// Returns the flavor value plus whether it was defaulted (label absent), so
+/// the caller can warn. Default: `systemd-boot` (classic) — the common case;
+/// `umf compile` validates the value and fails on an unrecognised one.
+pub(super) fn pick_flavor(stage: &Stage) -> (&str, bool) {
     for directive in &stage.directives {
-        if let Directive::Rootfs(r) = directive {
-            return match &r.source {
-                RootfsSource::Reference(spanned) => Some(spanned.value.as_str()),
-                RootfsSource::None => None,
-            };
+        if let Directive::Label(l) = directive
+            && l.key.value.as_str() == label::FLAVOR
+        {
+            return (l.value.value.as_str(), false);
         }
     }
-    None
+    ("systemd-boot", true)
 }
 
 /// Pull the `ENTRYPOINT <init>` directive out of the stage.
@@ -67,10 +56,8 @@ pub(super) fn pick_entrypoint(stage: &Stage) -> Option<&EntrypointInit> {
 pub(super) fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildError> {
     for directive in &stage.directives {
         match directive {
-            // Already handled or harmless metadata.
-            Directive::Bootloader(_)
-            | Directive::Rootfs(_)
-            | Directive::Label(_)
+            // Handled elsewhere or harmless metadata / runtime config.
+            Directive::Label(_)
             | Directive::Env(_)
             | Directive::Arg(_)
             | Directive::Entrypoint(_)
@@ -79,16 +66,25 @@ pub(super) fn check_unwired_directives(stage: &Stage) -> Result<(), DiskBuildErr
             | Directive::Disable(_)
             | Directive::Hostname(_)
             | Directive::Locale(_)
-            | Directive::Timezone(_) => {}
+            | Directive::Timezone(_)
+            | Directive::Run(_) => {}
 
-            Directive::Run(_) => {}
-            Directive::Add(_)
-            | Directive::Shell(_)
-            | Directive::User(_)
-            | Directive::Workdir(_) => {
+            // `ADD <oci-ref> <dst>` (an OCI image) supplies the base userland
+            // (the rootfs) and is wired. Every other ADD form (local path, URL,
+            // `--from=<stage>`) is not, in this single-stage release.
+            Directive::Add(add) => {
+                if !matches!(add.source, AddSource::Oci(_)) {
+                    return Err(DiskBuildError::DirectiveNotWired {
+                        directive: "ADD",
+                        hint: "only `ADD <oci-ref> <dst>` (an OCI image userland) is wired into the bootable target; local / URL / `--from=<stage>` ADD lands in a follow-up",
+                    });
+                }
+            }
+
+            Directive::Shell(_) | Directive::User(_) | Directive::Workdir(_) => {
                 return Err(DiskBuildError::DirectiveNotWired {
                     directive: directive_name(directive),
-                    hint: "lands in a follow-up — ADD / SHELL / USER / WORKDIR are not yet wired into the bootable target",
+                    hint: "SHELL / USER / WORKDIR are not yet wired into the bootable target",
                 });
             }
         }
@@ -101,8 +97,6 @@ fn directive_name(d: &Directive) -> &'static str {
         Directive::Label(_) => "LABEL",
         Directive::Env(_) => "ENV",
         Directive::Arg(_) => "ARG",
-        Directive::Bootloader(_) => "BOOTLOADER",
-        Directive::Rootfs(_) => "ROOTFS",
         Directive::Shell(_) => "SHELL",
         Directive::User(_) => "USER",
         Directive::Workdir(_) => "WORKDIR",

@@ -1,6 +1,5 @@
 ---
 source: tests/cli.rs
-assertion_line: 874
 expression: text
 ---
 {
@@ -24,28 +23,11 @@ expression: text
       "name": null,
       "directives": [
         {
-          "Rootfs": {
-            "source": {
-              "Reference": {
-                "value": "alpine:3.21",
-                "span": {
-                  "start": 24,
-                  "end": 35
-                }
-              }
-            },
-            "span": {
-              "start": 17,
-              "end": 35
-            }
-          }
-        },
-        {
           "Entrypoint": {
             "init": "None",
             "span": {
-              "start": 36,
-              "end": 51
+              "start": 17,
+              "end": 32
             }
           }
         },
@@ -55,15 +37,15 @@ expression: text
               "Shell": {
                 "value": "apk add --no-cache nginx",
                 "span": {
-                  "start": 56,
-                  "end": 80
+                  "start": 37,
+                  "end": 61
                 }
               }
             },
             "mounts": [],
             "span": {
-              "start": 52,
-              "end": 80
+              "start": 33,
+              "end": 61
             }
           }
         },
@@ -73,22 +55,22 @@ expression: text
               "Path": {
                 "value": "nginx.conf",
                 "span": {
-                  "start": 85,
-                  "end": 95
+                  "start": 66,
+                  "end": 76
                 }
               }
             },
             "destination": {
               "value": "/etc/nginx/nginx.conf",
               "span": {
-                "start": 96,
-                "end": 117
+                "start": 77,
+                "end": 98
               }
             },
             "from": null,
             "span": {
-              "start": 81,
-              "end": 117
+              "start": 62,
+              "end": 98
             }
           }
         },
@@ -97,15 +79,15 @@ expression: text
             "port": 80,
             "protocol": "Tcp",
             "span": {
-              "start": 118,
-              "end": 131
+              "start": 99,
+              "end": 112
             }
           }
         }
       ],
       "span": {
         "start": 0,
-        "end": 132
+        "end": 113
       }
     }
   ]

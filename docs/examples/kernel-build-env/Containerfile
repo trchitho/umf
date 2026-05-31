@@ -1,9 +1,10 @@
 # A reusable toolchain image for compiling the Linux kernel — the build
 # environment that the `kernel` example `FROM`s.
 #
-# An ordinary CONTAINER build (no FIRMWARE): it installs the compiler + kernel
-# build dependencies and labels itself a `kernel-build-env`. It is a normal OCI
-# image, resolved (like every component) through registry → cache → source.
+# An ordinary CONTAINER build (FROM a base image, not a kernel): it installs the
+# compiler + kernel build dependencies and labels itself a `kernel-build-env`. It
+# is a normal OCI image, resolved (like every component) through registry → cache
+# → source.
 #
 # Swap the toolchain freely — `clang lld llvm` instead of gcc, a vendor cross
 # compiler, etc. — and retag; downstream kernel builds just `FROM` the variant

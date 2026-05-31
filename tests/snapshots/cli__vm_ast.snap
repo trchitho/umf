@@ -1,6 +1,5 @@
 ---
 source: tests/cli.rs
-assertion_line: 891
 expression: text
 ---
 {
@@ -24,28 +23,49 @@ expression: text
       "name": null,
       "directives": [
         {
-          "Bootloader": {
-            "kind": "SystemdBoot",
+          "Label": {
+            "key": {
+              "value": "org.imagilux.umf.flavor",
+              "span": {
+                "start": 37,
+                "end": 60
+              }
+            },
+            "value": {
+              "value": "systemd-boot",
+              "span": {
+                "start": 61,
+                "end": 73
+              }
+            },
             "span": {
               "start": 31,
-              "end": 54
+              "end": 73
             }
           }
         },
         {
-          "Rootfs": {
+          "Add": {
             "source": {
-              "Reference": {
+              "Oci": {
                 "value": "debian:bookworm",
                 "span": {
-                  "start": 62,
-                  "end": 77
+                  "start": 78,
+                  "end": 93
                 }
               }
             },
+            "destination": {
+              "value": "/",
+              "span": {
+                "start": 94,
+                "end": 95
+              }
+            },
+            "from": null,
             "span": {
-              "start": 55,
-              "end": 77
+              "start": 74,
+              "end": 95
             }
           }
         },
@@ -53,8 +73,8 @@ expression: text
           "Entrypoint": {
             "init": "Systemd",
             "span": {
-              "start": 78,
-              "end": 96
+              "start": 96,
+              "end": 114
             }
           }
         },
@@ -63,20 +83,20 @@ expression: text
             "key": {
               "value": "org.imagilux.umf.author",
               "span": {
-                "start": 104,
-                "end": 127
+                "start": 122,
+                "end": 145
               }
             },
             "value": {
               "value": "test",
               "span": {
-                "start": 128,
-                "end": 132
+                "start": 146,
+                "end": 150
               }
             },
             "span": {
-              "start": 98,
-              "end": 132
+              "start": 116,
+              "end": 150
             }
           }
         },
@@ -85,8 +105,8 @@ expression: text
             "port": 80,
             "protocol": "Tcp",
             "span": {
-              "start": 134,
-              "end": 147
+              "start": 152,
+              "end": 165
             }
           }
         },
@@ -95,8 +115,8 @@ expression: text
             "port": 443,
             "protocol": "Tcp",
             "span": {
-              "start": 148,
-              "end": 162
+              "start": 166,
+              "end": 180
             }
           }
         },
@@ -105,13 +125,13 @@ expression: text
             "hostname": {
               "value": "webserver",
               "span": {
-                "start": 172,
-                "end": 181
+                "start": 190,
+                "end": 199
               }
             },
             "span": {
-              "start": 163,
-              "end": 181
+              "start": 181,
+              "end": 199
             }
           }
         },
@@ -120,20 +140,20 @@ expression: text
             "timezone": {
               "value": "Europe/Paris",
               "span": {
-                "start": 191,
-                "end": 203
+                "start": 209,
+                "end": 221
               }
             },
             "span": {
-              "start": 182,
-              "end": 203
+              "start": 200,
+              "end": 221
             }
           }
         }
       ],
       "span": {
         "start": 0,
-        "end": 204
+        "end": 222
       }
     }
   ]

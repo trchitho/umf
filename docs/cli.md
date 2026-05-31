@@ -55,11 +55,10 @@ Build a recipe into a **plain, layered OCI image** — container and bootable al
 | `--platform <os/arch>` | Bootable-target preflight today (`qemu-system-<arch>` detection); cross-arch container builds are a follow-up. |
 | `--metrics <text\|json\|none>` / `--metrics-output <PATH>` | Per-build summary — timings, layer count, total bytes. `text` to stderr (default), `json` for CI. |
 
-Bootable builds resolve their rootfs through these (optional — registry + cache otherwise):
+Bootable builds take the kernel from `FROM` and the rootfs from `ADD <oci-ref> /` in the recipe, both resolved through `registry → cache` (offline = already in the local OCI layout). There are no host-side override flags. One extra build flag is bootable-specific:
 
 | Flag | Purpose |
 |------|---------|
-| `--rootfs-ref <REF>` / `--rootfs-tarball <PATH>` | Rootfs artifact to pull, or an explicit tarball (air-gapped / tests). The kernel comes from `FROM`. |
 | `--staging-keep <PATH>` | Persist the unpacked staging tree after the build (debugging). |
 
 > Disk geometry (`--disk-size`, `--esp-size`) and bootloader selection are **projection** concerns — they live on [`umf compile`](#umf-compile), not `build`.
@@ -87,7 +86,8 @@ The disk is **local-only**: never an OCI artifact, never pushed.
 | `-o, --output <PATH>` | Write the raw disk here. Omit to write a content-addressed sidecar in the layout's block cache (a repeat compile is then a cache hit). |
 | `--disk-size <BYTES>` | Total disk image size. Default 2 GiB (sparse). |
 | `--esp-size <BYTES>` | EFI System Partition size. Default 500 MiB (per spec). |
-| `--bootloader-path <PATH>` | Explicit `systemd-bootx64.efi` to install on the ESP, overriding the host probe. Ignored for UKI (`BOOTLOADER none`). |
+
+For the classic flavor, the `systemd-boot` `.efi` is read from inside the image rootfs (`/usr/lib/systemd/boot/efi/<arch>.efi`): in-image only, no host fallback and no override flag. A classic-flavor image that ships no bootloader is an error (switch to `flavor=uki`, or install systemd-boot into the rootfs). `flavor=uki` needs no bootloader (ukify wraps the kernel).
 
 ```bash
 umf compile local/appliance:1.0 -o ./disk.raw   # raw disk to a file

@@ -140,24 +140,6 @@ enum Command {
         /// ignored otherwise.
         #[arg(long)]
         password_stdin: bool,
-        /// Bootable target: explicit path to a rootfs tarball (gzipped or plain),
-        /// short-circuiting the ROOTFS resolver chain. Useful for air-gapped
-        /// builds and tests.
-        #[arg(long, value_name = "PATH")]
-        rootfs_tarball: Option<PathBuf>,
-        /// Bootable build: OCI reference to a rootfs artifact (`type=rootfs`)
-        /// the resolver will try to pull when no override is given.
-        #[arg(long, value_name = "REF")]
-        rootfs_ref: Option<String>,
-        /// Hidden test seam: explicit path to a kernel tarball for the
-        /// FROM resolver. Not exposed in `--help`. Sovereign builds will
-        /// use the registry-URL replacement mechanism instead.
-        #[arg(long, value_name = "PATH", hide = true)]
-        from_kernel_path: Option<PathBuf>,
-        /// Hidden test seam: OCI ref to pull as the FROM kernel artifact.
-        /// Not exposed in `--help`.
-        #[arg(long, value_name = "REF", hide = true)]
-        from_kernel_ref: Option<String>,
         /// Bootable build: persist the unpacked staging tree at this path after
         /// the build finishes (otherwise it's dropped with the tempdir).
         /// Debugging aid.
@@ -193,10 +175,6 @@ enum Command {
         /// EFI System Partition size in bytes. Default 500 MiB (per spec).
         #[arg(long, value_name = "BYTES")]
         esp_size: Option<u64>,
-        /// Explicit path to a bootloader `.efi` (systemd-boot) to install on
-        /// the ESP, overriding the host probe. Ignored for UKI (BOOTLOADER none).
-        #[arg(long, value_name = "PATH")]
-        bootloader_path: Option<PathBuf>,
     },
     /// Execute a previously-built image. The target is detected from the
     /// image's `org.imagilux.umf.type` label: a container runs via the
@@ -635,10 +613,6 @@ pub fn run() -> ExitCode {
             insecure_registry,
             username,
             password_stdin,
-            rootfs_tarball,
-            rootfs_ref,
-            from_kernel_path,
-            from_kernel_ref,
             staging_keep,
             metrics,
             metrics_output,
@@ -653,10 +627,6 @@ pub fn run() -> ExitCode {
             insecure_registry,
             username: username.as_deref(),
             password_stdin,
-            rootfs_tarball: rootfs_tarball.as_deref(),
-            rootfs_ref: rootfs_ref.as_deref(),
-            from_kernel_path: from_kernel_path.as_deref(),
-            from_kernel_ref: from_kernel_ref.as_deref(),
             staging_keep: staging_keep.as_deref(),
             metrics,
             metrics_output: metrics_output.as_deref(),
@@ -666,13 +636,11 @@ pub fn run() -> ExitCode {
             output,
             disk_size,
             esp_size,
-            bootloader_path,
         } => finish(compile::run_compile(compile::CompileArgs {
             reference: &reference,
             output: output.as_deref(),
             disk_size,
             esp_size,
-            bootloader_path: bootloader_path.as_deref(),
             layout_dir_override,
         })),
         Command::Run {

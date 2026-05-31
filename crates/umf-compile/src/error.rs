@@ -9,9 +9,9 @@ use crate::filesystem::FilesystemError;
 /// Errors from the disk projector.
 #[derive(Debug, Error)]
 pub enum CompileError {
-    /// `BOOTLOADER none` builds a UKI, which requires `ukify`.
+    /// `flavor=uki` builds a UKI, which requires `ukify`.
     #[error(
-        "BOOTLOADER none builds a UKI, which requires `ukify` (systemd-ukify) on PATH; install systemd-ukify"
+        "flavor `uki` builds a UKI, which requires `ukify` (systemd-ukify) on PATH; install systemd-ukify"
     )]
     UkifyUnavailable,
 
@@ -76,14 +76,15 @@ pub enum CompileError {
     #[error("{0} resolves to an image index — pull a single-platform image first")]
     ImageIndex(String),
 
-    /// The boot manifest names a bootloader the projector can't install.
-    #[error("BOOTLOADER {0} is not supported by the projector (systemd-boot and none are)")]
+    /// The image's flavor label names a packaging the projector can't apply.
+    #[error("flavor `{0}` is not supported (expected `systemd-boot` or `uki`; `grub` is reserved)")]
     UnsupportedBootloader(String),
 
-    /// A classic bootloader is required but no binary could be found.
+    /// A classic bootloader is required but no binary could be found (not in the
+    /// image, not on the host, no override).
     #[error(
-        "BOOTLOADER {kind} needs a bootloader binary; none at `{tried}` — install systemd-boot \
-         or pass --bootloader-path"
+        "flavor `{kind}` needs a bootloader binary; none found ({tried}) — ship one in the \
+         image, install systemd-boot on the host, or pass --bootloader-path"
     )]
     BootloaderUnavailable {
         /// The bootloader kind from the manifest.

@@ -9,6 +9,8 @@ use umf_builder::host_requirements::{
     detect_all, detect_network_egress, verify_requirements,
 };
 use umf_core::architecture::Architecture;
+use umf_core::ast::{Ast, FromSource};
+use umf_oci::registry::ImageLayout;
 
 /// Print the host runtime report and, when `path` is given, a scoped
 /// "this build needs …" verdict.
@@ -48,7 +50,7 @@ pub(crate) fn run_doctor(path: Option<&Path>) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
                 Ok(ast) => {
-                    let required = compute_requirements(&ast);
+                    let required = compute_requirements(&ast, probe_bootable_cached(&ast));
                     println!("This build needs:");
                     if required.qemu {
                         println!(
@@ -89,6 +91,28 @@ pub(crate) fn run_doctor(path: Option<&Path>) -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Best-effort, cache-only bootable check for the doctor verdict: a `FROM`
+/// resolving to a cached `type=kernel` artifact. doctor does no network I/O, so
+/// an un-pulled kernel reads as "not bootable" here — the verdict is advisory,
+/// and `umf build` resolves the target authoritatively.
+fn probe_bootable_cached(ast: &Ast) -> bool {
+    let Some(stage) = ast.stages.first() else {
+        return false;
+    };
+    let FromSource::Reference(r) = &stage.from.source else {
+        return false;
+    };
+    let Ok(layout_dir) = crate::cli::util::default_layout_dir() else {
+        return false;
+    };
+    let Ok(layout) = ImageLayout::init(&layout_dir) else {
+        return false;
+    };
+    umf_builder::introspect::introspect(&layout, r.value.as_str())
+        .map(|p| p.kind.is_kernel())
+        .unwrap_or(false)
 }
 
 fn print_doctor_report(detected: &DetectedRuntimes) {

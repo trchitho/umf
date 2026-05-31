@@ -1,0 +1,50 @@
+---
+upgrade:
+  - |
+    **Spec 0.5.0 (breaking): the ``BOOTLOADER`` and ``ROOTFS`` directives are
+    removed.** The boot chain is now expressed entirely in stock OCI primitives,
+    so a bootable build carries no UMF-specific boot directives. Migrate existing
+    recipes:
+
+    * ``ROOTFS <ref>`` becomes ``ADD <ref> /`` (an OCI image is a first-class
+      ``ADD`` source now, pulled and unpacked through the same registry/cache
+      resolution ``FROM`` uses).
+    * ``BOOTLOADER systemd-boot`` becomes ``LABEL
+      org.imagilux.umf.flavor=systemd-boot``; ``BOOTLOADER none`` becomes
+      ``LABEL org.imagilux.umf.flavor=uki``.
+
+    The parser emits a migration diagnostic naming the replacement if it still
+    sees either keyword. Bootable-vs-container is inferred solely from what
+    ``FROM`` resolves to (a ``type=kernel`` artifact is bootable); no directive
+    marks a build bootable any more.
+  - |
+    The host-side override flags are **removed**: ``umf build``'s
+    ``--from-kernel-path`` / ``--from-kernel-ref`` / ``--rootfs-tarball`` /
+    ``--rootfs-ref`` and ``umf compile``'s ``--bootloader-path``. The kernel and
+    rootfs come from ``FROM`` / ``ADD <oci-ref>`` resolved through
+    ``registry -> cache`` (offline builds use the local OCI layout cache), and
+    the bootloader is read from inside the image (see below) -- the pipeline is
+    image-native, with no host-supplied inputs.
+features:
+  - |
+    An **OCI image is a first-class ``ADD`` source**: ``ADD <oci-ref> <dst>``
+    (e.g. ``ADD imagilux/rootfs:v7.0 /``) pulls and unpacks the image, alongside
+    local paths and ``http(s)://`` blobs. The source type is detected by scheme
+    (``oci://`` / ``https+oci://``) or, for a bare ref, by a ``:tag`` / ``@digest``
+    marker, and confirmed after fetch by a Rust-native magic-number sniffer
+    (``umf_oci::format``). ``ADD --from=`` is now stage-only (a cross-stage copy).
+    This is how a bootable build supplies its base userland (replacing ``ROOTFS``).
+  - |
+    Boot packaging is selected with the ``org.imagilux.umf.flavor`` image label
+    (``systemd-boot`` for a classic loader, ``uki`` for a Unified Kernel Image;
+    ``grub`` is reserved). ``umf compile`` reads it: an absent label defaults to
+    ``systemd-boot`` with a warning, an unrecognised value is an error. This
+    replaces the ``org.imagilux.umf.bootloader`` label (pre-0.5.0 images that
+    carry the old label still project, mapping ``none`` to ``uki``).
+  - |
+    For the classic flavor, ``umf compile`` reads the bootloader ``.efi`` from
+    **inside the image rootfs** (``/usr/lib/systemd/boot/efi/<arch>.efi``, e.g.
+    the userland's own ``systemd-boot`` package). There is no host fallback: a
+    classic-flavor image that ships no bootloader is an error (use ``flavor=uki``
+    or install systemd-boot into the rootfs). The in-image lookup is contained to
+    the rootfs, so a symlink escaping it is not followed.

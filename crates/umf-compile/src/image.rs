@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use tempfile::TempDir;
-use tracing::info;
+use tracing::{info, warn};
 use umf_core::architecture::Architecture;
 use umf_core::l0::L0Kind;
 use umf_core::label;
@@ -16,11 +16,6 @@ use umf_oci::registry::{ImageLayout, RegistryError};
 
 use crate::error::CompileError;
 use crate::partition::{DiskGeometry, DiskInputs, DiskProjection, project_disk};
-
-/// Host directory the distros' `systemd` packages install the systemd-boot EFI
-/// binaries into. Probed when the boot manifest selects `systemd-boot` and no
-/// explicit bootloader override is given.
-const SYSTEMD_BOOT_HOST_DIR: &str = "/usr/lib/systemd/boot/efi";
 
 /// Outcome of compiling a bootable-OS image into a disk.
 #[derive(Debug, Clone)]
@@ -32,8 +27,8 @@ pub struct CompileReport {
     /// Entrypoint mode from the boot manifest (`systemd` / `openrc` /
     /// `appliance` / `none`).
     pub entrypoint: String,
-    /// Bootloader kind installed (`systemd-boot` / `none`).
-    pub bootloader: String,
+    /// Boot-packaging flavor applied (`systemd-boot` / `uki`).
+    pub flavor: String,
 }
 
 /// Project the bootable-OS image `reference` (resident in `layout`) into a disk
@@ -80,10 +75,26 @@ pub fn compile_image(
     // Read the boot manifest.
     let vmlinuz_rel = require_label(labels, label::KERNEL_VMLINUZ)?;
     let kernel_release = require_label(labels, label::KERNEL_RELEASE)?;
-    let bootloader = labels
-        .get(label::BOOTLOADER)
-        .map(String::as_str)
-        .unwrap_or("systemd-boot");
+    // Boot packaging the projector applies (the flavor LABEL). Absent ⇒ default
+    // to classic systemd-boot with a warning. Pre-0.5.0 images carry the legacy
+    // `org.imagilux.umf.bootloader` label instead; fall back to it, mapping
+    // `none` ⇒ `uki`, so those images still project.
+    let flavor = match labels.get(label::FLAVOR) {
+        Some(f) => f.as_str(),
+        None => match labels.get("org.imagilux.umf.bootloader") {
+            Some(legacy) if legacy == "none" => "uki",
+            Some(legacy) => legacy.as_str(),
+            None => {
+                warn!(
+                    reference,
+                    "no `{}` label on the image; defaulting to `systemd-boot` (classic) — \
+                     rebuild with `LABEL org.imagilux.umf.flavor=systemd-boot|uki` to be explicit",
+                    label::FLAVOR,
+                );
+                "systemd-boot"
+            }
+        },
+    };
     let entrypoint = labels
         .get(label::ENTRYPOINT)
         .map(String::as_str)
@@ -149,12 +160,13 @@ pub fn compile_image(
     let architecture =
         Architecture::from_arch_str(&config.architecture).unwrap_or_else(Architecture::host);
 
-    // Resolve the bootloader binary per the manifest's bootloader kind.
+    // Resolve the bootloader binary per the image's flavor.
     let bootloader_efi_bytes;
-    let bootloader_efi = match bootloader {
-        "none" => None,
+    let bootloader_efi = match flavor {
+        "uki" => None,
         "systemd-boot" => {
-            bootloader_efi_bytes = resolve_bootloader(architecture, bootloader_override)?;
+            bootloader_efi_bytes =
+                resolve_bootloader(architecture, bootloader_override, rootfs.path())?;
             Some(bootloader_efi_bytes.as_slice())
         }
         other => return Err(CompileError::UnsupportedBootloader(other.to_string())),
@@ -166,7 +178,7 @@ pub fn compile_image(
     info!(
         reference,
         out = %out.display(),
-        bootloader,
+        flavor,
         entrypoint,
         "compiling bootable image to disk"
     );
@@ -188,7 +200,7 @@ pub fn compile_image(
         source_digest: entry.digest,
         projection,
         entrypoint: entrypoint.to_string(),
-        bootloader: bootloader.to_string(),
+        flavor: flavor.to_string(),
     })
 }
 
@@ -263,19 +275,47 @@ fn reject_filename_control_chars(label: &'static str, path: &Path) -> Result<(),
     Ok(())
 }
 
-/// Resolve the systemd-boot `.efi`: the explicit override, else the host
-/// install under [`SYSTEMD_BOOT_HOST_DIR`].
+/// Resolve the systemd-boot `.efi`, in precedence order:
+///
+/// 1. the explicit `bootloader_override` argument (a library test seam; there
+///    is no CLI flag for it);
+/// 2. a bootloader shipped *inside the image rootfs*
+///    (`/usr/lib/systemd/boot/efi/<arch>.efi`, e.g. from the userland's own
+///    `systemd-boot` package), confined to the rootfs via [`rootfs_subpath`] so
+///    a planted symlink can't read a host file out onto the disk.
+///
+/// There is **no host fallback**: the disk must be reproducible from the image
+/// alone, so a classic-flavor image that ships no bootloader is an error (use
+/// `flavor=uki`, or install systemd-boot into the rootfs).
 fn resolve_bootloader(
     architecture: Architecture,
     override_path: Option<&Path>,
+    rootfs: &Path,
 ) -> Result<Vec<u8>, CompileError> {
-    let path = match override_path {
-        Some(p) => p.to_path_buf(),
-        None => PathBuf::from(SYSTEMD_BOOT_HOST_DIR).join(architecture.systemd_boot_filename()),
-    };
-    std::fs::read(&path).map_err(|_| CompileError::BootloaderUnavailable {
+    // 1. Explicit override wins.
+    if let Some(p) = override_path {
+        return std::fs::read(p).map_err(|_| CompileError::BootloaderUnavailable {
+            kind: "systemd-boot".to_string(),
+            tried: p.display().to_string(),
+        });
+    }
+
+    let filename = architecture.systemd_boot_filename();
+    let in_image_rel = format!("usr/lib/systemd/boot/efi/{filename}");
+
+    // 2. A bootloader the rootfs provides. `rootfs_subpath` canonicalizes and
+    //    confines the result inside the rootfs, so a symlink escaping to a host
+    //    file (or an absent path) is refused. There is no host fallback: the
+    //    disk must be reproducible from the image alone.
+    if let Ok(p) = rootfs_subpath(rootfs, "in-image bootloader", &in_image_rel)
+        && let Ok(bytes) = std::fs::read(&p)
+    {
+        return Ok(bytes);
+    }
+
+    Err(CompileError::BootloaderUnavailable {
         kind: "systemd-boot".to_string(),
-        tried: path.display().to_string(),
+        tried: format!("{in_image_rel} (in image)"),
     })
 }
 
@@ -363,7 +403,7 @@ mod tests {
         );
         labels.insert(label::KERNEL_CMDLINE.to_string(), "init=/myapp".to_string());
         labels.insert(label::ROOTFS_FS.to_string(), "squashfs".to_string());
-        labels.insert(label::BOOTLOADER.to_string(), "systemd-boot".to_string());
+        labels.insert(label::FLAVOR.to_string(), "systemd-boot".to_string());
 
         let layer = LayerSource::from_directory(rootfs.path()).expect("layer");
         let config = ImageConfig {
@@ -393,7 +433,7 @@ mod tests {
         let report =
             compile_image(&layout, reference, &out, small_geometry(), Some(&efi)).expect("compile");
 
-        assert_eq!(report.bootloader, "systemd-boot");
+        assert_eq!(report.flavor, "systemd-boot");
         assert_eq!(report.entrypoint, "appliance");
         assert!(!report.source_digest.is_empty());
 
@@ -420,6 +460,58 @@ mod tests {
         let mut vbuf = Vec::new();
         vmlinuz.read_to_end(&mut vbuf).expect("read vmlinuz");
         assert_eq!(vbuf, b"fake-kernel-image");
+    }
+
+    #[test]
+    fn resolve_bootloader_uses_in_image_bootloader() {
+        // The classic bootloader is read from the rootfs when no override is
+        // given (there is no host fallback — the image must ship its own).
+        let rootfs = tempdir().expect("rootfs");
+        let arch = Architecture::from_arch_str("amd64").expect("arch");
+        let efi_dir = rootfs.path().join("usr/lib/systemd/boot/efi");
+        std::fs::create_dir_all(&efi_dir).unwrap();
+        std::fs::write(efi_dir.join(arch.systemd_boot_filename()), b"in-image-efi").unwrap();
+
+        let bytes = resolve_bootloader(arch, None, rootfs.path()).expect("resolve");
+        assert_eq!(bytes, b"in-image-efi");
+    }
+
+    #[test]
+    fn resolve_bootloader_override_beats_in_image() {
+        let rootfs = tempdir().expect("rootfs");
+        let arch = Architecture::from_arch_str("amd64").expect("arch");
+        let efi_dir = rootfs.path().join("usr/lib/systemd/boot/efi");
+        std::fs::create_dir_all(&efi_dir).unwrap();
+        std::fs::write(efi_dir.join(arch.systemd_boot_filename()), b"in-image-efi").unwrap();
+        let override_efi = rootfs.path().join("override.efi");
+        std::fs::write(&override_efi, b"override-efi").unwrap();
+
+        let bytes = resolve_bootloader(arch, Some(&override_efi), rootfs.path()).expect("resolve");
+        assert_eq!(bytes, b"override-efi");
+    }
+
+    #[test]
+    fn resolve_bootloader_in_image_symlink_escape_is_not_followed() {
+        // SECURITY: an in-image bootloader that's a symlink pointing outside the
+        // rootfs must not be read (it could leak a host file onto the disk). It
+        // is refused; with no host fallback, the resolve errors.
+        let outside = tempdir().expect("outside");
+        let secret = outside.path().join("host-secret.efi");
+        std::fs::write(&secret, b"host-secret").unwrap();
+
+        let rootfs = tempdir().expect("rootfs");
+        let arch = Architecture::from_arch_str("amd64").expect("arch");
+        let efi_dir = rootfs.path().join("usr/lib/systemd/boot/efi");
+        std::fs::create_dir_all(&efi_dir).unwrap();
+        std::os::unix::fs::symlink(&secret, efi_dir.join(arch.systemd_boot_filename())).unwrap();
+
+        let result = resolve_bootloader(arch, None, rootfs.path());
+        // The escaped secret is never returned; with no host fallback this is a
+        // BootloaderUnavailable error.
+        assert!(
+            matches!(result, Err(CompileError::BootloaderUnavailable { .. })),
+            "symlink escape must be refused (no host fallback): {result:?}"
+        );
     }
 
     #[test]
@@ -481,7 +573,7 @@ mod tests {
             label::KERNEL_VMLINUZ.to_string(),
             "/boot/vmlinuz-7.0".to_string(),
         );
-        labels.insert(label::BOOTLOADER.to_string(), "systemd-boot".to_string());
+        labels.insert(label::FLAVOR.to_string(), "systemd-boot".to_string());
         for (k, v) in overrides {
             labels.insert((*k).to_string(), (*v).to_string());
         }

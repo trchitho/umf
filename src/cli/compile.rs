@@ -43,7 +43,6 @@ pub(crate) struct CompileArgs<'a> {
     pub(crate) output: Option<&'a Path>,
     pub(crate) disk_size: Option<u64>,
     pub(crate) esp_size: Option<u64>,
-    pub(crate) bootloader_path: Option<&'a Path>,
     pub(crate) layout_dir_override: Option<&'a Path>,
 }
 
@@ -92,24 +91,21 @@ pub(crate) fn run_compile(args: CompileArgs<'_>) -> Result<(), CliCompileError> 
         return Ok(());
     }
 
-    let report = compile_image(
-        &layout,
-        args.reference,
-        &out,
-        geometry,
-        args.bootloader_path,
-    )?;
+    // The bootloader comes from the image (in-image `/usr/lib/systemd/boot/efi`)
+    // for the classic flavor; there is no CLI override (the `compile_image`
+    // override arg is a library test seam, so pass `None`).
+    let report = compile_image(&layout, args.reference, &out, geometry, None)?;
     println!(
         "Compiled {image} -> {out}\n  \
          source: {digest}\n  \
          entrypoint: {ep}\n  \
-         bootloader: {bl}\n  \
+         flavor: {flavor}\n  \
          disk: {size} bytes (ESP {esp})",
         image = args.reference,
         out = out.display(),
         digest = report.source_digest,
         ep = report.entrypoint,
-        bl = report.bootloader,
+        flavor = report.flavor,
         size = report.projection.disk_size_bytes,
         esp = report.projection.esp_size_bytes,
     );

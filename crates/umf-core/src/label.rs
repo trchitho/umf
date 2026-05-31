@@ -15,7 +15,7 @@ pub const SPEC_VERSION: &str = "org.imagilux.umf.spec";
 /// Written as the value of the [`SPEC_VERSION`] label when emitting artifacts.
 /// Updated whenever the normative spec under `docs/` revises in a way that
 /// changes artifact format or directive semantics.
-pub const CURRENT_SPEC_VERSION: &str = "0.3";
+pub const CURRENT_SPEC_VERSION: &str = "0.5.0";
 
 // ----- Boot-manifest labels -----
 //
@@ -51,14 +51,16 @@ pub const INITRAMFS: &str = "org.imagilux.umf.initramfs";
 /// `ext4`.
 pub const ROOTFS_FS: &str = "org.imagilux.umf.rootfs.fs";
 
-/// Kernel packaging the projector applies: `systemd-boot` / `grub` (classic —
-/// loose kernel + initrd behind a loader entry) | `none` (UKI — kernel, initrd,
-/// and cmdline wrapped in a single `systemd-stub` `.efi`).
+/// Boot packaging `umf compile` applies, set as a `LABEL` on the bootable
+/// image: `systemd-boot` / `grub` (classic — loose kernel + initrd behind a
+/// loader entry) | `uki` (kernel, initrd, and cmdline wrapped in a single
+/// `systemd-stub` `.efi`). Absent ⇒ compile defaults to `systemd-boot` and
+/// warns; an unrecognised value is an error.
 ///
-/// **Reserved**: emitted and consumed once the `BOOTLOADER` directive's role in
-/// the build/compile split is finalized (a later round); UKI is why the key is
-/// reserved now rather than dropped.
-pub const BOOTLOADER: &str = "org.imagilux.umf.bootloader";
+/// Replaces the former `org.imagilux.umf.bootloader` label and the removed
+/// `BOOTLOADER` directive. (Pre-0.5.0 images carrying the old label still
+/// project: compile falls back to it, mapping `none` ⇒ `uki`.)
+pub const FLAVOR: &str = "org.imagilux.umf.flavor";
 
 #[cfg(test)]
 mod tests {
@@ -77,7 +79,7 @@ mod tests {
             KERNEL_CMDLINE,
             INITRAMFS,
             ROOTFS_FS,
-            BOOTLOADER,
+            FLAVOR,
         ] {
             assert!(
                 key.starts_with(&prefix),

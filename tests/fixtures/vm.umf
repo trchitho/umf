@@ -1,6 +1,6 @@
 FROM imagilux/kernel-linux:7.0
-BOOTLOADER systemd-boot
-ROOTFS debian:bookworm
+LABEL org.imagilux.umf.flavor=systemd-boot
+ADD debian:bookworm /
 ENTRYPOINT systemd
 
 LABEL org.imagilux.umf.author=test

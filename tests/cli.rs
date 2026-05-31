@@ -783,8 +783,9 @@ fn doctor_reports_host_state() {
 
 #[test]
 fn doctor_with_file_scopes_to_that_build() {
-    // The minimal VM fixture (FROM scratch + FIRMWARE + BOOTLOADER) needs
-    // nothing on the host — pure-Rust pipeline covers it.
+    // The minimal VM fixture is an appliance (no RUN), and doctor's cache-only
+    // probe can't confirm bootable-ness offline — either way it needs nothing
+    // on the host, so the verdict is "ready to build".
     umf()
         .args(["doctor", fixture("vm_minimal.umf").to_str().unwrap()])
         .assert()
@@ -1010,85 +1011,112 @@ fn parse_file_override_accepts_extensionless_name() {
 
 #[test]
 fn build_bootable_requires_tag() {
-    // A BOOTLOADER directive routes to the bootable pipeline, which — like a
-    // container build — emits an OCI image and so requires --tag.
+    // A `FROM` kernel routes to the bootable pipeline, which — like a container
+    // build — emits an OCI image and so requires --tag. The kernel image is
+    // seeded into the layout so the FROM probe resolves it (bootable) offline.
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let layout_dir = scratch.path().join("layout");
+    seed_kernel_image(&layout_dir, "imagilux/kernel-linux:7.0", "7.0");
     umf()
-        .args(["build", fixture("vm_minimal.umf").to_str().unwrap()])
+        .args([
+            "build",
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+            fixture("vm_minimal.umf").to_str().unwrap(),
+        ])
         .assert()
         .failure()
         .stderr(contains("--tag is required for bootable"));
 }
 
-/// Build a kernel-shaped tarball for the VM CLI tests below. Same shape as
-/// the unit test helper in `umf-builder::disk::tests` — `boot/vmlinuz-<r>`
-/// plus a single module under `lib/modules/<r>/`.
-fn synthetic_kernel_tarball(release: &str) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut bytes);
-        builder.mode(tar::HeaderMode::Deterministic);
-
-        let vmlinuz = b"fake-kernel";
-        let mut header = tar::Header::new_gnu();
-        header.set_size(vmlinuz.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(&mut header, format!("boot/vmlinuz-{release}"), &vmlinuz[..])
-            .expect("append vmlinuz");
-
-        let module = b"fake-mod";
-        let mut header = tar::Header::new_gnu();
-        header.set_size(module.len() as u64);
-        header.set_mode(0o644);
-        header.set_cksum();
-        builder
-            .append_data(
-                &mut header,
+/// Emit a synthetic `type=kernel` OCI image (`boot/vmlinuz-<release>` plus one
+/// module) into `layout_dir` under `reference`, so an offline `umf build` can
+/// `FROM` it (resolved from the layout cache — the OCI-native replacement for
+/// the old `--from-kernel-path` seam).
+fn seed_kernel_image(layout_dir: &std::path::Path, reference: &str, release: &str) {
+    seed_image(
+        layout_dir,
+        reference,
+        umf_core::l0::L0Kind::Payload(umf_core::l0::Payload::Kernel),
+        &[
+            (format!("boot/vmlinuz-{release}"), b"fake-kernel".to_vec()),
+            (
                 format!("lib/modules/{release}/kernel/fs/ext4.ko"),
-                &module[..],
-            )
-            .expect("append module");
-        builder.finish().expect("finish");
+                b"fake-mod".to_vec(),
+            ),
+        ],
+    );
+}
+
+/// Emit a synthetic `type=rootfs` OCI image carrying `files` (path, bytes) into
+/// `layout_dir` under `reference`, so `ADD <reference> /` pulls it offline.
+fn seed_rootfs_image(layout_dir: &std::path::Path, reference: &str, files: &[(String, Vec<u8>)]) {
+    seed_image(
+        layout_dir,
+        reference,
+        umf_core::l0::L0Kind::Payload(umf_core::l0::Payload::Rootfs),
+        files,
+    );
+}
+
+/// Emit an OCI image of `kind` carrying `files` into the layout under `reference`.
+fn seed_image(
+    layout_dir: &std::path::Path,
+    reference: &str,
+    kind: umf_core::l0::L0Kind,
+    files: &[(String, Vec<u8>)],
+) {
+    use umf_core::architecture::Architecture;
+    use umf_oci::image::{ContainerConfig, ImageConfig, LayerSource, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout = ImageLayout::init(layout_dir).expect("init layout");
+    let dir = tempfile::tempdir().expect("image dir");
+    for (path, payload) in files {
+        let full = dir.path().join(path);
+        if let Some(parent) = full.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&full, payload).unwrap();
     }
-    bytes
+    let layer = LayerSource::from_directory(dir.path()).expect("layer");
+    let cfg = ImageConfig {
+        architecture: Architecture::host().oci_arch_string().to_string(),
+        os: "linux".to_string(),
+        umf_type: kind,
+        container: ContainerConfig::default(),
+        ..ImageConfig::default()
+    };
+    // Store under the canonical ref (`Reference::whole()`, e.g.
+    // `docker.io/imagilux/kernel-linux:7.0`) — the key the resolver and the
+    // FROM probe look up, mirroring what a real registry pull would cache.
+    let canonical = reference
+        .parse::<oci_client::Reference>()
+        .map_or_else(|_| reference.to_string(), |r| r.whole());
+    emit_image(&layout, &[layer], &cfg, &canonical).expect("emit image");
 }
 
 #[test]
-fn build_bootable_with_from_kernel_override_succeeds() {
-    // FROM is the kernel artifact under the v0.3 spec. The hidden
-    // `--from-kernel-path` flag is a test seam that short-circuits the
-    // OCI resolver so the test runs offline. Verifies the staging tree
-    // carries both rootfs and kernel content layered correctly, and that
-    // `build` emits an OCI image (no disk).
+fn build_bootable_with_kernel_and_rootfs_layers_staging() {
+    // FROM is a kernel image and the rootfs is `ADD <oci-ref> /`. Both are
+    // seeded into the layout so the build resolves them offline (no flags), and
+    // we check the staging tree carries rootfs + kernel content layered
+    // correctly. `build` emits an OCI image (no disk).
     let scratch = tempfile::tempdir().expect("scratch tempdir");
-
-    // Synthetic rootfs tarball with busybox (initramfs generator needs it
-    // when ENTRYPOINT selects an init system).
-    let mut rootfs_tar = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut rootfs_tar);
-        builder.mode(tar::HeaderMode::Deterministic);
-        for (path, payload) in [
-            ("etc/os-release", &b"NAME=\"Alpine Linux\"\n"[..]),
-            ("bin/busybox", &b"#fake-busybox-ELF"[..]),
-        ] {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(payload.len() as u64);
-            h.set_mode(0o755);
-            h.set_cksum();
-            builder.append_data(&mut h, path, payload).expect("append");
-        }
-        builder.finish().expect("finish");
-    }
-    let rootfs_path = scratch.path().join("rootfs.tar");
-    std::fs::write(&rootfs_path, &rootfs_tar).expect("seed rootfs");
-
-    let release = "6.6.79";
-    let kernel_path = scratch.path().join("kernel.tar");
-    std::fs::write(&kernel_path, synthetic_kernel_tarball(release)).expect("seed kernel");
-
     let layout_dir = scratch.path().join("layout");
+    let release = "6.6.79";
+    seed_kernel_image(&layout_dir, "imagilux/kernel-linux:6.6.79", release);
+    seed_rootfs_image(
+        &layout_dir,
+        "alpine:3.21.0",
+        &[
+            (
+                "etc/os-release".to_string(),
+                b"NAME=\"Alpine Linux\"\n".to_vec(),
+            ),
+            ("bin/busybox".to_string(), b"#fake-busybox-ELF".to_vec()),
+        ],
+    );
     let staging_keep = scratch.path().join("staging");
 
     umf()
@@ -1096,10 +1124,6 @@ fn build_bootable_with_from_kernel_override_succeeds() {
             "build",
             "--tag",
             "example.invalid/bootable:from-kernel",
-            "--rootfs-tarball",
-            rootfs_path.to_str().unwrap(),
-            "--from-kernel-path",
-            kernel_path.to_str().unwrap(),
             "--staging-keep",
             staging_keep.to_str().unwrap(),
             "--layout-dir",
@@ -1108,7 +1132,6 @@ fn build_bootable_with_from_kernel_override_succeeds() {
         ])
         .assert()
         .success()
-        .stdout(contains("kernel: Override"))
         .stdout(contains(format!("release {release}")));
 
     assert!(staging_keep.join("etc/os-release").is_file());
@@ -1127,79 +1150,16 @@ fn build_bootable_with_from_kernel_override_succeeds() {
 }
 
 #[test]
-fn build_bootable_with_rootfs_override_succeeds() {
-    // Verifies the --rootfs-tarball flag short-circuits the rootfs resolver
-    // and the staging tree is persisted when --staging-keep is set. The
-    // FROM kernel resolution uses the hidden --from-kernel-path flag.
-    let scratch = tempfile::tempdir().expect("scratch tempdir");
-
-    let mut tar_bytes = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut tar_bytes);
-        builder.mode(tar::HeaderMode::Deterministic);
-        for (path, payload) in [
-            ("etc/os-release", &b"NAME=\"Alpine Linux\"\n"[..]),
-            ("bin/busybox", &b"#fake-busybox-ELF"[..]),
-        ] {
-            let mut h = tar::Header::new_gnu();
-            h.set_size(payload.len() as u64);
-            h.set_mode(0o755);
-            h.set_cksum();
-            builder.append_data(&mut h, path, payload).expect("append");
-        }
-        builder.finish().expect("finish");
-    }
-    let rootfs_tar = scratch.path().join("rootfs.tar");
-    std::fs::write(&rootfs_tar, &tar_bytes).expect("seed tarball");
-
-    let kernel_tar = scratch.path().join("kernel.tar");
-    std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
-
-    let layout_dir = scratch.path().join("layout");
-    let staging_keep = scratch.path().join("staging");
-
-    umf()
-        .args([
-            "build",
-            "--tag",
-            "example.invalid/bootable:rootfs",
-            "--rootfs-tarball",
-            rootfs_tar.to_str().unwrap(),
-            "--from-kernel-path",
-            kernel_tar.to_str().unwrap(),
-            "--staging-keep",
-            staging_keep.to_str().unwrap(),
-            "--layout-dir",
-            layout_dir.to_str().unwrap(),
-            fixture("vm_with_rootfs.umf").to_str().unwrap(),
-        ])
-        .assert()
-        .success()
-        .stdout(contains("rootfs: Override"))
-        .stdout(contains("staging:"));
-
-    assert!(
-        staging_keep.join("etc/os-release").is_file(),
-        "staging /etc/os-release missing after build",
-    );
-}
-
-#[test]
 fn build_bootable_produces_an_image() {
     let scratch = tempfile::tempdir().expect("scratch tempdir");
-
-    let kernel_tar = scratch.path().join("kernel.tar");
-    std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
-
     let layout_dir = scratch.path().join("layout");
+    seed_kernel_image(&layout_dir, "imagilux/kernel-linux:7.0", "7.0");
 
     umf()
         .args([
             "build",
             "--tag",
             "example.invalid/bootable:minimal",
-            "--from-kernel-path",
-            kernel_tar.to_str().unwrap(),
             "--layout-dir",
             layout_dir.to_str().unwrap(),
             fixture("vm_minimal.umf").to_str().unwrap(),
@@ -1208,7 +1168,7 @@ fn build_bootable_produces_an_image() {
         .success()
         .stdout(contains("Built bootable image"))
         .stdout(contains("type: bootable"))
-        .stdout(contains("bootloader: SystemdBoot"));
+        .stdout(contains("flavor: systemd-boot"));
 
     // The artifact is a plain layered OCI image in the cache layout — there is
     // no disk (a disk is a `umf compile` projection).
@@ -1226,32 +1186,13 @@ fn build_bootable_produces_an_image() {
 #[test]
 fn compile_projects_a_bootable_image_to_a_disk() {
     // Full build/compile loop: `umf build` a bootable image to OCI, then
-    // `umf compile` it into a disk. A fake systemd-boot binary is supplied via
-    // --bootloader-path so the projection runs offline.
+    // `umf compile` it into a disk. The bootloader comes from the rootfs image
+    // (in-image `/usr/lib/systemd/boot/efi/`), so the projection runs offline
+    // with no host bootloader and no flag.
     let scratch = tempfile::tempdir().expect("scratch tempdir");
-    let kernel_tar = scratch.path().join("kernel.tar");
-    std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
     let layout_dir = scratch.path().join("layout");
     let tag = "example.invalid/bootable:compile";
-
-    umf()
-        .args([
-            "build",
-            "--tag",
-            tag,
-            "--from-kernel-path",
-            kernel_tar.to_str().unwrap(),
-            "--layout-dir",
-            layout_dir.to_str().unwrap(),
-            fixture("vm_minimal.umf").to_str().unwrap(),
-        ])
-        .assert()
-        .success();
-
-    let efi = scratch.path().join("fake.efi");
-    let mut efi_bytes = vec![b'M', b'Z', 0x90, 0x00];
-    efi_bytes.extend_from_slice(&[0u8; 252]);
-    std::fs::write(&efi, &efi_bytes).expect("seed efi");
+    build_compilable_bootable(scratch.path(), &layout_dir, tag);
 
     let disk = scratch.path().join("disk.img");
     umf()
@@ -1260,8 +1201,6 @@ fn compile_projects_a_bootable_image_to_a_disk() {
             tag,
             "-o",
             disk.to_str().unwrap(),
-            "--bootloader-path",
-            efi.to_str().unwrap(),
             "--disk-size",
             "268435456",
             "--esp-size",
@@ -1272,7 +1211,7 @@ fn compile_projects_a_bootable_image_to_a_disk() {
         .assert()
         .success()
         .stdout(contains("Compiled"))
-        .stdout(contains("bootloader: systemd-boot"));
+        .stdout(contains("flavor: systemd-boot"));
 
     let bytes = std::fs::read(&disk).expect("read disk");
     assert_eq!(&bytes[510..512], &[0x55, 0xAA], "protective MBR missing");
@@ -1295,42 +1234,51 @@ fn compile_missing_image_reports_not_in_layout() {
         .stderr(contains("not in the local layout"));
 }
 
-/// Seed a fake systemd-boot `.efi` (PE/COFF `MZ` prefix) for offline compiles.
-fn write_fake_efi(path: &std::path::Path) {
-    let mut bytes = vec![b'M', b'Z', 0x90, 0x00];
-    bytes.extend_from_slice(&[0u8; 252]);
-    std::fs::write(path, &bytes).expect("seed efi");
+/// Seed a kernel image and an `imagilux/rootfs:1.0` image carrying an in-image
+/// systemd-boot `.efi`, then build a FROM-kernel + `ADD`-rootfs appliance recipe
+/// into `layout_dir` at `tag`. The result compiles offline: the classic flavor
+/// finds the bootloader the rootfs ships (no host bootloader, no flag).
+fn build_compilable_bootable(scratch: &std::path::Path, layout_dir: &std::path::Path, tag: &str) {
+    use umf_core::architecture::Architecture;
+    seed_kernel_image(layout_dir, "imagilux/kernel-linux:7.0", "7.0");
+    let mut efi = vec![b'M', b'Z', 0x90, 0x00];
+    efi.extend_from_slice(&[0u8; 252]);
+    let efi_path = format!(
+        "usr/lib/systemd/boot/efi/{}",
+        Architecture::host().systemd_boot_filename()
+    );
+    seed_rootfs_image(layout_dir, "imagilux/rootfs:1.0", &[(efi_path, efi)]);
+    let recipe = scratch.join("compilable.umf");
+    std::fs::write(
+        &recipe,
+        "FROM imagilux/kernel-linux:7.0\n\
+         LABEL org.imagilux.umf.flavor=systemd-boot\n\
+         ADD imagilux/rootfs:1.0 /\n\
+         ENTRYPOINT /myapp\n",
+    )
+    .expect("write recipe");
+    umf()
+        .args([
+            "build",
+            "--tag",
+            tag,
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+            recipe.to_str().unwrap(),
+        ])
+        .assert()
+        .success();
 }
 
 /// Build a bootable image into `layout_dir` and compile it into the block cache
 /// (default geometry, so `save --type=block` finds it). Returns the tag.
 fn build_and_compile_bootable(scratch: &std::path::Path, layout_dir: &std::path::Path) -> String {
-    let kernel_tar = scratch.join("kernel.tar");
-    std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
     let tag = "example.invalid/bootable:save".to_string();
-    umf()
-        .args([
-            "build",
-            "--tag",
-            &tag,
-            "--from-kernel-path",
-            kernel_tar.to_str().unwrap(),
-            "--layout-dir",
-            layout_dir.to_str().unwrap(),
-            fixture("vm_minimal.umf").to_str().unwrap(),
-        ])
-        .assert()
-        .success();
-
-    let efi = scratch.join("fake.efi");
-    write_fake_efi(&efi);
-    // Compile into the cache (no -o) at the default geometry.
+    build_compilable_bootable(scratch, layout_dir, &tag);
     umf()
         .args([
             "compile",
             &tag,
-            "--bootloader-path",
-            efi.to_str().unwrap(),
             "--layout-dir",
             layout_dir.to_str().unwrap(),
         ])
@@ -1375,17 +1323,14 @@ fn save_type_block_extracts_compiled_disk() {
 #[test]
 fn save_type_block_without_compile_errors() {
     let scratch = tempfile::tempdir().expect("scratch tempdir");
-    let kernel_tar = scratch.path().join("kernel.tar");
-    std::fs::write(&kernel_tar, synthetic_kernel_tarball("7.0")).expect("seed kernel");
     let layout_dir = scratch.path().join("layout");
+    seed_kernel_image(&layout_dir, "imagilux/kernel-linux:7.0", "7.0");
     let tag = "example.invalid/bootable:uncompiled";
     umf()
         .args([
             "build",
             "--tag",
             tag,
-            "--from-kernel-path",
-            kernel_tar.to_str().unwrap(),
             "--layout-dir",
             layout_dir.to_str().unwrap(),
             fixture("vm_minimal.umf").to_str().unwrap(),
