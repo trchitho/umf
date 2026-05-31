@@ -237,6 +237,17 @@ pub(crate) fn truncate_for_column(s: &str, width: usize) -> String {
     }
 }
 
+/// Char-safe prefix: the first `max` characters of `s`, cut on a UTF-8
+/// boundary (no ellipsis). Unlike `&s[..max]` this never panics on multi-byte
+/// input — used to abbreviate digests that, after `umf load` of a crafted
+/// archive or a hostile registry response, are not guaranteed to be ASCII.
+pub(crate) fn truncate_chars(s: &str, max: usize) -> &str {
+    match s.char_indices().nth(max) {
+        Some((byte_idx, _)) => &s[..byte_idx],
+        None => s,
+    }
+}
+
 /// Right-padded binary-unit byte formatter for the `umf inspect` table
 /// (`{:>6.2}` so the layer column stays aligned; sub-KiB falls back to
 /// a padded raw byte count).
@@ -302,6 +313,17 @@ mod tests {
         assert_eq!(truncate_for_column("café-registry", 5), "café…");
         // A short multi-byte string under the limit is returned as-is.
         assert_eq!(truncate_for_column("éàü", 5), "éàü");
+    }
+
+    #[test]
+    fn truncate_chars_never_splits_a_codepoint() {
+        assert_eq!(truncate_chars("sha256:abcdef", 9), "sha256:ab");
+        // Fewer than `max` chars: returned whole.
+        assert_eq!(truncate_chars("abc", 9), "abc");
+        assert_eq!(truncate_chars("", 5), "");
+        // Regression: a non-ASCII digest (crafted archive / hostile registry)
+        // must not panic the way `&s[..n]` byte-slicing did.
+        assert_eq!(truncate_chars("éàüφ-digest", 4), "éàüφ");
     }
 
     #[test]

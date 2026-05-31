@@ -136,7 +136,7 @@ fn images_list(layout: &ImageLayout, format: ImagesFormat) -> Result<(), CliLayo
                     ref_col = util::truncate_for_column(&r.reference, 60),
                     type_col = r.umf_type.as_deref().unwrap_or("?"),
                     size_col = util::layout_human_bytes(r.size_bytes),
-                    dig = &r.digest[..r.digest.len().min(24)],
+                    dig = util::truncate_chars(&r.digest, 24),
                 );
             }
         }

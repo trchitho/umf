@@ -86,10 +86,13 @@ pub(crate) fn describe_directive(d: &Directive) -> String {
 
 fn truncate_for_prompt(s: &str, max: usize) -> String {
     let oneline = s.replace('\n', " ");
-    if oneline.len() <= max {
+    if oneline.chars().count() <= max {
         oneline
     } else {
-        format!("{}…", &oneline[..max.saturating_sub(1)])
+        // Cut on a char boundary: the old `&oneline[..max-1]` byte-slice
+        // panicked when a RUN command had a multi-byte char at the boundary.
+        let head: String = oneline.chars().take(max.saturating_sub(1)).collect();
+        format!("{head}…")
     }
 }
 
@@ -795,6 +798,18 @@ mod tests {
     use super::*;
     use crate::engine_build::state::test_support::{empty_state, upper_root_of_last};
     use tempfile::TempDir;
+
+    #[test]
+    fn truncate_for_prompt_is_char_safe() {
+        // 78 ASCII + a multi-byte char at the truncation boundary: the old
+        // `&oneline[..max-1]` byte-slice panicked here.
+        let s = format!("{}é-and-some-more-text", "a".repeat(78));
+        let out = truncate_for_prompt(&s, 80);
+        assert!(out.ends_with('…'));
+        assert!(out.chars().count() <= 80);
+        // Short strings pass through unchanged.
+        assert_eq!(truncate_for_prompt("RUN echo café", 80), "RUN echo café");
+    }
 
     #[test]
     fn add_destination_with_trailing_slash_appends_basename() {

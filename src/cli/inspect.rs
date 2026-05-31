@@ -443,7 +443,7 @@ fn render_inspect_table(r: &InspectReport, show_blobs: bool) {
             println!(
                 "  [{:>2}] {}  {}B {}",
                 layer.index,
-                &layer.digest[..layer.digest.len().min(19)],
+                util::truncate_chars(&layer.digest, 19),
                 util::human_size(layer.size_bytes),
                 short_media(&layer.media_type),
             );

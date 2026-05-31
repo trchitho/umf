@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    **Fixed a class of UTF-8 panics when abbreviating strings for display.**
+    Several call sites truncated strings with a byte slice (``&s[..n]``), which
+    panics when a multi-byte UTF-8 character straddles the cut: ``umf inspect``
+    and ``umf images`` abbreviating a layer/ref digest (a crafted ``umf load``
+    archive or hostile registry response could carry a non-ASCII digest), and
+    the builder's RUN-command summaries in the ``umf debug build`` prompt and
+    the micro-VM RUN log line (any non-ASCII RUN command). All now cut on a
+    character boundary, so they truncate cleanly instead of aborting.

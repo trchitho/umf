@@ -278,8 +278,11 @@ pub async fn run_step_vm(
 
 fn short_command(cmd: &str) -> String {
     let oneline = cmd.replace('\n', " ").trim().to_string();
-    if oneline.len() > 64 {
-        format!("{}...", &oneline[..64])
+    if oneline.chars().count() > 64 {
+        // Cut on a char boundary: the old `&oneline[..64]` byte-slice panicked
+        // when a RUN command had a multi-byte char straddling byte 64.
+        let head: String = oneline.chars().take(64).collect();
+        format!("{head}...")
     } else {
         oneline
     }
@@ -297,7 +300,17 @@ mod tests {
         let long = "a".repeat(200);
         let s = short_command(&long);
         assert!(s.ends_with("..."));
-        assert!(s.len() < 80);
+        assert!(s.chars().count() < 80);
+    }
+
+    #[test]
+    fn short_command_is_char_safe_at_the_boundary() {
+        // 63 ASCII + a multi-byte char straddling byte 64: the old byte-slice
+        // `&oneline[..64]` panicked here.
+        let cmd = format!("{}€-tail-padding-to-exceed-the-limit", "b".repeat(63));
+        let s = short_command(&cmd);
+        assert!(s.ends_with("..."));
+        assert!(s.chars().count() <= 67);
     }
 
     #[tokio::test]
