@@ -29,6 +29,34 @@ umf images                                     # inspect the local OCI layout
 
 Point `FROM` at a kernel artifact (and add a `BOOTLOADER`) and the same tool emits a bootable OCI image, which `umf compile` / `umf run` projects to a VM or bare-metal disk. See the [Quickstart](docs/quickstart.md) and [CLI Reference](docs/cli.md).
 
+## Install
+
+UMF is a single Linux binary (x86_64 / aarch64, glibc or musl).
+
+```bash
+# One-line installer: detects OS + arch, downloads the matching release
+# tarball, verifies its SHA-256, installs to /usr/local/bin (root) or
+# ~/.local/bin. Override with UMF_VERSION / UMF_LIBC / UMF_INSTALL_DIR.
+curl -fsSL https://raw.githubusercontent.com/imagilux/umf/main/scripts/install.sh | sh
+```
+
+```bash
+# Build + install from the git source with cargo (needs the stable
+# toolchain + libseccomp-dev; see "from source" below).
+cargo install --git https://github.com/imagilux/umf umf
+```
+
+```bash
+# Container image: build it from the Containerfile at the repo root,
+# then run the CLI without a local toolchain. umf drives micro-VMs and
+# container namespaces, so it needs --privileged + /dev/kvm.
+docker build -t umf:latest .                              # see Containerfile header for the binary it expects
+docker run --rm --privileged --device /dev/kvm \
+  -v "$PWD:/work" -w /work umf:latest build --tag local/app:1.0 .
+```
+
+Or the from-source `cargo build --release` path below. There is no pre-published image yet; the [Containerfile](Containerfile) header shows how to drop the release binary into the build context. Released binaries are checked against a published `SHA256SUMS`; see the [Quickstart](docs/quickstart.md#install) for the manual verify-and-install steps.
+
 ## Reference implementation
 
 A Cargo workspace (edition 2024, stable toolchain pinned in `rust-toolchain.toml`):

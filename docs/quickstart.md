@@ -4,7 +4,42 @@ Zero to a built-and-running artifact. This page is about the `umf` reference imp
 
 ## Install
 
-UMF is a single Rust binary. Build it from the workspace:
+UMF is a single Linux binary (x86_64 / aarch64, glibc or musl). Pick whichever path fits your host; the from-source build at the end always works offline.
+
+### One-line installer
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/imagilux/umf/main/scripts/install.sh | sh
+```
+
+The script detects your OS and CPU, downloads the matching release tarball from GitHub Releases, verifies its SHA-256 against the published `SHA256SUMS`, and installs `umf` to `/usr/local/bin` (root) or `~/.local/bin` (non-root). On a musl host (Alpine) it picks the static musl build automatically. It is idempotent and quiet on success, printing only the installed path. Override the defaults with environment variables:
+
+| Variable | Default | Effect |
+| --- | --- | --- |
+| `UMF_VERSION` | latest release | install a specific tag, e.g. `v2.7.0` |
+| `UMF_LIBC` | auto (`gnu`, or `musl` on Alpine) | force the libc flavor |
+| `UMF_INSTALL_DIR` | `/usr/local/bin` or `~/.local/bin` | install somewhere else |
+
+### Cargo
+
+```bash
+cargo install --git https://github.com/imagilux/umf umf
+```
+
+Builds the CLI from the git source with your stable toolchain. Needs the same `libseccomp` dev package as a from-source build (see below).
+
+### Container image
+
+`umf` runs fine inside a container, with one caveat: it drives micro-VMs (QEMU / Cloud Hypervisor) and sets up container `RUN` namespaces, so it needs `--privileged` and `/dev/kvm`. Build the image from the [`Containerfile`](https://github.com/imagilux/umf/blob/main/Containerfile) at the repo root (its header shows how to fetch the release binary into the build context), then:
+
+```bash
+docker run --rm --privileged --device /dev/kvm \
+  -v "$PWD:/work" -w /work umf:latest build --tag local/app:1.0 .
+```
+
+There is no pre-published image yet; build it locally for now.
+
+### From source
 
 ```bash
 git clone https://github.com/imagilux/umf
@@ -16,6 +51,22 @@ install -m755 target/release/umf ~/.local/bin/umf    # or anywhere on $PATH
 Edition 2024, stable toolchain (pinned in `rust-toolchain.toml`, auto-installed by rustup on first build).
 
 One system build dependency: the **libseccomp** library and headers. The build engine links `libcontainer` with its `libseccomp` feature so that every container `RUN` step gets the default seccomp syscall filter. Install the dev package before building, for example `sudo apt-get install -y libseccomp-dev` on Debian/Ubuntu, or `sudo dnf install -y libseccomp-devel` on Fedora.
+
+### Verify a release by hand
+
+The installer does this for you, but you can also verify and place a binary manually. Each release publishes per-target tarballs plus a single `SHA256SUMS`:
+
+```bash
+VERSION=v2.7.0
+TARGET=x86_64-unknown-linux-gnu                                  # or -musl, aarch64-…
+base="https://github.com/imagilux/umf/releases/download/$VERSION"
+curl -fsSLO "$base/umf-${VERSION#v}-$TARGET.tar.gz"
+curl -fsSLO "$base/SHA256SUMS"
+sha256sum -c SHA256SUMS --ignore-missing                          # must report: OK
+tar -xzf "umf-${VERSION#v}-$TARGET.tar.gz"
+sudo install -m755 "umf-${VERSION#v}-$TARGET/umf" /usr/local/bin/umf
+umf --version
+```
 
 ## Check your host
 
