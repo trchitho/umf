@@ -52,6 +52,11 @@ pub(crate) enum CliRunError {
     VmmWithoutDisk,
     #[error("--disk only meaningful with --vmm=<backend>")]
     DiskWithoutVmm,
+    #[error(
+        "--{flag} is a VM-boot flag and has no effect on container {reference}. \
+         Use it with a bootable image or `--vmm`/`--disk`."
+    )]
+    VmFlagOnContainer { flag: String, reference: String },
     #[error("invalid port forward `{spec}`: {reason}")]
     BadPortForward { spec: String, reason: String },
     #[error("vmm: {0}")]
@@ -159,6 +164,15 @@ pub(crate) fn run_run(args: RunArgs<'_>) -> Result<i32, CliRunError> {
     // on a container it's a user error.
     if args.vmm.is_some() {
         return Err(CliRunError::VmmWithoutDisk);
+    }
+    // The remaining VM-boot flags (`--firmware`, `--memory`, ...) are read only
+    // on the VM path. On a container they'd be silently ignored — reject with a
+    // pointer to the right shape rather than dropping them.
+    if let Some(flag) = vm_only_flag_set(&args) {
+        return Err(CliRunError::VmFlagOnContainer {
+            flag: flag.to_string(),
+            reference: args.reference.to_string(),
+        });
     }
     dispatch_runnable(args.reference, &profile.kind)?;
 
@@ -361,6 +375,25 @@ fn parse_port_forward(spec: &str) -> Result<umf_vmm::PortForward, CliRunError> {
         guest_port,
         tcp,
     })
+}
+
+/// Name the first VM-boot-only flag the user set, if any. Used to reject these
+/// flags on the container path where they're read by nothing. `--vmm` / `--disk`
+/// are handled by their own guards and deliberately excluded here.
+fn vm_only_flag_set(args: &RunArgs<'_>) -> Option<&'static str> {
+    if args.firmware.is_some() {
+        Some("firmware")
+    } else if args.memory.is_some() {
+        Some("memory")
+    } else if args.cpus.is_some() {
+        Some("cpus")
+    } else if !args.port_forwards.is_empty() {
+        Some("port-forward")
+    } else if args.graphic {
+        Some("graphic")
+    } else {
+        None
+    }
 }
 
 /// Reject non-container artifacts up front with a target-aware diagnostic.

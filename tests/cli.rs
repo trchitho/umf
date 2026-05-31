@@ -180,6 +180,34 @@ fn run_vmm_on_container_without_disk_errors_helpfully() {
 }
 
 #[test]
+fn run_vm_flag_on_container_errors_helpfully() {
+    // A VM-boot flag (`--memory`) against a container image is silently
+    // dropped today — assert it's now rejected with a pointer to the right
+    // shape. No network: the container is staged directly in a temp layout.
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    let layout = ImageLayout::init(layout_dir.path()).expect("init layout");
+    let ref_name = "example.invalid/fake-container:vmflag";
+    let cfg = ImageConfig {
+        umf_type: L0Kind::Container,
+        container: ContainerConfig::default(),
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, ref_name).expect("emit fake container");
+
+    umf()
+        .args(["run", "--memory=512", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg(ref_name)
+        .assert()
+        .failure()
+        .stderr(contains("--memory is a VM-boot flag"));
+}
+
+#[test]
 fn run_disk_without_vmm_errors_helpfully() {
     umf()
         .args(["run", "--disk", "/tmp/x.raw", "fake-ref"])
@@ -899,6 +927,52 @@ fn build_requires_tag() {
         .assert()
         .failure()
         .stderr(contains("--tag"));
+}
+
+#[test]
+fn build_staging_keep_on_container_is_rejected() {
+    // `--staging-keep` only persists a bootable build's staging tree; on a
+    // container build it was silently ignored. It must now error before any
+    // build work. `FROM scratch` routes to the container path offline.
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(dir.path().join("Containerfile"), "FROM scratch\n").expect("write recipe");
+    let keep = dir.path().join("staging");
+    umf()
+        .args(["build", "--tag", "example.invalid/c:1", "--staging-keep"])
+        .arg(&keep)
+        .arg(dir.path())
+        .assert()
+        .failure()
+        .stderr(contains(
+            "--staging-keep is only meaningful for bootable builds",
+        ));
+}
+
+#[test]
+fn build_metrics_output_on_bootable_is_rejected() {
+    // The bootable path emits no metrics report, so `--metrics-output` wrote
+    // nothing — it must now error. A `FROM` kernel routes to the bootable
+    // pipeline; seed the kernel so the FROM probe resolves it offline.
+    let scratch = tempfile::tempdir().expect("scratch tempdir");
+    let layout_dir = scratch.path().join("layout");
+    seed_kernel_image(&layout_dir, "imagilux/kernel-linux:7.0", "7.0");
+    let metrics = scratch.path().join("metrics.json");
+    umf()
+        .args([
+            "build",
+            "--tag",
+            "example.invalid/bootable:metrics",
+            "--metrics-output",
+            metrics.to_str().unwrap(),
+            "--layout-dir",
+            layout_dir.to_str().unwrap(),
+            fixture("vm_minimal.umf").to_str().unwrap(),
+        ])
+        .assert()
+        .failure()
+        .stderr(contains(
+            "--metrics-output is only meaningful for container builds",
+        ));
 }
 
 #[test]

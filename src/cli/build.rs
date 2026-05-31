@@ -47,6 +47,10 @@ pub(crate) enum CliBuildError {
     MissingBootableTag(String),
     #[error("--secret is only meaningful for container builds")]
     SecretOnVm,
+    #[error("--staging-keep is only meaningful for bootable builds")]
+    StagingKeepOnContainer,
+    #[error("--metrics-output is only meaningful for container builds")]
+    MetricsOutputOnBootable,
     #[error("--password-stdin requires --username")]
     PasswordStdinWithoutUsername,
     #[error("failed to read password from stdin: {0}")]
@@ -262,6 +266,12 @@ fn run_container_build(
         CliBuildError::MissingContainerTag(from)
     })?;
 
+    // `--staging-keep` persists the bootable staging tree; a container build
+    // has no such tree and would silently ignore it. Reject rather than drop.
+    if args.staging_keep.is_some() {
+        return Err(CliBuildError::StagingKeepOnContainer);
+    }
+
     let reference: Reference = tag
         .parse()
         .map_err(|e: oci_client::ParseError| CliBuildError::InvalidTag(e.to_string()))?;
@@ -408,6 +418,11 @@ fn run_vm_build(
     // image like any other.
     if !args.secret_specs.is_empty() {
         return Err(CliBuildError::SecretOnVm);
+    }
+    // The bootable path emits no build-metrics report, so `--metrics-output`
+    // would write nothing. Reject rather than silently no-op.
+    if args.metrics_output.is_some() {
+        return Err(CliBuildError::MetricsOutputOnBootable);
     }
     let architecture = match &args.platform {
         Some(p) => Architecture::from_platform_str(p)

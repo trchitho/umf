@@ -1,0 +1,10 @@
+---
+fixes:
+  - |
+    The CLI now rejects flags passed against the wrong build or run shape
+    instead of silently ignoring them. ``umf build --staging-keep`` on a
+    container build, ``umf build --metrics-output`` on a bootable build, and
+    the VM-boot flags (``--firmware`` / ``--memory`` / ``--cpus`` /
+    ``--port-forward`` / ``--graphic``) on a container ``umf run`` each now
+    error with a message pointing at the correct shape, rather than accepting
+    the flag and dropping it.
