@@ -154,6 +154,10 @@ uuid = { version = "1", features = ["v4"] }
 assert_cmd = "2"
 insta = { version = "1", features = ["json"] }
 predicates = "3"
+# Dev-only — OCI image-spec JSON-schema conformance gate (OCI-1). Validates
+# every emitted manifest / config / index against the vendored draft-04
+# schemas in `crates/umf-oci/tests/fixtures/schemas/`. Used by umf-oci tests.
+jsonschema = { version = "0.46", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

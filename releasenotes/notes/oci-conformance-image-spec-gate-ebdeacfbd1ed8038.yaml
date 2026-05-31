@@ -1,0 +1,26 @@
+---
+other:
+  - |
+    Added a **measured OCI image-spec conformance gate** (OCI-1). The new
+    ``crates/umf-oci/tests/conformance_image_spec.rs`` emits an image manifest,
+    image config, and image index through ``umf_oci``'s emission API and
+    validates each emitted JSON document against the official OCI image-spec
+    JSON schemas. The schemas are vendored under
+    ``crates/umf-oci/tests/fixtures/schemas/`` (pinned to image-spec
+    ``v1.1.1``; see the fixtures README), and their relative cross-file
+    ``$ref``\ s are resolved offline via a ``jsonschema`` retriever, so the
+    schema-validation portion runs unconditionally with no network and no host
+    tooling.
+  - |
+    The same test round-trips a real emitted layout through
+    ``skopeo copy oci:<layout>:<tag> dir:…`` to confirm an external,
+    non-UMF consumer reads the layout and verifies its digests. That check is
+    gated on ``skopeo`` being on ``PATH`` and skips cleanly with a one-line
+    note when it is absent (mirroring the existing ``UMF_ENGINE_SMOKE``
+    gating).
+  - |
+    A new ``.github/workflows/oci-conformance.yml`` runs
+    ``cargo test -p umf-oci --test conformance_image_spec`` on every pull
+    request and on pushes to ``main`` (installing ``skopeo`` so the round-trip
+    actually exercises in CI). ``jsonschema`` is added as a workspace
+    dev-dependency for the gate.

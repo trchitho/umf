@@ -37,5 +37,17 @@ tracing = { workspace = true }
 uuid = { workspace = true, optional = true }
 zstd = { workspace = true }
 
+[dev-dependencies]
+# OCI image-spec JSON-schema conformance gate (OCI-1). The integration test
+# `tests/conformance_image_spec.rs` emits a manifest / config / index via the
+# emission API and validates each against the vendored draft-04 schemas under
+# `tests/fixtures/schemas/`. Runs unconditionally (no network, no host tools).
+jsonschema = { workspace = true }
+# Already a normal dependency; re-declared here so the integration tests can
+# name `umf_core::l0::L0Kind` when building an `ImageConfig` (e.g. a bootable
+# image's `umf_type`). No additional code is pulled in.
+umf-core = { workspace = true }
+serde_json = { workspace = true }
+
 [lints]
 workspace = true
