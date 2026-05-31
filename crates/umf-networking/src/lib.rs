@@ -88,6 +88,10 @@ pub struct ContainerNet {
     host_ifname: String,
     container_ip: Ipv4Addr,
     nft_table: String,
+    /// The host's `net.ipv4.ip_forward` value before we enabled forwarding,
+    /// restored on teardown — `None` when forwarding was already on (or
+    /// unreadable) so we leave it untouched. See [`forward_restore_target`].
+    prior_ip_forward: Option<String>,
 }
 
 impl ContainerNet {
@@ -130,30 +134,58 @@ impl ContainerNet {
 fn setup_inner(pid: u32, plan: IpPlan, mtu: u32) -> Result<ContainerNet, NetError> {
     let host_if = format!("umfv{pid}h");
     let ctr_if = format!("umfv{pid}c");
+    let nft_table = format!("umf-nat-{pid}");
 
     // Host side: create the veth, address + raise the host end, and move the
     // peer into the container's netns. Async rtnetlink on a local runtime.
     let rt = current_thread_rt()?;
     rt.block_on(setup_host_side(&host_if, &ctr_if, &plan, mtu, pid))?;
 
-    // Container side: configure the peer from *inside* the container netns.
-    configure_container_side(pid, &ctr_if, &plan, mtu)?;
+    // The host veth exists now. The remaining steps configure egress; the
+    // `ContainerNet` Drop guard (the only teardown) isn't live until we return
+    // `Ok`, so on any error here we must roll back what we created — otherwise
+    // the host veth / NAT table / ip_forward flip would leak (#238).
+    match setup_egress(pid, &ctr_if, &plan, &nft_table, mtu) {
+        Ok(prior_ip_forward) => {
+            debug!(
+                pid,
+                host_if, container_ip = %plan.container, subnet = %plan.cidr(),
+                "umf-networking: container egress up"
+            );
+            Ok(ContainerNet {
+                host_ifname: host_if,
+                container_ip: plan.container,
+                nft_table,
+                prior_ip_forward,
+            })
+        }
+        Err((err, prior_ip_forward)) => {
+            let _ = del_masquerade(&nft_table);
+            if let Some(prior) = prior_ip_forward {
+                let _ = std::fs::write(IP_FORWARD, prior.as_bytes());
+            }
+            let _ = rt.block_on(del_link(&host_if));
+            Err(err)
+        }
+    }
+}
 
-    // Route the container's packets out: enable forwarding + masquerade.
-    enable_ipv4_forwarding()?;
-    let nft_table = format!("umf-nat-{pid}");
-    add_masquerade(&nft_table, &plan.cidr())?;
-
-    debug!(
-        pid,
-        host_if, container_ip = %plan.container, subnet = %plan.cidr(),
-        "umf-networking: container egress up"
-    );
-    Ok(ContainerNet {
-        host_ifname: host_if,
-        container_ip: plan.container,
-        nft_table,
-    })
+/// Configure the container peer, enable forwarding, and install the NAT rule.
+///
+/// On success returns the `ip_forward` value to restore on teardown; on failure
+/// returns the error plus any `ip_forward` value already captured, so the
+/// caller can roll the host state back.
+fn setup_egress(
+    pid: u32,
+    ctr_if: &str,
+    plan: &IpPlan,
+    nft_table: &str,
+    mtu: u32,
+) -> Result<Option<String>, (NetError, Option<String>)> {
+    configure_container_side(pid, ctr_if, plan, mtu).map_err(|e| (e, None))?;
+    let prior = enable_ipv4_forwarding().map_err(|e| (e, None))?;
+    add_masquerade(nft_table, &plan.cidr()).map_err(|e| (e, prior.clone()))?;
+    Ok(prior)
 }
 
 impl Drop for ContainerNet {
@@ -164,6 +196,7 @@ impl Drop for ContainerNet {
         // container-side peer is usually already gone with the exited netns).
         let host = self.host_ifname.clone();
         let table = self.nft_table.clone();
+        let prior_forward = self.prior_ip_forward.clone();
         let _ = std::thread::spawn(move || {
             if let Err(e) = del_masquerade(&table) {
                 warn!(table = %table, error = %e, "umf-networking: nft teardown failed");
@@ -173,6 +206,15 @@ impl Drop for ContainerNet {
                 Err(e) => {
                     warn!(link = %host, error = %e, "umf-networking: veth teardown failed");
                 }
+            }
+            // Restore the host's IPv4-forwarding posture if WE turned it on.
+            // Caveat: with concurrent umf builds the last teardown wins, which
+            // could briefly disable forwarding for a still-running build; builds
+            // are short-lived and the per-container NAT table scopes egress.
+            if let Some(prior) = prior_forward
+                && let Err(e) = std::fs::write(IP_FORWARD, prior.as_bytes())
+            {
+                warn!(error = %e, "umf-networking: ip_forward restore failed");
             }
         })
         .join();
@@ -368,10 +410,26 @@ fn configure_container_side(
         .map_err(|_| NetError::Runtime("netns config thread panicked".to_string()))?
 }
 
-/// Enable IPv4 forwarding so the host routes the container's egress.
-fn enable_ipv4_forwarding() -> Result<(), NetError> {
-    std::fs::write("/proc/sys/net/ipv4/ip_forward", b"1")?;
-    Ok(())
+/// Host sysctl that routes the container's egress out the default interface.
+const IP_FORWARD: &str = "/proc/sys/net/ipv4/ip_forward";
+
+/// Enable IPv4 forwarding so the host routes the container's egress, returning
+/// the value to restore on teardown (see [`forward_restore_target`]).
+fn enable_ipv4_forwarding() -> Result<Option<String>, NetError> {
+    let prior = std::fs::read_to_string(IP_FORWARD).ok();
+    std::fs::write(IP_FORWARD, b"1")?;
+    Ok(forward_restore_target(prior.as_deref().map(str::trim)))
+}
+
+/// Decide what `ip_forward` value to restore on teardown, given the value read
+/// *before* we wrote "1". We only restore when WE flipped it on (prior "0"); if
+/// it was already enabled ("1") or unreadable there is nothing to revert, so a
+/// concurrent build that legitimately needs forwarding isn't disturbed.
+fn forward_restore_target(prior: Option<&str>) -> Option<String> {
+    match prior {
+        Some("1") | None => None,
+        Some(other) => Some(other.to_string()),
+    }
 }
 
 /// Add a dedicated `inet` NAT table with a postrouting masquerade rule that
@@ -458,6 +516,16 @@ async fn del_link(name: &str) -> Result<(), NetError> {
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forward_restore_target_only_reverts_when_we_enabled_it() {
+        // We flipped it on (was off) -> restore "0" on teardown.
+        assert_eq!(forward_restore_target(Some("0")), Some("0".to_string()));
+        // Already on -> nothing to revert (don't disturb a concurrent build).
+        assert_eq!(forward_restore_target(Some("1")), None);
+        // Unreadable -> leave it alone.
+        assert_eq!(forward_restore_target(None), None);
+    }
 
     #[test]
     fn ip_plan_carves_distinct_30s_per_pid() {
