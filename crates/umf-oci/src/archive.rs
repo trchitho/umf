@@ -137,12 +137,20 @@ pub fn save_to_writer<W: Write>(
     let mut sorted: Vec<_> = reachable.into_iter().collect();
     sorted.sort_unstable(); // deterministic archive ordering
     for digest in &sorted {
-        let bytes = layout.read_blob(digest)?;
         let hex = digest
             .strip_prefix("sha256:")
             .ok_or_else(|| ArchiveError::Tar(format!("non-sha256 digest in layout: {digest}")))?;
         let path = format!("{BLOBS_PREFIX}{hex}");
-        write_bytes_entry(&mut tar, &path, &bytes)?;
+        // Stream the blob straight from its on-disk path into the tar rather
+        // than buffering the whole (possibly multi-GB) layer into a `Vec` and
+        // re-hashing it via `read_blob`. The blob was content-verified when it
+        // was written (`write_blob_with_digest`), so re-reading it through the
+        // re-hashing `read_blob` was redundant work and a per-layer RSS spike.
+        // The header is still built deterministically (mode/mtime/gnu format)
+        // and the entries are still emitted in sorted-digest order, so the
+        // archive remains byte-for-byte reproducible.
+        let blob_path = layout.blob_path(digest)?;
+        write_file_entry(&mut tar, &path, &blob_path)?;
     }
 
     tar.finish().map_err(|e| ArchiveError::Tar(e.to_string()))?;
@@ -281,6 +289,32 @@ fn write_bytes_entry<W: Write>(
     Ok(())
 }
 
+/// Append a tar entry whose body is streamed from `src` on disk, instead of
+/// reading the file into a `Vec` first.
+///
+/// The header is built identically to [`write_bytes_entry`] (mode `0o644`,
+/// `mtime` 0, GNU format) so a blob packed this way is byte-for-byte the same
+/// as if it had been buffered — only the body is fed from a [`std::fs::File`]
+/// via [`tar::Builder::append`] (an `R: Read` sink) rather than a `&[u8]`. The
+/// declared entry size is taken from the file's own metadata length, which the
+/// `tar` writer requires to match the bytes actually streamed.
+fn write_file_entry<W: Write>(
+    tar: &mut tar::Builder<W>,
+    path: &str,
+    src: &std::path::Path,
+) -> Result<(), ArchiveError> {
+    let file = std::fs::File::open(src)?;
+    let len = file.metadata()?.len();
+    let mut header = tar::Header::new_gnu();
+    header.set_path(path).map_err(ArchiveError::Io)?;
+    header.set_size(len);
+    header.set_mode(0o644);
+    header.set_mtime(0);
+    header.set_cksum();
+    tar.append(&header, file).map_err(ArchiveError::Io)?;
+    Ok(())
+}
+
 fn write_string_entry<W: Write>(
     tar: &mut tar::Builder<W>,
     path: &str,
@@ -376,6 +410,71 @@ mod tests {
             .expect("lookup")
             .expect("ref present after load");
         assert_eq!(original.digest, after.digest);
+    }
+
+    #[test]
+    fn save_streams_blobs_byte_identically() {
+        // The streaming save path (`write_file_entry`, feeding the tar body
+        // straight from each blob's on-disk file) must produce blobs that are
+        // byte-for-byte identical to the source layout — both as packed into
+        // the archive and as re-materialised on the destination side. This is
+        // the reproducibility / digest-integrity guard for #244.
+        let src_dir = TempDir::new().expect("src");
+        let src = stage_image(src_dir.path(), "example.invalid/stream:1");
+
+        // Enumerate every blob reachable from the saved ref in the source.
+        let entry = src
+            .lookup_ref("example.invalid/stream:1")
+            .expect("lookup")
+            .expect("ref present");
+        let mut reachable: HashSet<String> = HashSet::new();
+        src.collect_reachable(&entry.digest, &mut reachable)
+            .expect("collect");
+        assert!(!reachable.is_empty(), "image must have ≥1 blob");
+
+        let mut buf = Vec::new();
+        save_to_writer(&src, &["example.invalid/stream:1".to_string()], &mut buf).expect("save");
+
+        // 1. Every blob the tar carries matches the source blob byte-for-byte,
+        //    and its tar header size equals the real on-disk length.
+        {
+            let mut archive = tar::Archive::new(buf.as_slice());
+            let mut seen = 0;
+            for entry in archive.entries().expect("entries") {
+                let mut entry = entry.expect("entry");
+                let path = entry.path().expect("path").to_string_lossy().into_owned();
+                let Some(hex) = path.strip_prefix(BLOBS_PREFIX) else {
+                    continue;
+                };
+                let digest = format!("sha256:{hex}");
+                let declared = entry.header().size().expect("hdr size");
+                let mut packed = Vec::new();
+                entry.read_to_end(&mut packed).expect("read entry");
+                assert_eq!(
+                    declared as usize,
+                    packed.len(),
+                    "tar header size must equal streamed body length for {digest}"
+                );
+                let on_disk = src.read_blob(&digest).expect("src blob");
+                assert_eq!(packed, on_disk, "packed blob bytes diverged for {digest}");
+                seen += 1;
+            }
+            assert_eq!(seen, reachable.len(), "every reachable blob must be packed");
+        }
+
+        // 2. Load into a fresh layout and assert each blob survives byte-for-
+        //    byte (and its digest still verifies via the re-hashing reader).
+        let dst_dir = TempDir::new().expect("dst");
+        let dst = ImageLayout::init(dst_dir.path()).expect("init dst");
+        load_from_reader(&dst, buf.as_slice(), false).expect("load");
+        for digest in &reachable {
+            let before = src.read_blob(digest).expect("src blob");
+            let after = dst.read_blob(digest).expect("dst blob");
+            assert_eq!(
+                before, after,
+                "blob bytes diverged across round-trip for {digest}"
+            );
+        }
     }
 
     #[test]

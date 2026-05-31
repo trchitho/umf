@@ -399,14 +399,89 @@ impl RegistryClient {
         descriptor: &OciDescriptor,
         layout: &ImageLayout,
     ) -> Result<(), RegistryError> {
-        let data = layout.read_blob(&descriptor.digest)?;
+        // Stream the blob from its on-disk path in fixed-size chunks instead of
+        // buffering the whole (possibly multi-GB) layer into a `Vec` via the
+        // re-hashing `read_blob`. The blob was already content-verified when it
+        // was written into the layout (`write_blob_with_digest`), so re-reading
+        // and re-hashing it here was redundant; `push_blob_stream` uploads the
+        // chunks as they are read, and the registry verifies the final digest
+        // against `descriptor.digest` server-side. Peak RSS for a push is now
+        // bounded by the chunk size, not the largest layer.
+        let path = layout.blob_path(&descriptor.digest)?;
+        let stream = blob_chunk_stream(path);
         let pushed = self
             .inner
-            .push_blob(reference, data, &descriptor.digest)
+            .push_blob_stream(reference, stream, &descriptor.digest)
             .await?;
         debug!(url = %pushed, digest = %descriptor.digest, "blob pushed");
         Ok(())
     }
+}
+
+/// Size of each chunk read from an on-disk blob while streaming it to a push.
+/// Bounds the per-push working-set: only one such chunk is resident at a time,
+/// independent of the layer's total size.
+const PUSH_READ_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Build a [`Stream`] that reads the blob file at `path` in
+/// [`PUSH_READ_CHUNK_BYTES`] chunks, yielding each as a [`bytes::Bytes`] for
+/// [`oci_client::Client::push_blob_stream`].
+///
+/// IO failures (open or read) surface as
+/// [`oci_client::errors::OciDistributionError::IoError`] so the push aborts
+/// with the underlying error rather than silently truncating. The whole file
+/// is never resident at once — at most one chunk plus the OS read-ahead.
+fn blob_chunk_stream(
+    path: std::path::PathBuf,
+) -> impl futures::Stream<Item = Result<bytes::Bytes, oci_client::errors::OciDistributionError>> {
+    // `state` carries the lazily-opened file across poll iterations; `None`
+    // before the first poll, `Some(Err)` once a fatal IO error has been
+    // emitted (after which the stream terminates).
+    futures::stream::unfold(BlobStreamState::Unopened(path), |state| async move {
+        match state {
+            BlobStreamState::Done => None,
+            BlobStreamState::Unopened(path) => match std::fs::File::open(&path) {
+                Ok(file) => read_next_chunk(file),
+                Err(e) => Some((Err(e.into()), BlobStreamState::Done)),
+            },
+            BlobStreamState::Open(file) => read_next_chunk(file),
+        }
+    })
+}
+
+enum BlobStreamState {
+    Unopened(std::path::PathBuf),
+    Open(std::fs::File),
+    Done,
+}
+
+/// Read one chunk from `file`, returning the stream item + next state. `Ok` with
+/// a non-empty chunk continues; a short/empty read ends the stream cleanly; an
+/// IO error is emitted once and then terminates.
+fn read_next_chunk(
+    mut file: std::fs::File,
+) -> Option<(
+    Result<bytes::Bytes, oci_client::errors::OciDistributionError>,
+    BlobStreamState,
+)> {
+    use std::io::Read as _;
+    let mut buf = vec![0u8; PUSH_READ_CHUNK_BYTES];
+    let mut filled = 0;
+    // `read` may return short reads; loop until the chunk buffer is full or EOF
+    // so we emit maximally-sized chunks (fewer push round-trips) deterministically.
+    while filled < buf.len() {
+        match file.read(&mut buf[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Some((Err(e.into()), BlobStreamState::Done)),
+        }
+    }
+    if filled == 0 {
+        return None; // clean EOF
+    }
+    buf.truncate(filled);
+    Some((Ok(bytes::Bytes::from(buf)), BlobStreamState::Open(file)))
 }
 
 /// Construct an [`ImageIndexEntry`] tagged with the standard ref-name annotation.

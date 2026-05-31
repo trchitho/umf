@@ -1,0 +1,13 @@
+---
+other:
+  - |
+    ``umf save`` and ``umf push`` now stream layer blobs directly from their
+    on-disk paths in the OCI layout instead of buffering each whole blob into
+    memory and re-hashing it. ``save`` feeds every blob's tar body straight from
+    its file, and ``push`` uploads blobs as fixed-size chunks via the
+    distribution chunked-upload stream. Peak resident memory for both paths is
+    now bounded by a single chunk rather than scaling with the largest layer
+    (previously up to the 8 GiB blob ceiling). The blobs were already content-
+    verified when written into the layout, so the dropped re-hash on these paths
+    is redundant work removed, not weakened verification; archive byte-for-byte
+    reproducibility and content-addressed digests are unchanged.
