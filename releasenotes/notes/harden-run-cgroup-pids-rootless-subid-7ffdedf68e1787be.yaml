@@ -1,0 +1,19 @@
+---
+security:
+  - |
+    **Hardened the RUN sandbox: cgroup namespace + pids limit.** Container
+    build/run RUN steps now run in their own cgroup namespace (so they cannot
+    read the host's cgroup hierarchy via ``/proc/self/cgroup``), and privileged
+    (root) builds apply a cgroup ``pids.max`` cap so a fork-bomb in untrusted
+    build instructions cannot exhaust the host. Rootless resource limits require
+    cgroup-v2 delegation and are tracked as a follow-up.
+fixes:
+  - |
+    **Rootless builds now use a sub-uid/sub-gid range map when available.** The
+    rootless runtime spec previously mapped only container id 0 to the host
+    user (size 1), so every other id collapsed to ``nobody`` — breaking base
+    images with non-root-owned files and ``RUN --user <nonzero>``. When the
+    caller has an ``/etc/subuid`` + ``/etc/subgid`` allocation and the
+    ``newuidmap`` / ``newgidmap`` helpers are installed, the builder now emits a
+    two-entry map covering the delegated range. It falls back to the previous
+    single-id map (with a warning) when sub-ids or the helpers are missing.

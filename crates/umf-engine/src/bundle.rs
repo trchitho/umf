@@ -36,9 +36,10 @@ use std::path::{Path, PathBuf};
 
 use oci_client::manifest::{OciImageManifest, OciManifest};
 use oci_spec::runtime::{
-    Capability, LinuxBuilder, LinuxCapabilitiesBuilder, LinuxIdMappingBuilder,
-    LinuxNamespaceBuilder, LinuxNamespaceType, MountBuilder, ProcessBuilder, RootBuilder, Spec,
-    SpecBuilder, UserBuilder, get_default_maskedpaths, get_default_readonly_paths,
+    Capability, LinuxBuilder, LinuxCapabilitiesBuilder, LinuxIdMapping, LinuxIdMappingBuilder,
+    LinuxNamespaceBuilder, LinuxNamespaceType, LinuxPidsBuilder, LinuxResources,
+    LinuxResourcesBuilder, MountBuilder, ProcessBuilder, RootBuilder, Spec, SpecBuilder,
+    UserBuilder, get_default_maskedpaths, get_default_readonly_paths,
 };
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -593,6 +594,13 @@ fn build_runtime_spec(
             .typ(LinuxNamespaceType::Mount)
             .build()
             .map_err(spec_build_error)?,
+        // Cgroup namespace: give the RUN step its own cgroup-hierarchy root so
+        // it can't read the host's cgroup layout via /proc/self/cgroup.
+        // Unsharing CLONE_NEWCGROUP is permitted unprivileged (Linux >= 4.6).
+        LinuxNamespaceBuilder::default()
+            .typ(LinuxNamespaceType::Cgroup)
+            .build()
+            .map_err(spec_build_error)?,
     ];
     let mut linux_builder = LinuxBuilder::default();
     if options.rootless {
@@ -602,21 +610,22 @@ fn build_runtime_spec(
                 .build()
                 .map_err(spec_build_error)?,
         );
-        let uid_map = LinuxIdMappingBuilder::default()
-            .container_id(0_u32)
-            .host_id(options.host_uid)
-            .size(1_u32)
-            .build()
-            .map_err(spec_build_error)?;
-        let gid_map = LinuxIdMappingBuilder::default()
-            .container_id(0_u32)
-            .host_id(options.host_gid)
-            .size(1_u32)
-            .build()
-            .map_err(spec_build_error)?;
+        // Prefer a two-entry sub-id map (see `rootless_id_mappings`) so a base
+        // image's non-root-owned files and `RUN --user <nonzero>` resolve to
+        // real ids; fall back to the safe single-id identity map otherwise.
+        let (uid_mappings, gid_mappings) =
+            rootless_id_mappings(options.host_uid, options.host_gid)?;
         linux_builder = linux_builder
-            .uid_mappings(vec![uid_map])
-            .gid_mappings(vec![gid_map]);
+            .uid_mappings(uid_mappings)
+            .gid_mappings(gid_mappings);
+    }
+
+    // Bound runaway RUN steps (e.g. an accidental fork-bomb in untrusted build
+    // instructions) with a cgroup pids cap. Applied for privileged (root)
+    // builds, where writing the cgroup always succeeds; rootless resource
+    // limits need cgroup-v2 delegation and are tracked separately (#231).
+    if !options.rootless {
+        linux_builder = linux_builder.resources(build_run_resources()?);
     }
     let linux = linux_builder
         .namespaces(namespaces)
@@ -799,6 +808,124 @@ fn current_uid_gid() -> (u32, u32) {
     (0, 0)
 }
 
+// ── rootless id mapping (#232) ───────────────────────────────────────────────
+
+/// A delegated sub-id range parsed from `/etc/subuid` or `/etc/subgid`.
+#[derive(Debug, PartialEq, Eq)]
+struct SubIdRange {
+    /// First host id in the delegated range.
+    start: u32,
+    /// Number of ids in the range.
+    count: u32,
+}
+
+/// Build the rootless uid/gid mappings for the runtime spec.
+///
+/// Prefers a two-entry map backed by the caller's `/etc/subuid` + `/etc/subgid`
+/// allocation: container id 0 maps to the host user (size 1), and container ids
+/// `1..1+count` map onto the delegated sub-id range. This lets a base image's
+/// non-root-owned files and `RUN --user <nonzero>` resolve to real ids instead
+/// of `nobody` (#232). It requires the `newuidmap`/`newgidmap` setuid helpers,
+/// which libcontainer invokes to apply a multi-range map from an unprivileged
+/// process.
+///
+/// Falls back to the previous safe single-id identity map (container 0 → host
+/// user, size 1) when the sub-id ranges or the helpers are missing, logging the
+/// limitation once so non-root ids mapping to `nobody` isn't mistaken for a bug.
+fn rootless_id_mappings(
+    host_uid: u32,
+    host_gid: u32,
+) -> Result<(Vec<LinuxIdMapping>, Vec<LinuxIdMapping>), EngineError> {
+    let id_map = |container: u32, host: u32, size: u32| -> Result<LinuxIdMapping, EngineError> {
+        LinuxIdMappingBuilder::default()
+            .container_id(container)
+            .host_id(host)
+            .size(size)
+            .build()
+            .map_err(spec_build_error)
+    };
+
+    let username = nix::unistd::User::from_uid(nix::unistd::Uid::from_raw(host_uid))
+        .ok()
+        .flatten()
+        .map(|u| u.name);
+
+    let sub_uid = read_subid_range("/etc/subuid", username.as_deref(), host_uid);
+    let sub_gid = read_subid_range("/etc/subgid", username.as_deref(), host_gid);
+
+    if let (Some(u), Some(g)) = (sub_uid, sub_gid)
+        && newuidmap_helpers_present()
+    {
+        let uid_mappings = vec![id_map(0, host_uid, 1)?, id_map(1, u.start, u.count)?];
+        let gid_mappings = vec![id_map(0, host_gid, 1)?, id_map(1, g.start, g.count)?];
+        return Ok((uid_mappings, gid_mappings));
+    }
+
+    warn!(
+        "rootless build: no usable /etc/subuid+/etc/subgid delegation (or \
+         newuidmap/newgidmap missing); using a single-id map. Container ids other \
+         than 0 map to `nobody`, so base-image files owned by non-root users and \
+         `RUN --user <nonzero>` will not resolve correctly."
+    );
+    Ok((vec![id_map(0, host_uid, 1)?], vec![id_map(0, host_gid, 1)?]))
+}
+
+/// Read and parse the caller's delegated range from a sub-id file.
+fn read_subid_range(path: &str, username: Option<&str>, id: u32) -> Option<SubIdRange> {
+    parse_subid_range(&fs::read_to_string(path).ok()?, username, id)
+}
+
+/// Parse a `/etc/subuid` / `/etc/subgid` body, returning the first range whose
+/// owner column matches the resolved `username` or the numeric `id`. Lines are
+/// `owner:start:count`; blanks and `#` comments are skipped, zero-count ranges
+/// ignored.
+fn parse_subid_range(contents: &str, username: Option<&str>, id: u32) -> Option<SubIdRange> {
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split(':');
+        let who = parts.next()?;
+        let start = parts.next()?.trim().parse::<u32>().ok()?;
+        let count = parts.next()?.trim().parse::<u32>().ok()?;
+        let matches = username == Some(who) || who.parse::<u32>().ok() == Some(id);
+        if matches && count > 0 {
+            return Some(SubIdRange { start, count });
+        }
+    }
+    None
+}
+
+/// Whether both `newuidmap` and `newgidmap` are present on `PATH` — required to
+/// apply a multi-range rootless id map from an unprivileged process.
+fn newuidmap_helpers_present() -> bool {
+    binary_on_path("newuidmap") && binary_on_path("newgidmap")
+}
+
+/// Whether an executable named `name` exists on `PATH`.
+fn binary_on_path(name: &str) -> bool {
+    std::env::var_os("PATH")
+        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(name).is_file()))
+}
+
+/// A conservative resource ceiling for a single RUN step.
+///
+/// Caps process count so a fork-bomb in untrusted build instructions can't
+/// exhaust the host. We intentionally impose no fixed memory ceiling:
+/// legitimate builds (linkers, compilers) are memory-hungry and a wrong guess
+/// would break them; a configurable memory cap can follow.
+fn build_run_resources() -> Result<LinuxResources, EngineError> {
+    let pids = LinuxPidsBuilder::default()
+        .limit(4096_i64)
+        .build()
+        .map_err(spec_build_error)?;
+    LinuxResourcesBuilder::default()
+        .pids(pids)
+        .build()
+        .map_err(spec_build_error)
+}
+
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
@@ -855,6 +982,70 @@ mod tests {
             .as_ref()
             .is_some_and(|o| o.iter().any(|x| x == "rbind"));
         assert!(!has_rbind, "/sys must not be an rbind of the host /sys");
+    }
+
+    #[test]
+    fn runtime_spec_has_cgroup_namespace_and_root_resources() {
+        // Cgroup namespace requested for every build (#231).
+        let spec = build_runtime_spec(
+            std::path::Path::new("/tmp/umf-ns-test"),
+            &ImageConfigDoc::default(),
+            &BundleOptions::default(),
+        )
+        .expect("spec");
+        let nss = spec
+            .linux()
+            .as_ref()
+            .and_then(|l| l.namespaces().as_ref())
+            .expect("namespaces");
+        assert!(
+            nss.iter().any(|n| n.typ() == LinuxNamespaceType::Cgroup),
+            "cgroup namespace must be requested"
+        );
+
+        // Privileged (root) build: a pids resource cap is applied.
+        let root_opts = BundleOptions {
+            rootless: false,
+            host_uid: 0,
+            host_gid: 0,
+            ..BundleOptions::default()
+        };
+        let root_spec = build_runtime_spec(
+            std::path::Path::new("/tmp/umf-res-test"),
+            &ImageConfigDoc::default(),
+            &root_opts,
+        )
+        .expect("root spec");
+        let pids = root_spec
+            .linux()
+            .as_ref()
+            .and_then(|l| l.resources().as_ref())
+            .and_then(|r| r.pids().as_ref())
+            .expect("pids cap present for a root build");
+        assert_eq!(pids.limit(), 4096);
+    }
+
+    #[test]
+    fn parse_subid_range_matches_username_then_uid() {
+        let body = "# delegated ranges\nalice:100000:65536\nbob:200000:65536\n1000:300000:1000\n";
+        assert_eq!(
+            parse_subid_range(body, Some("bob"), 4242),
+            Some(SubIdRange {
+                start: 200_000,
+                count: 65_536
+            })
+        );
+        // Falls back to a numeric-uid match when the username doesn't appear.
+        assert_eq!(
+            parse_subid_range(body, Some("carol"), 1000),
+            Some(SubIdRange {
+                start: 300_000,
+                count: 1000
+            })
+        );
+        // No match; zero-count ranges are ignored.
+        assert_eq!(parse_subid_range(body, Some("dave"), 5), None);
+        assert_eq!(parse_subid_range("eve:1:0\n", Some("eve"), 5), None);
     }
 
     /// Build a tiny gzipped tar carrying one regular file at the requested
