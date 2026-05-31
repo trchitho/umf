@@ -8,16 +8,16 @@ For the project pitch, design rationale, and target matrix, see [Overview](index
 
 ## Build Order
 
-The build pipeline processes directives in a strict dependency order; each phase contributes to the OCI image. For bootable builds the kernel binaries come from the artifact referenced by `FROM` — there is no separate `KERNEL` directive.
+The build pipeline processes directives in a strict dependency order; each phase contributes to the OCI image. For bootable builds the kernel binaries come from the artifact referenced by `FROM`.
 
 ```
 ADD <oci-ref> / userland (L1) → kernel install from FROM (L2) → initramfs (L3, init-system builds only) → RUN/ADD/... (L4+)
         └─ umf build emits a plain OCI image (type=bootable);  L0 (boot partition) is laid down later by umf compile
 ```
 
-- **L1** — Root filesystem: the base userland is added with `ADD <oci-ref> /`, which unpacks the referenced OCI image's filesystem onto the build's staging tree. There is no `ROOTFS` directive; the rootfs is a stock `ADD` of a base image (resolved through the same chain `FROM` uses).
+- **L1** — Root filesystem: the base userland is added with `ADD <oci-ref> /`, which unpacks the referenced OCI image's filesystem onto the build's staging tree (the base image is resolved through the same chain `FROM` uses).
 - **L2** — Kernel: the `FROM` artifact (a kernel OCI image) is pulled and its `boot/vmlinuz-*` and `lib/modules/*` payload is installed onto L1.
-- **L3** — Initramfs: generated implicitly from L2's modules and L1's filesystem context when `ENTRYPOINT` is an init system (`systemd` or `openrc`), and shipped inside the image rootfs. Skipped when `ENTRYPOINT` is a binary path (appliance shape) — the kernel jumps straight to the binary via `init=`. There is no separate INITRD directive; the builder picks the generator (dracut, mkinitramfs, mkinitfs, …) based on `ENTRYPOINT`.
+- **L3** — Initramfs: generated implicitly from L2's modules and L1's filesystem context when `ENTRYPOINT` is an init system (`systemd` or `openrc`), and shipped inside the image rootfs. Skipped when `ENTRYPOINT` is a binary path (appliance shape) — the kernel jumps straight to the binary via `init=`. The builder picks the initramfs generator (dracut, mkinitramfs, mkinitfs, …) based on `ENTRYPOINT`.
 - **L4+** — User-space layers: RUN, ADD, ENV, etc. Each directive that produces a filesystem diff becomes one content-addressed layer; subsequent builds reuse layers whose input hash (the directive text plus the input context) matches a previously-emitted blob.
 
 `umf build` emits all of the above as a **plain OCI image** (`org.imagilux.umf.type=bootable`) carrying a [boot manifest](#boot-manifest-labels). **L0 — the boot partition** (GPT/ESP, plus a classic bootloader entry or a UKI) is *not* a build layer: it is laid down by `umf compile`, which projects the image into a disk on demand. Firmware (OVMF for a VM, the hardware's own on bare metal) is supplied at run/deploy time, never built in. UMF is UEFI-only (GPT/ESP, FAT32); BIOS / MBR is not supported.
@@ -38,7 +38,7 @@ This means any UMF file can bootstrap on a fully air-gapped, single-node setup �
 
 Every UMF artifact self-describes its target type via the `org.imagilux.umf.type` label set at build time. When a downstream build's `FROM` resolves to an OCI artifact, the builder reads that label — and, when absent, infers from manifest structure (presence of boot-chain layers, ENTRYPOINT value) — to determine the legal directive set and the RUN execution environment.
 
-`FROM` is polymorphic, and **what it resolves to** is the single source of truth for the build's shape: a base image (or `scratch`) makes it a container build; a kernel artifact makes it a bootable build. The builder reads the resolved artifact's label and shapes the build accordingly — there is no `FIRMWARE` directive to declare intent separately. Mismatches (a directive that doesn't fit the resolved shape) are rejected at build start.
+`FROM` is polymorphic, and **what it resolves to** is the single source of truth for the build's shape: a base image (or `scratch`) makes it a container build; a kernel artifact makes it a bootable build. The builder reads the resolved artifact's label and shapes the build accordingly. Mismatches (a directive that doesn't fit the resolved shape) are rejected at build start.
 
 The rule is single-sourced from the FROM type, rather than per-directive exclusion tables:
 
@@ -212,8 +212,8 @@ ARG <name>=<default>
 
 The boot chain has zero custom directives. A bootable build is a plain OCI build that `FROM`s a kernel artifact and expresses everything else in stock OCI primitives:
 
-- **Userland** is added with `ADD <oci-ref> /` (see [ADD](#add)). The referenced image is resolved through the same chain `FROM` uses; its filesystem becomes the root userland at L1. There is no `ROOTFS` directive.
-- **Boot packaging** is selected with a normal `LABEL org.imagilux.umf.flavor` on the image (see [Boot-manifest labels](#boot-manifest-labels)): `systemd-boot` for a classic bootloader, `uki` for a Unified Kernel Image. `grub` is reserved (not yet implemented by the projector). There is no `BOOTLOADER` directive. `umf compile` reads the label and assembles the boot partition accordingly: absent defaults to `systemd-boot` with a warning; an unrecognised value is an error.
+- **Userland** is added with `ADD <oci-ref> /` (see [ADD](#add)). The referenced image is resolved through the same chain `FROM` uses; its filesystem becomes the root userland at L1.
+- **Boot packaging** is selected with a normal `LABEL org.imagilux.umf.flavor` on the image (see [Boot-manifest labels](#boot-manifest-labels)): `systemd-boot` for a classic bootloader, `uki` for a Unified Kernel Image. `grub` is reserved (not yet implemented by the projector). `umf compile` reads the label and assembles the boot partition accordingly: absent defaults to `systemd-boot` with a warning; an unrecognised value is an error.
 
 For the classic flavor, `umf compile` reads the bootloader `.efi` from inside the image rootfs (`/usr/lib/systemd/boot/efi/<arch>.efi`, e.g. from the userland's own systemd-boot package). There is no host fallback and no override flag: a classic-flavor image that ships no bootloader is an error (switch to `flavor=uki`, or install systemd-boot into the rootfs). For `uki`, the kernel, initramfs, and command line are wrapped in a single `systemd-stub` `.efi` placed at the ESP fallback path, which the firmware boots directly; UMF assembles the UKI at compile time (no bootloader needed).
 

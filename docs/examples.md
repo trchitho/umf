@@ -148,7 +148,7 @@ HOSTNAME webserver
 TIMEZONE Europe/Paris
 ```
 
-`FROM` resolving to a kernel artifact is what marks this as a **bootable** build. The userland comes from a bare `ADD <oci-ref>`, and `LABEL org.imagilux.umf.flavor=systemd-boot` selects classic-vs-UKI packaging (these replace the former `ROOTFS` / `BOOTLOADER` directives). `ENTRYPOINT systemd` selects the init system; the builder generates the initramfs implicitly at L3, with no separate INITRD directive. `umf build` emits a plain OCI image (`type=bootable`); `umf compile` / `umf run` projects it to a disk later. This is the payoff of OCI-native distribution: the heavy artifacts (kernel, rootfs) are built once per release and pulled by every downstream build, and the bootable image is itself just another pushable OCI image.
+`FROM` resolving to a kernel artifact is what marks this as a **bootable** build. The userland comes from a bare `ADD <oci-ref>`, and `LABEL org.imagilux.umf.flavor=systemd-boot` selects classic-vs-UKI packaging (these replace the former `ROOTFS` / `BOOTLOADER` directives). `ENTRYPOINT systemd` selects the init system; the builder generates the initramfs implicitly at L3. `umf build` emits a plain OCI image (`type=bootable`); `umf compile` / `umf run` projects it to a disk later. This is the payoff of OCI-native distribution: the heavy artifacts (kernel, rootfs) are built once per release and pulled by every downstream build, and the bootable image is itself just another pushable OCI image.
 
 ---
 

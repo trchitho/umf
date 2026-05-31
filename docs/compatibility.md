@@ -11,9 +11,9 @@ UMF produces a **container** image or a **bootable** image from a single DSL —
 | `LABEL org.imagilux.umf.flavor` | -                    | `systemd-boot` \| `uki`         |
 | `ENTRYPOINT`                 | `<path>` \| `none`      | init \| `<path>`                |
 
-**Legend:** ✓ applies — `-` not applicable — *italic* fixed condition. The boot chain has no dedicated directives: the userland is a stock `ADD <oci-ref> /` (there is no `ROOTFS` directive) and boot packaging is a stock `LABEL` (there is no `BOOTLOADER` directive).
+**Legend:** ✓ applies — `-` not applicable — *italic* fixed condition. The boot chain has no dedicated directives: the userland is a stock `ADD <oci-ref> /` and boot packaging is a stock `LABEL org.imagilux.umf.flavor`.
 
-What `FROM` resolves to *is* the target marker: a `type=kernel` artifact makes the build **bootable** (the kernel is installed at L2 and the result carries a boot manifest); a base image or `scratch` makes it a **container**. There is no `FIRMWARE` directive — firmware is a *boot-environment* fact supplied when the disk is run or deployed (OVMF for a VM, the hardware's own firmware on bare metal), not build content. A bootable disk is byte-identical regardless of where it will boot.
+What `FROM` resolves to *is* the target marker: a `type=kernel` artifact makes the build **bootable** (the kernel is installed at L2 and the result carries a boot manifest); a base image or `scratch` makes it a **container**. Firmware is a *boot-environment* fact supplied when the disk is run or deployed (OVMF for a VM, the hardware's own firmware on bare metal), not build content. A bootable disk is byte-identical regardless of where it will boot.
 
 ## Axis 2 — `org.imagilux.umf.flavor`: how the kernel is loaded (bootable only)
 
@@ -27,7 +27,7 @@ Classic-vs-UKI is purely this label's value, *not* a property of the kernel arti
 ## Axis 3 — `ENTRYPOINT`: what runs as PID 1 (bootable only)
 
 - `systemd` / `openrc` (or absent ⇒ `systemd`) — init system; the builder generates an initramfs implicitly at L3.
-- `<path>` (shell form) or `["<path>", …]` (exec form) — the binary runs directly as PID 1 via the kernel's `init=`; **no init system, no initramfs**. This is the "appliance" shape (a normal Linux kernel running one process — *not* a library-OS unikernel). There is no separate `INITRD` directive.
+- `<path>` (shell form) or `["<path>", …]` (exec form) — the binary runs directly as PID 1 via the kernel's `init=`; **no init system, no initramfs**. This is the "appliance" shape (a normal Linux kernel running one process — *not* a library-OS unikernel).
 
 The leading `/` (or the exec-array form) disambiguates a binary path from the `systemd`/`openrc`/`none` keywords.
 
