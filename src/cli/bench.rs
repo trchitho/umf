@@ -3,8 +3,9 @@
 //! determinism flags. Drives the umf binary as a subprocess so each
 //! iteration is a clean process with its own layout.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use tempfile::TempDir;
 use thiserror::Error;
 
 use crate::cli::BenchFormat;
@@ -48,14 +49,9 @@ pub(crate) fn run_bench(args: BenchArgs<'_>) -> Result<(), CliBenchError> {
     let resolved = util::resolve_recipe(args.path, args.file)?;
     let recipe = resolved.recipe.as_path();
 
-    // Per-bench working dir. When the caller passes --layout-dir, we
-    // use it as the parent and create the per-run metrics + layout
-    // dirs inside; otherwise a tempdir keeps production caches
-    // pristine.
-    let workspace = match args.layout_dir_override {
-        Some(p) => p.to_path_buf(),
-        None => tempfile::tempdir()?.keep(),
-    };
+    // Per-bench working dir. The `_workspace_guard` keeps the default
+    // tempdir alive for the whole run so it is removed on drop.
+    let (workspace, _workspace_guard) = bench_workspace(args.layout_dir_override)?;
     let layout_dir = workspace.join("layout");
     std::fs::create_dir_all(&layout_dir)?;
     let metrics_dir = workspace.join("metrics");
@@ -128,6 +124,26 @@ pub(crate) fn run_bench(args: BenchArgs<'_>) -> Result<(), CliBenchError> {
     Ok(())
 }
 
+/// Pick the per-bench working directory.
+///
+/// With an explicit `--layout-dir` the caller owns the directory: it is
+/// used as-is and stays persistent (no guard returned). Otherwise a
+/// fresh tempdir keeps production caches pristine, and its [`TempDir`]
+/// guard is returned so the layout + metrics are removed on drop. The
+/// guard must never be `.keep()`'d, or the workspace leaks into
+/// `$TMPDIR`.
+fn bench_workspace(
+    layout_dir_override: Option<&Path>,
+) -> Result<(PathBuf, Option<TempDir>), CliBenchError> {
+    match layout_dir_override {
+        Some(p) => Ok((p.to_path_buf(), None)),
+        None => {
+            let td = tempfile::tempdir()?;
+            Ok((td.path().to_path_buf(), Some(td)))
+        }
+    }
+}
+
 /// Wipe a layout directory between cold-cache runs. Preserves the
 /// directory itself (so subsequent runs find it where they expect).
 fn purge_layout(layout_dir: &Path) -> Result<(), CliBenchError> {
@@ -174,4 +190,44 @@ fn run_one_bench_iteration(
         run: label.to_string(),
         err,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    /// Default path (no `--layout-dir`): the workspace lives under a
+    /// `TempDir` guard and is removed once that guard drops, so it does
+    /// *not* leak into `$TMPDIR`. Regression test for the `.keep()` bug
+    /// (#245).
+    #[test]
+    fn default_workspace_is_cleaned_up_on_drop() {
+        let (workspace, guard) = bench_workspace(None).expect("workspace");
+
+        // A guard is returned, and the directory exists while it lives.
+        let guard = guard.expect("default path must return a TempDir guard");
+        assert!(workspace.is_dir(), "workspace should exist during the run");
+
+        // Dropping the guard removes the workspace (no residue).
+        drop(guard);
+        assert!(
+            !workspace.exists(),
+            "workspace must be removed when the guard drops, not leaked"
+        );
+    }
+
+    /// Explicit `--layout-dir`: the caller owns the directory, so no
+    /// guard is returned and the path is used verbatim and persists.
+    #[test]
+    fn explicit_layout_dir_is_persistent_and_unguarded() {
+        let caller_dir = tempfile::tempdir().expect("caller dir");
+
+        let (workspace, guard) = bench_workspace(Some(caller_dir.path())).expect("workspace");
+
+        assert!(guard.is_none(), "explicit path must not return a guard");
+        assert_eq!(workspace, caller_dir.path());
+        // The caller's directory is untouched by bench_workspace.
+        assert!(caller_dir.path().is_dir());
+    }
 }

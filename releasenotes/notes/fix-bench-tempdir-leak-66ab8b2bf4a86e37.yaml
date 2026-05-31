@@ -1,0 +1,10 @@
+---
+fixes:
+  - |
+    ``umf bench`` no longer leaks its temporary workspace. A default run
+    (no ``--layout-dir``) previously called ``TempDir::keep()``, which
+    disabled auto-deletion and left a full OCI layout plus per-run
+    metrics behind in ``$TMPDIR`` after every invocation. The tempdir
+    guard is now held for the lifetime of the run and removed on drop,
+    so a default ``umf bench`` leaves no residue. Runs with an explicit
+    ``--layout-dir`` are caller-owned and stay persistent as before.
