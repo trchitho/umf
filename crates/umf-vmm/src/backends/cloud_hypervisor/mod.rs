@@ -70,6 +70,12 @@ fn open_client(socket: &std::path::Path) -> SocketBasedApiClient {
     socket_based_api_client(socket)
 }
 
+/// Per-request timeout for a single cloud-hypervisor REST control call, so a
+/// wedged-but-connected daemon (guest stalled, VMM hung) can't hang the caller
+/// forever (#236). The boot/shutdown poll loops only check their deadline
+/// *between* calls.
+const CH_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Wait briefly for the daemon to start accepting REST commands. The
 /// `--api-socket path=...` bind is the daemon's first action after
 /// argv parse, but the listen-then-accept race still leaves room for
@@ -190,9 +196,9 @@ impl VmRuntime for CloudHypervisorRuntime {
         wait_for_daemon(&client).await?;
 
         let config = build_vm_config(spec)?;
-        client
-            .create_vm(config)
+        tokio::time::timeout(CH_RPC_TIMEOUT, client.create_vm(config))
             .await
+            .map_err(|_| VmError::Control("cloud-hypervisor create_vm timed out".into()))?
             .map_err(|err| VmError::Control(format!("cloud-hypervisor create_vm: {err:?}")))?;
 
         debug!(id = %handle.id, "cloud-hypervisor: vm.create succeeded");
@@ -207,16 +213,19 @@ impl VmRuntime for CloudHypervisorRuntime {
             return Ok(());
         };
         let client = open_client(&socket);
-        client
-            .boot_vm()
+        tokio::time::timeout(CH_RPC_TIMEOUT, client.boot_vm())
             .await
+            .map_err(|_| VmError::Control("cloud-hypervisor boot_vm timed out".into()))?
             .map_err(|err| VmError::Control(format!("cloud-hypervisor boot_vm: {err:?}")))?;
 
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let info = client.vm_info_get().await.map_err(|err| {
-                VmError::Control(format!("cloud-hypervisor vm_info_get: {err:?}"))
-            })?;
+            let info = tokio::time::timeout(CH_RPC_TIMEOUT, client.vm_info_get())
+                .await
+                .map_err(|_| VmError::Control("cloud-hypervisor vm_info_get timed out".into()))?
+                .map_err(|err| {
+                    VmError::Control(format!("cloud-hypervisor vm_info_get: {err:?}"))
+                })?;
             if matches!(info.state, VmState::Running) {
                 info!(id = %vm.id, "cloud-hypervisor boot: guest running");
                 return Ok(());
@@ -238,9 +247,9 @@ impl VmRuntime for CloudHypervisorRuntime {
             return Ok(crate::backends::common::no_control_info());
         };
         let client = open_client(&socket);
-        let info: ChVmInfo = client
-            .vm_info_get()
+        let info: ChVmInfo = tokio::time::timeout(CH_RPC_TIMEOUT, client.vm_info_get())
             .await
+            .map_err(|_| VmError::Control("cloud-hypervisor vm_info_get timed out".into()))?
             .map_err(|err| VmError::Control(format!("cloud-hypervisor vm_info_get: {err:?}")))?;
         Ok(VmInfo {
             status: vm_state_to_vm_status(info.state),
@@ -262,9 +271,12 @@ impl VmRuntime for CloudHypervisorRuntime {
         let client = open_client(&socket);
 
         if graceful {
-            client.power_button_vm().await.map_err(|err| {
-                VmError::Control(format!("cloud-hypervisor power_button_vm: {err:?}"))
-            })?;
+            tokio::time::timeout(CH_RPC_TIMEOUT, client.power_button_vm())
+                .await
+                .map_err(|_| VmError::Control("cloud-hypervisor power_button_vm timed out".into()))?
+                .map_err(|err| {
+                    VmError::Control(format!("cloud-hypervisor power_button_vm: {err:?}"))
+                })?;
             let deadline = Instant::now() + self.graceful_shutdown_timeout;
             while Instant::now() < deadline {
                 if let Some(child) = vm.child.as_mut()
@@ -272,14 +284,17 @@ impl VmRuntime for CloudHypervisorRuntime {
                 {
                     return Ok(());
                 }
-                if let Ok(info) = client.vm_info_get().await
+                if let Some(info) = tokio::time::timeout(CH_RPC_TIMEOUT, client.vm_info_get())
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
                     && matches!(info.state, VmState::Shutdown)
                 {
                     // The VM stopped but the daemon may still be alive
                     // (cloud-hypervisor doesn't auto-exit on guest
                     // shutdown unless told to). Ask the daemon to quit
                     // so `wait` returns promptly.
-                    let _ = client.shutdown_vmm().await;
+                    let _ = tokio::time::timeout(CH_RPC_TIMEOUT, client.shutdown_vmm()).await;
                     return Ok(());
                 }
                 sleep(Duration::from_millis(200)).await;
@@ -291,9 +306,11 @@ impl VmRuntime for CloudHypervisorRuntime {
             // Fall through to the hard-stop path.
         }
 
-        if client.shutdown_vmm().await.is_err()
-            && let Some(child) = vm.child.as_mut()
-        {
+        let stop_failed = tokio::time::timeout(CH_RPC_TIMEOUT, client.shutdown_vmm())
+            .await
+            .map(|r| r.is_err())
+            .unwrap_or(true);
+        if stop_failed && let Some(child) = vm.child.as_mut() {
             let _ = child.start_kill();
         }
         Ok(())

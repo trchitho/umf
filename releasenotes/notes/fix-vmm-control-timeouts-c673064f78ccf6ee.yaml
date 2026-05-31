@@ -1,0 +1,11 @@
+---
+fixes:
+  - |
+    **`umf run` no longer hangs forever on a wedged-but-connected VMM.** The
+    QEMU (QMP) and Cloud Hypervisor (REST) control calls — capability
+    handshake, boot wait, status query, and shutdown — had no per-request
+    timeout; the boot/shutdown poll loops only checked their deadline *between*
+    calls, so a single request to a daemon that accepted the connection but
+    then went silent (a stalled guest or hung VMM) blocked indefinitely. Each
+    control request is now bounded by a 10s per-call timeout that maps to a
+    clear control error, so a wedged VMM fails promptly instead of hanging.

@@ -63,6 +63,12 @@ impl QemuRuntime {
     }
 }
 
+/// Per-request timeout for a single QMP command and the capability handshake.
+/// The boot/shutdown poll loops only check their deadline *between* calls, so
+/// without this a wedged-but-connected qemu (KVM stall, silent QMP) would hang
+/// a single `execute().await` forever (#236).
+const QMP_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Open a QMP channel over the Unix socket the QEMU spawn helper exposed.
 ///
 /// QEMU listens with `,server,nowait` so the bind happens before we
@@ -82,9 +88,9 @@ async fn open_qmp(
     loop {
         match QmpStreamTokio::open_uds(socket).await {
             Ok(negotiation) => {
-                let stream = negotiation
-                    .negotiate()
+                let stream = tokio::time::timeout(QMP_RPC_TIMEOUT, negotiation.negotiate())
                     .await
+                    .map_err(|_| VmError::Control("QMP capability negotiation timed out".into()))?
                     .map_err(|e| VmError::Control(format!("QMP negotiate: {e}")))?;
                 return Ok(stream);
             }
@@ -138,9 +144,9 @@ impl VmRuntime for QemuRuntime {
 
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let status = qmp
-                .execute(qmp::query_status {})
+            let status = tokio::time::timeout(QMP_RPC_TIMEOUT, qmp.execute(qmp::query_status {}))
                 .await
+                .map_err(|_| VmError::Control("QMP query-status timed out".into()))?
                 .map_err(|e| VmError::Control(format!("QMP query-status: {e}")))?;
             if matches!(status.status, RunState::running) {
                 info!(id = %vm.id, "qemu boot: guest running");
@@ -163,9 +169,9 @@ impl VmRuntime for QemuRuntime {
             return Ok(crate::backends::common::no_control_info());
         };
         let mut qmp = open_qmp(&socket).await?;
-        let status = qmp
-            .execute(qmp::query_status {})
+        let status = tokio::time::timeout(QMP_RPC_TIMEOUT, qmp.execute(qmp::query_status {}))
             .await
+            .map_err(|_| VmError::Control("QMP query-status timed out".into()))?
             .map_err(|e| VmError::Control(format!("QMP query-status: {e}")))?;
         Ok(VmInfo {
             status: run_state_to_vm_status(status.status),
@@ -187,8 +193,9 @@ impl VmRuntime for QemuRuntime {
         let mut qmp = open_qmp(&socket).await?;
 
         if graceful {
-            qmp.execute(qmp::system_powerdown {})
+            tokio::time::timeout(QMP_RPC_TIMEOUT, qmp.execute(qmp::system_powerdown {}))
                 .await
+                .map_err(|_| VmError::Control("QMP system_powerdown timed out".into()))?
                 .map_err(|e| VmError::Control(format!("QMP system_powerdown: {e}")))?;
             let deadline = Instant::now() + self.graceful_shutdown_timeout;
             while Instant::now() < deadline {
@@ -197,7 +204,11 @@ impl VmRuntime for QemuRuntime {
                 {
                     return Ok(());
                 }
-                if let Ok(info) = qmp.execute(qmp::query_status {}).await
+                if let Some(info) =
+                    tokio::time::timeout(QMP_RPC_TIMEOUT, qmp.execute(qmp::query_status {}))
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
                     && matches!(info.status, RunState::shutdown)
                 {
                     return Ok(());
@@ -211,9 +222,11 @@ impl VmRuntime for QemuRuntime {
             // Fall through to the hard-stop path.
         }
 
-        if qmp.execute(qmp::quit {}).await.is_err()
-            && let Some(child) = vm.child.as_mut()
-        {
+        let quit_failed = tokio::time::timeout(QMP_RPC_TIMEOUT, qmp.execute(qmp::quit {}))
+            .await
+            .map(|r| r.is_err())
+            .unwrap_or(true);
+        if quit_failed && let Some(child) = vm.child.as_mut() {
             let _ = child.start_kill();
         }
         Ok(())
