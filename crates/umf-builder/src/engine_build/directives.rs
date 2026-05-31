@@ -126,6 +126,9 @@ pub(crate) struct BuildCtx<'a> {
     pub context_dir: &'a Path,
     /// Map of completed stage name → in-layout ref (for `ADD --from`).
     pub produced: &'a BTreeMap<String, String>,
+    /// Target CPU architecture (from `--platform`). Folded into the RUN /
+    /// ADD cache keys so a layout shared across arches stays isolated.
+    pub architecture: umf_core::architecture::Architecture,
 }
 
 pub(crate) fn apply_directive(
@@ -201,6 +204,7 @@ fn apply_run(
         layout,
         cache,
         secrets,
+        architecture,
         ..
     } = ctx;
     // Build argv: exec form → as-is; shell form → current_shell + command.
@@ -254,6 +258,7 @@ fn apply_run(
     // env, working dir, user, and the IDs of any referenced secrets.
     let parent = parent_state_hash(state);
     let key = run_cache_key(
+        architecture.oci_arch_string(),
         &parent,
         &argv,
         &env,
@@ -340,6 +345,7 @@ fn apply_add(
         context_dir,
         layout,
         cache,
+        architecture,
         ..
     } = ctx;
     // Reject URL sources for #76; they land in a follow-up.
@@ -395,7 +401,7 @@ fn apply_add(
     // and path, so any change busts the cache.
     let src_digest = add_source_digest(&src_abs)?;
     let parent = parent_state_hash(state);
-    let key = add_cache_key(&parent, &src_digest, &dst);
+    let key = add_cache_key(architecture.oci_arch_string(), &parent, &src_digest, &dst);
     if lookup_cache
         && let Some(entry) = cache.lookup(&key)
         && let Some(reused) = layer_from_cache(layout, &entry)?
@@ -452,6 +458,7 @@ fn apply_add_from_stage(
         layout,
         cache,
         produced,
+        architecture,
         ..
     } = ctx;
     let history_line = format!("ADD --from={from_stage} {src_path_str} {dst}");
@@ -494,6 +501,7 @@ fn apply_add_from_stage(
         // Cross-stage ADD reads files straight out of `rootfs()`, so it
         // needs the merged tree — not the erofs lower stack.
         layer_strategy: LayerStrategy::Merge,
+        architecture,
     };
     let producer_bundle = Bundle::from_image(layout, producer_ref, &bundle_opts)?;
 

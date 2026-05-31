@@ -126,11 +126,15 @@ pub(crate) fn add_source_digest(src: &Path) -> Result<String, EngineBuildError> 
 
 /// Build a cache key for a RUN step.
 ///
-/// Folds in parent diff-id chain + argv + env + cwd + user +
-/// referenced-secret IDs. Secret *content* is never hashed — an
-/// unchanged recipe + a rotated secret value still gets a cache hit.
-/// Changing which secret a RUN references DOES bust the cache.
+/// Folds in the target architecture, the parent diff-id chain, argv, env,
+/// cwd, user, and the referenced-secret IDs. The architecture is hashed
+/// so a layout reused across `--platform` arches can't cross-contaminate
+/// (an `amd64` upper must never be adopted for an `arm64` build of the
+/// same recipe). Secret *content* is never hashed, so an unchanged recipe
+/// with a rotated secret value still gets a cache hit; changing *which*
+/// secret a RUN references does bust the cache.
 pub(crate) fn run_cache_key(
+    arch: &str,
     parent: &str,
     argv: &[String],
     env: &[String],
@@ -140,6 +144,9 @@ pub(crate) fn run_cache_key(
 ) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"RUN\n");
+    hasher.update(b"arch:");
+    hasher.update(arch.as_bytes());
+    hasher.update(b"\n");
     hasher.update(parent.as_bytes());
     hasher.update(b"\n");
     for a in argv {
@@ -167,9 +174,16 @@ pub(crate) fn run_cache_key(
 }
 
 /// Build a cache key for an ADD step.
-pub(crate) fn add_cache_key(parent: &str, src_digest: &str, dst: &str) -> String {
+///
+/// The target architecture is folded in alongside the source-content
+/// digest and destination so a layout shared across `--platform` arches
+/// keeps per-arch ADD layers distinct.
+pub(crate) fn add_cache_key(arch: &str, parent: &str, src_digest: &str, dst: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ADD\n");
+    hasher.update(b"arch:");
+    hasher.update(arch.as_bytes());
+    hasher.update(b"\n");
     hasher.update(parent.as_bytes());
     hasher.update(b"\n");
     hasher.update(src_digest.as_bytes());
@@ -289,6 +303,7 @@ mod tests {
     #[test]
     fn run_cache_key_is_stable_for_equal_inputs() {
         let a = run_cache_key(
+            "amd64",
             "parent-state",
             &["/bin/sh".into(), "-c".into(), "echo hi".into()],
             &["PATH=/usr/bin".into()],
@@ -297,6 +312,7 @@ mod tests {
             &[],
         );
         let b = run_cache_key(
+            "amd64",
             "parent-state",
             &["/bin/sh".into(), "-c".into(), "echo hi".into()],
             &["PATH=/usr/bin".into()],
@@ -310,6 +326,7 @@ mod tests {
     #[test]
     fn run_cache_key_changes_when_argv_changes() {
         let a = run_cache_key(
+            "amd64",
             "parent",
             &["echo".into(), "hi".into()],
             &[],
@@ -318,6 +335,7 @@ mod tests {
             &[],
         );
         let b = run_cache_key(
+            "amd64",
             "parent",
             &["echo".into(), "bye".into()],
             &[],
@@ -329,9 +347,19 @@ mod tests {
     }
 
     #[test]
+    fn run_cache_key_changes_when_architecture_changes() {
+        // Same recipe, same parent, different --platform arch ⇒ distinct keys
+        // so an amd64 layer can't be reused for an arm64 build (and vice versa).
+        let amd64 = run_cache_key("amd64", "parent", &["sh".into()], &[], None, None, &[]);
+        let arm64 = run_cache_key("arm64", "parent", &["sh".into()], &[], None, None, &[]);
+        assert_ne!(amd64, arm64);
+    }
+
+    #[test]
     fn run_cache_key_changes_when_referenced_secrets_change() {
-        let none = run_cache_key("parent", &["sh".into()], &[], None, None, &[]);
+        let none = run_cache_key("amd64", "parent", &["sh".into()], &[], None, None, &[]);
         let one = run_cache_key(
+            "amd64",
             "parent",
             &["sh".into()],
             &[],
@@ -340,6 +368,7 @@ mod tests {
             &["signing-key".into()],
         );
         let two = run_cache_key(
+            "amd64",
             "parent",
             &["sh".into()],
             &[],
@@ -353,8 +382,31 @@ mod tests {
 
     #[test]
     fn run_cache_key_independent_of_secret_id_order() {
-        let a = run_cache_key("p", &[], &[], None, None, &["a".into(), "b".into()]);
-        let b = run_cache_key("p", &[], &[], None, None, &["b".into(), "a".into()]);
+        let a = run_cache_key(
+            "amd64",
+            "p",
+            &[],
+            &[],
+            None,
+            None,
+            &["a".into(), "b".into()],
+        );
+        let b = run_cache_key(
+            "amd64",
+            "p",
+            &[],
+            &[],
+            None,
+            None,
+            &["b".into(), "a".into()],
+        );
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn add_cache_key_changes_when_architecture_changes() {
+        let amd64 = add_cache_key("amd64", "parent", "src-digest", "/dst");
+        let arm64 = add_cache_key("arm64", "parent", "src-digest", "/dst");
+        assert_ne!(amd64, arm64);
     }
 }

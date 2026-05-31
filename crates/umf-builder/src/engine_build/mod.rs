@@ -50,6 +50,7 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use tracing::{debug, info};
+use umf_core::architecture::Architecture;
 use umf_core::ast::{Ast, Directive, FromSource};
 use umf_engine::backends::LibcontainerRuntime;
 use umf_engine::bundle::{Bundle, BundleOptions, LayerStrategy};
@@ -85,6 +86,13 @@ pub use secrets::{SecretInput, SecretSource};
 /// Options the caller can override.
 #[derive(Debug, Clone, Default)]
 pub struct EngineBuildOptions {
+    /// Target CPU architecture for the container build, from the CLI's
+    /// `--platform` flag (Buildx convention). Defaults to the build host's
+    /// architecture (via [`Architecture::default`]). Selects the manifest
+    /// from a multi-arch base image index, is recorded as the emitted
+    /// image's OCI `architecture`, and is folded into the RUN / ADD cache
+    /// keys so a layout reused across arches can't cross-contaminate.
+    pub architecture: Architecture,
     /// libcontainer state-root override. `None` ⇒ a per-build tempdir,
     /// cleaned up automatically. Operators only set this for diagnostics
     /// (peeking at runtime state directly).
@@ -220,6 +228,19 @@ pub enum EngineBuildError {
         code: i32,
         /// Short rendering of the command, for the error message.
         summary: String,
+    },
+
+    /// The `FROM` base resolved to a multi-arch image index that carries
+    /// no manifest for the requested `--platform` architecture. We refuse
+    /// to fall back to an arbitrary arch: a `linux/arm64` build must not
+    /// silently use the amd64 manifest.
+    #[error(
+        "no manifest for platform linux/{arch} in the base image index \
+        (the FROM image does not publish that architecture)"
+    )]
+    NoManifestForPlatform {
+        /// OCI-shorthand arch that was requested (`amd64` / `arm64`).
+        arch: String,
     },
 
     /// The base image's manifest references more layers than its
@@ -387,6 +408,7 @@ pub async fn build(
                 secrets: &secrets,
                 context_dir,
                 produced: &produced,
+                architecture: options.architecture,
             };
             build_one_stage(
                 &ctx,
@@ -458,6 +480,7 @@ async fn build_one_stage(
         host_uid: 0,
         host_gid: 0,
         layer_strategy: LayerStrategy::from_env(),
+        architecture: ctx.architecture,
     };
     let step_total = u32::try_from(stage.directives.len()).unwrap_or(u32::MAX);
 
@@ -469,7 +492,7 @@ async fn build_one_stage(
     // the next identical build is an all-hit fast path. At most one rebuild.
     let mut lookup_cache = true;
     let mut state = loop {
-        let base = resolve_base_image(layout, &canonical_from)?;
+        let base = resolve_base_image(layout, &canonical_from, ctx.architecture)?;
         let mut bundle = Bundle::from_image(layout, &canonical_from, &bundle_opts)?;
         let mut state = BuildState::new(base);
         let mut rebuild_without_cache = false;

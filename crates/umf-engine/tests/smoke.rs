@@ -75,6 +75,7 @@ async fn alpine_echo_lands_in_upper_dir() {
         // This test overlays directly on bundle.rootfs(), so it needs the
         // merged tree (the erofs path leaves rootfs empty).
         layer_strategy: LayerStrategy::Merge,
+        ..BundleOptions::default()
     };
     let mut bundle = Bundle::from_image(&layout, ref_name, &opts).expect("bundle prep");
 

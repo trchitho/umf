@@ -180,7 +180,15 @@ pub(crate) fn run_build(args: BuildArgs<'_>) -> Result<(), CliBuildError> {
     let result = if bootable {
         run_vm_build(&args, &ast, &layout, &layout_dir, &rt)
     } else {
-        run_container_build(&args, &ast, &layout, &layout_dir, &resolved.context, &rt)
+        run_container_build(
+            &args,
+            &ast,
+            &layout,
+            &layout_dir,
+            &resolved.context,
+            preflight_architecture,
+            &rt,
+        )
     };
     match result {
         Ok(()) => {
@@ -251,6 +259,7 @@ fn run_container_build(
     layout: &ImageLayout,
     layout_dir: &Path,
     context_dir: &Path,
+    architecture: Architecture,
     rt: &tokio::runtime::Runtime,
 ) -> Result<(), CliBuildError> {
     let tag = args.tag.ok_or_else(|| {
@@ -285,6 +294,7 @@ fn run_container_build(
     info!(engine = "umf", "container build");
     let engine_options = EngineBuildOptions {
         secrets,
+        architecture,
         ..EngineBuildOptions::default()
     };
 

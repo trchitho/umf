@@ -113,6 +113,11 @@ pub struct BundleOptions {
     /// [`LayerStrategy::Merge`] (today's unpack behaviour). The builder
     /// requests [`LayerStrategy::Erofs`] when the host supports it.
     pub layer_strategy: LayerStrategy,
+    /// Target CPU architecture. When the image is a multi-arch index,
+    /// [`Bundle::from_image`] selects the manifest matching this arch
+    /// (and errors if the index doesn't publish it) rather than assuming
+    /// amd64. Defaults to the build host's architecture.
+    pub architecture: umf_core::architecture::Architecture,
 }
 
 impl Default for BundleOptions {
@@ -127,6 +132,7 @@ impl Default for BundleOptions {
             host_uid: uid,
             host_gid: gid,
             layer_strategy: LayerStrategy::default(),
+            architecture: umf_core::architecture::Architecture::default(),
         }
     }
 }
@@ -195,10 +201,14 @@ impl Bundle {
             .lookup_ref(ref_name)?
             .ok_or_else(|| EngineError::ImageNotInLayout(ref_name.to_string()))?;
 
-        // Resolve image-index → single-image manifest if necessary. We
-        // pick linux/amd64 by default; cross-architecture support
-        // (--platform) is a future option on `BundleOptions`.
+        // Resolve image-index to a single-image manifest if necessary,
+        // selecting the manifest matching `options.architecture`
+        // (`--platform`). `oci_arch_string` yields the OCI shorthand that
+        // `Arch::from(&str)` maps to the matching variant. No match is an
+        // error: falling back to an arbitrary manifest would unpack the
+        // wrong arch.
         use oci_spec::image::{Arch, Os};
+        let want_arch = Arch::from(options.architecture.oci_arch_string());
         let manifest_bytes = layout.read_blob(&entry.digest)?;
         let manifest: OciImageManifest =
             match serde_json::from_slice::<OciManifest>(&manifest_bytes)? {
@@ -210,23 +220,20 @@ impl Bundle {
                         .find(|m| {
                             m.platform.as_ref().is_some_and(|p| {
                                 p.os == Os::Linux
-                                    && p.architecture == Arch::Amd64
+                                    && p.architecture == want_arch
                                     && p.variant.as_deref().is_none_or(|v| v.is_empty())
                             })
                         })
                         .or_else(|| {
-                            // Fallback: any linux/amd64 (including variant), or any linux,
-                            // or any manifest at all — prefer specificity but don't
-                            // refuse to run on a single-platform index.
+                            // Same arch, any variant.
                             index.manifests.iter().find(|m| {
                                 m.platform.as_ref().is_some_and(|p| {
-                                    p.os == Os::Linux && p.architecture == Arch::Amd64
+                                    p.os == Os::Linux && p.architecture == want_arch
                                 })
                             })
                         })
-                        .or_else(|| index.manifests.first())
-                        .ok_or_else(|| {
-                            EngineError::runtime("image index has no manifests", None)
+                        .ok_or_else(|| EngineError::NoManifestForPlatform {
+                            arch: options.architecture.oci_arch_string().to_string(),
                         })?;
                     let child_bytes = layout.read_blob(&chosen.digest)?;
                     serde_json::from_slice(&child_bytes)?

@@ -13,6 +13,19 @@ pub enum EngineError {
     #[error("image `{0}` not in the OCI layout")]
     ImageNotInLayout(String),
 
+    /// The image resolved to a multi-arch index that carries no manifest
+    /// for the requested target architecture. We refuse to fall back to an
+    /// arbitrary arch so a cross-arch (`--platform`) bundle can't silently
+    /// unpack the wrong rootfs.
+    #[error(
+        "no manifest for platform linux/{arch} in the image index \
+        (the image does not publish that architecture)"
+    )]
+    NoManifestForPlatform {
+        /// OCI-shorthand arch that was requested (`amd64` / `arm64`).
+        arch: String,
+    },
+
     /// A [`crate::BuildHook`] returned [`crate::HookAction::Abort`]
     /// from `before_step`; the build was stopped cleanly without
     /// executing the pending directive. Used by `umf debug build`'s

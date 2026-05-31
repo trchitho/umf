@@ -1,0 +1,14 @@
+---
+features:
+  - |
+    ``umf build --platform=linux/<arch>`` now honours the requested
+    architecture on the container path, matching the bootable path. The
+    target arch threads through ``EngineBuildOptions`` (defaulting to the
+    build host) and selects the matching manifest from a multi-arch base
+    image index instead of always using ``amd64``. A base image index that
+    does not publish the requested architecture is now a clear error
+    (``no manifest for platform linux/<arch>``) rather than a silent
+    fallback to the first manifest. The emitted image records the target
+    architecture in its OCI config, and the RUN / ADD step-cache keys fold
+    in the architecture so a layout reused across arches cannot
+    cross-contaminate.
