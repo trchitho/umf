@@ -262,6 +262,15 @@ impl Bundle {
         // always succeeds.
         let want_erofs = options.layer_strategy == LayerStrategy::Erofs
             && !manifest.layers.is_empty()
+            // `mkfs.erofs --gzip` only decodes gzip layers; a zstd layer must
+            // take the merged-unpack path instead (which fingerprints the codec
+            // and zstd-decodes). Gate erofs on every layer being gzip-encodable
+            // so a single zstd layer cleanly opts the whole image out of the
+            // erofs acceleration rather than being mis-decoded as gzip.
+            && manifest
+                .layers
+                .iter()
+                .all(|d| is_erofs_encodable_media_type(&d.media_type))
             && umf_oci::erofs::encoder_available()
             && crate::erofs::mount_available();
 
@@ -314,10 +323,13 @@ impl Bundle {
         image_config: &ImageConfigDoc,
     ) -> Result<(Vec<PathBuf>, MountedErofsLayers), EngineError> {
         // Encode in manifest (oldest → newest) order, validating media
-        // types as we go (erofs --gzip expects a gzipped tar layer).
+        // types as we go (erofs --gzip expects a gzipped tar layer; zstd
+        // layers are filtered out earlier by the `want_erofs` gate, but
+        // re-check here so this path never feeds mkfs.erofs a codec it can't
+        // decode).
         let mut erofs_paths = Vec::with_capacity(manifest.layers.len());
         for (descriptor, diff_id) in manifest.layers.iter().zip(&image_config.rootfs.diff_ids) {
-            if !is_supported_layer_media_type(&descriptor.media_type) {
+            if !is_erofs_encodable_media_type(&descriptor.media_type) {
                 return Err(EngineError::UnsupportedLayerMediaType(
                     descriptor.media_type.clone(),
                 ));
@@ -459,7 +471,30 @@ impl Bundle {
 // ── Layer unpacking with OCI whiteout support ───────────────────────────────
 
 /// OCI image-spec layer media-types we know how to unpack.
+///
+/// Decompression is delegated to [`umf_oci::materialize::apply_layer`], which
+/// fingerprints the codec from the blob's leading magic, so adding a media type
+/// here only requires that `apply_layer` can decode the matching bytes (gzip +
+/// zstd today). The erofs lower path additionally needs the encoder to accept
+/// the codec, but it shares this gate; erofs is an optional acceleration that
+/// falls back to the merged unpack, so an unsupported-for-erofs codec is
+/// handled by that fallback, not a hard gate change.
 fn is_supported_layer_media_type(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        umf_oci::image::IMAGE_LAYER_ZSTD_MEDIA_TYPE
+            | oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE
+            | "application/vnd.docker.image.rootfs.diff.tar.gzip"
+    )
+}
+
+/// Layer media-types the erofs lower path can encode directly.
+///
+/// Narrower than [`is_supported_layer_media_type`]: `mkfs.erofs --tar=f --gzip`
+/// only consumes gzip-compressed tar layers, so zstd layers are excluded here
+/// and routed through the merged-unpack path instead (see the `want_erofs`
+/// gate). The Docker gzip alias is encodable for the same reason gzip is.
+fn is_erofs_encodable_media_type(media_type: &str) -> bool {
     matches!(
         media_type,
         oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE
@@ -957,8 +992,28 @@ mod tests {
         assert!(is_supported_layer_media_type(
             "application/vnd.docker.image.rootfs.diff.tar.gzip"
         ));
+        // zstd layers are consumable: apply_layer fingerprints + decodes them.
+        assert!(is_supported_layer_media_type(
+            umf_oci::image::IMAGE_LAYER_ZSTD_MEDIA_TYPE
+        ));
         assert!(!is_supported_layer_media_type(
             "application/vnd.oci.image.layer.v1.tar"
+        ));
+    }
+
+    #[test]
+    fn erofs_encodable_excludes_zstd() {
+        // The erofs lower path drives `mkfs.erofs --gzip`, so only gzip layers
+        // are directly encodable; zstd is consumable (above) but routes through
+        // the merged-unpack path instead of erofs.
+        assert!(is_erofs_encodable_media_type(
+            oci_client::manifest::IMAGE_LAYER_GZIP_MEDIA_TYPE
+        ));
+        assert!(is_erofs_encodable_media_type(
+            "application/vnd.docker.image.rootfs.diff.tar.gzip"
+        ));
+        assert!(!is_erofs_encodable_media_type(
+            umf_oci::image::IMAGE_LAYER_ZSTD_MEDIA_TYPE
         ));
     }
 
@@ -1167,6 +1222,29 @@ mod tests {
         let dst = TempDir::new().expect("tempdir");
         let blob = synth_layer_with("usr/local/bin/hi", b"echo hi\n");
         unpack_layer_into(&blob, dst.path()).expect("unpack");
+        let contents = fs::read(dst.path().join("usr/local/bin/hi")).expect("read");
+        assert_eq!(contents, b"echo hi\n");
+    }
+
+    /// A zstd-compressed layer (`+zstd`) unpacks through the same path: the
+    /// gate accepts it and `apply_layer` fingerprints + zstd-decodes the blob.
+    #[test]
+    fn unpacks_a_zstd_layer() {
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            let mut header = tar::Header::new_gnu();
+            header.set_path("usr/local/bin/hi").expect("set tar path");
+            header.set_size(8);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder.append(&header, &b"echo hi\n"[..]).expect("append");
+            builder.finish().expect("finish tar");
+        }
+        let blob = zstd::stream::encode_all(tar_bytes.as_slice(), 3).expect("zstd encode");
+
+        let dst = TempDir::new().expect("tempdir");
+        unpack_layer_into(&blob, dst.path()).expect("unpack zstd");
         let contents = fs::read(dst.path().join("usr/local/bin/hi")).expect("read");
         assert_eq!(contents, b"echo hi\n");
     }

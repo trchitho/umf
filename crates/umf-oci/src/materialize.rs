@@ -20,6 +20,7 @@ use flate2::read::GzDecoder;
 use thiserror::Error;
 use tracing::debug;
 
+use crate::format::{self, Format};
 use crate::registry::ImageLayout;
 use crate::registry::error::RegistryError;
 
@@ -74,20 +75,30 @@ pub fn materialize_layers<S: AsRef<str>>(
     Ok(())
 }
 
-/// Apply a single (possibly gzipped) layer tar stream onto `target`, processing
-/// OCI whiteouts. Public for callers that already hold the layer bytes (and for
-/// targeted tests); [`materialize_layers`] is the usual entry point.
+/// Apply a single layer tar stream onto `target`, processing OCI whiteouts.
+///
+/// The stream may be gzip- or zstd-compressed (the two OCI layer codecs,
+/// `+gzip` / `+zstd`) or an uncompressed tar; the codec is fingerprinted from
+/// the leading magic via [`crate::format::detect`] rather than the descriptor's
+/// media type, so a hand-rolled layer is handled the same way. Public for
+/// callers that already hold the layer bytes (and for targeted tests);
+/// [`materialize_layers`] is the usual entry point.
 pub fn apply_layer<R: Read>(source: R, target: &Path) -> io::Result<()> {
-    // Peek two bytes to detect gzip, then chain them back ahead of the rest —
-    // same trick as `staging`, but kept local so this module stays self-contained.
+    // Peek the leading bytes (enough for the longest compression magic we route
+    // on — zstd's 4) and chain them back ahead of the rest, so the codec sniff
+    // never consumes data the decoder needs. Same trick as `staging`, kept local
+    // so this module stays self-contained.
     let mut reader = io::BufReader::new(source);
-    let mut peek = [0u8; 2];
+    let mut peek = [0u8; 4];
     let n = read_full(&mut reader, &mut peek)?;
     let combined = (&peek[..n]).chain(reader);
-    if n == 2 && peek == [0x1f, 0x8b] {
-        apply_tar(GzDecoder::new(combined), target)
-    } else {
-        apply_tar(combined, target)
+    match format::detect(&peek[..n]) {
+        Format::Gzip => apply_tar(GzDecoder::new(combined), target),
+        Format::Zstd => apply_tar(zstd::stream::read::Decoder::new(combined)?, target),
+        // A 4-byte prefix can't reach the `ustar` magic at offset 257, so an
+        // uncompressed tar fingerprints as `Unknown` here — that's fine, it
+        // falls through to the plain-tar branch.
+        _ => apply_tar(combined, target),
     }
 }
 
@@ -310,6 +321,10 @@ mod tests {
         out
     }
 
+    fn zstd(bytes: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(bytes, 3).unwrap()
+    }
+
     #[test]
     fn applies_plain_layer() {
         let dir = tempfile::tempdir().unwrap();
@@ -327,6 +342,62 @@ mod tests {
         let layer = gzip(&tar(&[("hello", Some(b"world"))]));
         apply_layer(layer.as_slice(), dir.path()).expect("apply gzip");
         assert_eq!(fs::read(dir.path().join("hello")).unwrap(), b"world");
+    }
+
+    #[test]
+    fn applies_zstd_layer() {
+        let dir = tempfile::tempdir().unwrap();
+        let layer = zstd(&tar(&[("hello", Some(b"world"))]));
+        apply_layer(layer.as_slice(), dir.path()).expect("apply zstd");
+        assert_eq!(fs::read(dir.path().join("hello")).unwrap(), b"world");
+    }
+
+    #[test]
+    fn zstd_whiteout_removes_lower_layer_file() {
+        // Whiteouts must be honoured the same way through the zstd decode path.
+        let dir = tempfile::tempdir().unwrap();
+        apply_layer(
+            zstd(&tar(&[("a", Some(b"1")), ("b", Some(b"2"))])).as_slice(),
+            dir.path(),
+        )
+        .unwrap();
+        apply_layer(zstd(&tar(&[(".wh.a", Some(b""))])).as_slice(), dir.path()).unwrap();
+        assert!(!dir.path().join("a").exists(), "a should be whited out");
+        assert!(dir.path().join("b").is_file(), "b should remain");
+    }
+
+    /// End-to-end: emit a zstd layer via the producer path
+    /// ([`crate::image::LayerSource::from_directory_with`]) and materialize it
+    /// back, asserting the rootfs is byte-identical to the source tree. This is
+    /// the OCI-2 acceptance round-trip (emit `+zstd` → pull/materialize).
+    #[test]
+    fn emit_zstd_layer_materializes_to_identical_rootfs() {
+        use crate::image::{LayerCompression, LayerSource};
+
+        let src = tempfile::tempdir().unwrap();
+        fs::create_dir_all(src.path().join("bin")).unwrap();
+        fs::write(src.path().join("bin/hello"), b"echo hi\n").unwrap();
+        fs::write(src.path().join("README"), b"hello, umf\n").unwrap();
+
+        let layer = LayerSource::from_directory_with(src.path(), LayerCompression::Zstd)
+            .expect("emit zstd");
+        // Sanity: the emitted blob really is zstd, not gzip.
+        assert_eq!(
+            crate::format::detect(&layer.data),
+            crate::format::Format::Zstd
+        );
+
+        let out = tempfile::tempdir().unwrap();
+        apply_layer(layer.data.as_ref(), out.path()).expect("materialize zstd");
+
+        assert_eq!(
+            fs::read(out.path().join("bin/hello")).unwrap(),
+            b"echo hi\n"
+        );
+        assert_eq!(
+            fs::read(out.path().join("README")).unwrap(),
+            b"hello, umf\n"
+        );
     }
 
     #[test]

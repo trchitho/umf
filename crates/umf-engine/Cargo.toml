@@ -27,6 +27,10 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+# Test-only: synthesize a `+zstd` layer to confirm the consume gate accepts it
+# and the (umf-oci) materialize path decodes it. The engine never compresses;
+# runtime decode is delegated to `umf_oci::materialize::apply_layer`.
+zstd = { workspace = true }
 
 [lints]
 workspace = true

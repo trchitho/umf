@@ -108,6 +108,10 @@ rtnetlink = "0.14"
 futures = "0.3"
 bytes = "1"
 flate2 = "1"
+# zstd layer compression — the `+zstd` OCI image-layer media type (OCI-2).
+# `default-features = false` keeps the bundled libzstd C build off the
+# multithreading + zdict surface we don't use; gzip stays the default codec.
+zstd = { version = "0.13", default-features = false }
 http = "1"
 # Standard-alphabet base64 — decodes the `auth` field of
 # `~/.docker/config.json` in umf-oci's registry-auth resolver.

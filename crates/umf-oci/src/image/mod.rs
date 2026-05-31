@@ -44,7 +44,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use bytes::Bytes;
-use flate2::Compression;
+use flate2::Compression as GzCompression;
 use flate2::write::GzEncoder;
 use oci_client::manifest::{
     IMAGE_CONFIG_MEDIA_TYPE, IMAGE_LAYER_GZIP_MEDIA_TYPE, ImageIndexEntry, OCI_IMAGE_MEDIA_TYPE,
@@ -62,17 +62,62 @@ use self::serde::{
 };
 use self::tar_util::build_tar;
 
+/// OCI image-spec media type for a zstd-compressed tar layer.
+///
+/// `oci-client` 0.16 exports the gzip and plain-tar layer constants but not
+/// the zstd one, so it is spelled out here (image-spec `layer.md`).
+pub const IMAGE_LAYER_ZSTD_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+zstd";
+
+/// Fixed zstd compression level for emitted layers.
+///
+/// Pinned (rather than zstd's `0` = "use the library default") so the encoded
+/// blob bytes stay stable for a given `zstd` crate version: byte
+/// reproducibility is a hard invariant, and a default that shifts between
+/// libzstd releases would silently change the blob digest. Level 3 is zstd's
+/// own default and a good size/speed balance for image layers.
+const ZSTD_LEVEL: i32 = 3;
+
 // ── Public types ────────────────────────────────────────────────────────────
+
+/// Compression codec for an emitted layer blob.
+///
+/// The codec changes only the *blob* (its bytes, digest, and media type); the
+/// layer's `diff_id` is always the sha256 of the **uncompressed** tar and is
+/// therefore identical across codecs for the same directory contents.
+///
+/// [`Self::Gzip`] is the default ([`Default`]) so existing emission paths and
+/// their byte-for-byte reproducibility expectations are unaffected; opt into
+/// [`Self::Zstd`] explicitly via [`LayerSource::from_directory_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LayerCompression {
+    /// gzip (`application/vnd.oci.image.layer.v1.tar+gzip`). The default.
+    #[default]
+    Gzip,
+    /// zstandard (`application/vnd.oci.image.layer.v1.tar+zstd`).
+    Zstd,
+}
+
+impl LayerCompression {
+    /// OCI media type for a layer blob compressed with this codec.
+    #[must_use]
+    pub fn media_type(self) -> &'static str {
+        match self {
+            Self::Gzip => IMAGE_LAYER_GZIP_MEDIA_TYPE,
+            Self::Zstd => IMAGE_LAYER_ZSTD_MEDIA_TYPE,
+        }
+    }
+}
 
 /// One layer of an image being emitted.
 ///
-/// Carries the *compressed* (gzipped) tar bytes that become the blob written
-/// to the layout, plus the **diff_id** — the sha256 of the *uncompressed* tar.
-/// OCI's `rootfs.diff_ids` references diff_ids, not blob digests, so both are
-/// needed and they differ.
+/// Carries the *compressed* tar bytes that become the blob written to the
+/// layout, plus the **diff_id** — the sha256 of the *uncompressed* tar. OCI's
+/// `rootfs.diff_ids` references diff_ids, not blob digests, so both are needed
+/// and they differ. The compression codec ([`LayerCompression`]) is reflected
+/// in [`Self::media_type`] but never in [`Self::diff_id`].
 #[derive(Debug, Clone)]
 pub struct LayerSource {
-    /// Gzipped tar bytes — what gets written into `blobs/sha256/<digest>`.
+    /// Compressed tar bytes — what gets written into `blobs/sha256/<digest>`.
     pub data: Bytes,
     /// Media type for this layer's manifest descriptor.
     pub media_type: String,
@@ -88,21 +133,53 @@ impl LayerSource {
     /// walks the directory in lexicographic order, so two calls with the same
     /// directory contents produce byte-identical layers (and therefore the
     /// same `diff_id` and blob digest).
+    ///
+    /// Equivalent to [`Self::from_directory_with`] with
+    /// [`LayerCompression::Gzip`]; gzip is the default codec.
     pub fn from_directory(root: &Path) -> Result<Self, RegistryError> {
+        Self::from_directory_with(root, LayerCompression::Gzip)
+    }
+
+    /// Tar a directory tree and compress it with `compression` into a layer.
+    ///
+    /// The deterministic tar (see [`Self::from_directory`]) is shared across
+    /// codecs, so the resulting `diff_id` is identical regardless of
+    /// `compression`; only the blob bytes, blob digest, and `media_type`
+    /// differ. Each codec is itself deterministic for a fixed crate version,
+    /// so two calls with the same directory + codec produce byte-identical
+    /// blobs.
+    pub fn from_directory_with(
+        root: &Path,
+        compression: LayerCompression,
+    ) -> Result<Self, RegistryError> {
         let tar_bytes = build_tar(root)?;
         let diff_id = sha256_digest(&tar_bytes);
-
-        let mut gz_buf = Vec::with_capacity(tar_bytes.len() / 2);
-        let mut encoder = GzEncoder::new(&mut gz_buf, Compression::default());
-        encoder.write_all(&tar_bytes)?;
-        encoder.finish()?;
+        let data = compress(&tar_bytes, compression)?;
 
         Ok(Self {
-            data: Bytes::from(gz_buf),
-            media_type: IMAGE_LAYER_GZIP_MEDIA_TYPE.to_string(),
+            data: Bytes::from(data),
+            media_type: compression.media_type().to_string(),
             diff_id,
         })
     }
+}
+
+/// Compress an uncompressed tar with `compression`, returning the blob bytes.
+fn compress(tar_bytes: &[u8], compression: LayerCompression) -> Result<Vec<u8>, RegistryError> {
+    let mut buf = Vec::with_capacity(tar_bytes.len() / 2);
+    match compression {
+        LayerCompression::Gzip => {
+            let mut encoder = GzEncoder::new(&mut buf, GzCompression::default());
+            encoder.write_all(tar_bytes)?;
+            encoder.finish()?;
+        }
+        LayerCompression::Zstd => {
+            let mut encoder = zstd::stream::write::Encoder::new(&mut buf, ZSTD_LEVEL)?;
+            encoder.write_all(tar_bytes)?;
+            encoder.finish()?;
+        }
+    }
+    Ok(buf)
 }
 
 /// User-supplied configuration for an emitted image.
@@ -372,6 +449,89 @@ mod tests {
         assert!(layer.diff_id.starts_with("sha256:"));
         assert!(blob_digest.starts_with("sha256:"));
         assert_eq!(layer.media_type, IMAGE_LAYER_GZIP_MEDIA_TYPE);
+    }
+
+    #[test]
+    fn from_directory_defaults_to_gzip() {
+        // The default codec stays gzip so existing byte-for-byte expectations
+        // hold; `from_directory` must equal `from_directory_with(.., Gzip)`.
+        let src = tempdir().expect("src tempdir");
+        tiny_dir(src.path());
+        let default = LayerSource::from_directory(src.path()).expect("default");
+        let explicit_gzip =
+            LayerSource::from_directory_with(src.path(), LayerCompression::Gzip).expect("gzip");
+        assert_eq!(default.media_type, IMAGE_LAYER_GZIP_MEDIA_TYPE);
+        assert_eq!(default.media_type, explicit_gzip.media_type);
+        assert_eq!(default.diff_id, explicit_gzip.diff_id);
+        assert_eq!(default.data, explicit_gzip.data);
+    }
+
+    #[test]
+    fn zstd_layer_shares_diff_id_with_gzip_but_differs_in_blob() {
+        // The codec changes only the blob bytes + media type; the diff_id is
+        // the uncompressed-tar sha256 and so is identical to the gzip layer's.
+        let src = tempdir().expect("src tempdir");
+        tiny_dir(src.path());
+        let gzip = LayerSource::from_directory_with(src.path(), LayerCompression::Gzip)
+            .expect("gzip layer");
+        let zstd = LayerSource::from_directory_with(src.path(), LayerCompression::Zstd)
+            .expect("zstd layer");
+
+        assert_eq!(zstd.media_type, IMAGE_LAYER_ZSTD_MEDIA_TYPE);
+        assert_eq!(
+            zstd.diff_id, gzip.diff_id,
+            "diff_id is the uncompressed-tar digest; codec-independent",
+        );
+        assert_ne!(zstd.data, gzip.data, "compressed blobs differ by codec");
+        // The blob really is a zstd stream (magic `28 b5 2f fd`).
+        assert_eq!(
+            crate::format::detect(&zstd.data),
+            crate::format::Format::Zstd
+        );
+    }
+
+    #[test]
+    fn zstd_layer_is_byte_reproducible() {
+        // Two zstd layers from the same directory must be byte-identical so the
+        // blob digest (and thus the manifest digest) is reproducible.
+        let src = tempdir().expect("src tempdir");
+        tiny_dir(src.path());
+        let a = LayerSource::from_directory_with(src.path(), LayerCompression::Zstd).expect("a");
+        let b = LayerSource::from_directory_with(src.path(), LayerCompression::Zstd).expect("b");
+        assert_eq!(a.diff_id, b.diff_id);
+        assert_eq!(a.data, b.data, "zstd blob must be deterministic");
+
+        // And the emitted manifest digest is stable across layouts.
+        let cfg = ImageConfig::default();
+        let layout_a_dir = tempdir().expect("layout a");
+        let layout_a = ImageLayout::init(layout_a_dir.path()).expect("init a");
+        let entry_a = emit_image(&layout_a, &[a], &cfg, "example.invalid/z:1").expect("emit a");
+        let layout_b_dir = tempdir().expect("layout b");
+        let layout_b = ImageLayout::init(layout_b_dir.path()).expect("init b");
+        let entry_b = emit_image(&layout_b, &[b], &cfg, "example.invalid/z:1").expect("emit b");
+        assert_eq!(entry_a.digest, entry_b.digest);
+    }
+
+    #[test]
+    fn zstd_layer_descriptor_carries_zstd_media_type() {
+        // The manifest descriptor for a zstd layer must advertise `+zstd`.
+        let src = tempdir().expect("src tempdir");
+        tiny_dir(src.path());
+        let layer = LayerSource::from_directory_with(src.path(), LayerCompression::Zstd)
+            .expect("zstd layer");
+        let layout_dir = tempdir().expect("layout tempdir");
+        let layout = ImageLayout::init(layout_dir.path()).expect("init");
+        let entry = emit_image(
+            &layout,
+            std::slice::from_ref(&layer),
+            &ImageConfig::default(),
+            "example.invalid/zm:1",
+        )
+        .expect("emit");
+        let manifest_bytes = layout.read_blob(&entry.digest).expect("manifest");
+        let manifest: OciImageManifest = serde_json::from_slice(&manifest_bytes).expect("parse");
+        assert_eq!(manifest.layers.len(), 1);
+        assert_eq!(manifest.layers[0].media_type, IMAGE_LAYER_ZSTD_MEDIA_TYPE);
     }
 
     #[test]

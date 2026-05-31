@@ -1,0 +1,19 @@
+---
+features:
+  - |
+    OCI image layers can now be emitted with **zstandard** compression
+    (``application/vnd.oci.image.layer.v1.tar+zstd``) in addition to gzip.
+    ``umf_oci::image::LayerSource::from_directory_with`` takes a
+    ``LayerCompression`` selector; gzip stays the default
+    (``from_directory`` is unchanged), so existing byte-for-byte
+    reproducibility is preserved. The layer ``diff_id`` is still the
+    sha256 of the uncompressed tar, so only the blob digest and media type
+    differ between codecs.
+  - |
+    The materialize / bundle layer-apply path now decodes zstd layers as
+    well as gzip and plain tar. The codec is fingerprinted from the blob's
+    leading magic, so zstd layers produced by UMF or any other tool
+    materialize to a byte-identical rootfs. The container build engine
+    accepts the zstd layer media type; the optional erofs lower-layer
+    acceleration (which drives ``mkfs.erofs --gzip``) cleanly opts out for
+    zstd layers and routes them through the merged unpack instead.

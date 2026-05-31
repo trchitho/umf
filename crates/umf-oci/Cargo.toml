@@ -35,6 +35,7 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true, optional = true }
+zstd = { workspace = true }
 
 [lints]
 workspace = true
