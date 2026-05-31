@@ -1,0 +1,13 @@
+---
+fixes:
+  - |
+    OCI opaque-whiteout application is now independent of intra-layer tar
+    ordering. Previously, a ``.wh..wh..opq`` marker cleared a directory in tar
+    stream order, so a layer that emitted ``d/file`` before the marker in the
+    same tar had its own ``d/file`` deleted, even though OCI opaque semantics
+    hide only lower-layer content. Docker and buildkit emit the marker first so
+    common images were unaffected, but a hand-rolled or non-canonical layer
+    produced a wrong rootfs with no error. The materializer now records each
+    layer's writes and applies opaque clears afterwards, removing only
+    lower-layer entries while preserving same-layer siblings; the
+    ``safe_descend`` traversal containment is unchanged.

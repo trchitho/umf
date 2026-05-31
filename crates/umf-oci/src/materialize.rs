@@ -11,6 +11,7 @@
 //! container engine. The boreal deploy path and `umf compile` both rely on
 //! this staying engine-free.
 
+use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
@@ -97,6 +98,20 @@ fn apply_tar<R: Read>(source: R, target: &Path) -> io::Result<()> {
     archive.set_unpack_xattrs(false);
     archive.set_overwrite(true);
 
+    // Whiteout application must not depend on intra-layer tar ordering. OCI
+    // opaque semantics hide only *lower-layer* content, so a `d/.wh..wh..opq`
+    // marker must clear what earlier layers put in `d` while leaving this
+    // layer's own `d/*` entries intact — regardless of whether the marker
+    // precedes or follows those siblings in the stream (Docker/buildkit emit it
+    // first, but a hand-rolled layer may not). We therefore make a single pass
+    // that unpacks ordinary entries and *records* the whiteouts, then apply the
+    // deletions afterwards, excluding everything this layer wrote. This needs no
+    // buffering of entry data and keeps the `safe_descend` containment intact.
+    let mut opaque_dirs: Vec<PathBuf> = Vec::new();
+    // Absolute paths this layer wrote, so a deferred opaque clear spares
+    // same-layer siblings (only lower-layer contents are removed).
+    let mut written: HashSet<PathBuf> = HashSet::new();
+
     for entry in archive.entries()? {
         let mut entry = entry?;
         let path = entry.path()?.into_owned();
@@ -104,25 +119,36 @@ fn apply_tar<R: Read>(source: R, target: &Path) -> io::Result<()> {
             Whiteout::Opaque(dir) => {
                 // `false`: the dir itself must be real — `clear_dir` reads
                 // through a final symlink, so a symlinked opaque target is
-                // skipped rather than followed out of `target`.
+                // skipped rather than followed out of `target`. Recorded and
+                // applied after the unpack pass: the clear must spare this
+                // layer's own `dir/*` entries no matter the stream order.
                 if let Some(p) = safe_descend(target, &dir, false)? {
-                    clear_dir(&p)?;
+                    opaque_dirs.push(p);
                 }
             }
             Whiteout::Remove(victim) => {
                 // `true`: the victim itself may be a symlink (a whiteout that
                 // replaces a symlink entry) — `remove_path` unlinks it directly
-                // without following it.
+                // without following it. Applied inline: a `.wh.<name>` names one
+                // lower-layer path, so its effect is already order-independent.
                 if let Some(p) = safe_descend(target, &victim, true)? {
                     remove_path(&p)?;
                 }
             }
             Whiteout::None => {
                 // `unpack_in` returns false when it refuses an unsafe path
-                // (absolute / traversal); we let it skip those silently.
-                entry.unpack_in(target)?;
+                // (absolute / traversal); we let it skip those silently. Record
+                // the destination so a later opaque clear keeps it.
+                if entry.unpack_in(target)? {
+                    written.insert(target.join(&path));
+                }
             }
         }
+    }
+
+    // Apply deferred opaque clears, sparing this layer's own writes.
+    for dir in &opaque_dirs {
+        clear_dir(dir, &written)?;
     }
     Ok(())
 }
@@ -194,14 +220,20 @@ fn safe_descend(base: &Path, rel: &Path, allow_final_symlink: bool) -> io::Resul
     Ok(Some(cur))
 }
 
-/// Remove every entry inside `dir` (opaque-directory semantics). No-op when the
-/// directory doesn't exist yet (a lower layer hasn't created it).
-fn clear_dir(dir: &Path) -> io::Result<()> {
+/// Remove every entry inside `dir` (opaque-directory semantics) **except** the
+/// paths in `keep` — those the current layer wrote, which opaque markers must
+/// not touch (only lower-layer contents are hidden). No-op when the directory
+/// doesn't exist yet (a lower layer hasn't created it).
+fn clear_dir(dir: &Path, keep: &HashSet<PathBuf>) -> io::Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
     for entry in fs::read_dir(dir)? {
-        remove_path(&entry?.path())?;
+        let child = entry?.path();
+        if keep.contains(&child) {
+            continue;
+        }
+        remove_path(&child)?;
     }
     Ok(())
 }
@@ -328,6 +360,40 @@ mod tests {
         assert!(!dir.path().join("d/x").exists(), "x cleared by opaque");
         assert!(!dir.path().join("d/y").exists(), "y cleared by opaque");
         assert_eq!(fs::read(dir.path().join("d/z")).unwrap(), b"z");
+    }
+
+    #[test]
+    fn opaque_marker_preserves_same_layer_siblings_written_before_it() {
+        // Regression for #242: the opaque clear must not depend on intra-layer
+        // tar ordering. Here `d/keep` is emitted BEFORE `d/.wh..wh..opq` in the
+        // SAME layer — opaque hides only lower-layer content, so `d/keep` (a
+        // same-layer sibling) must survive while the lower-layer `d/old` is gone.
+        let dir = tempfile::tempdir().unwrap();
+        apply_layer(
+            tar(&[("d/", None), ("d/old", Some(b"old"))]).as_slice(),
+            dir.path(),
+        )
+        .unwrap();
+        // Marker placed AFTER the sibling it must not delete.
+        apply_layer(
+            tar(&[
+                ("d/", None),
+                ("d/keep", Some(b"keep")),
+                ("d/.wh..wh..opq", Some(b"")),
+            ])
+            .as_slice(),
+            dir.path(),
+        )
+        .unwrap();
+        assert!(
+            !dir.path().join("d/old").exists(),
+            "lower-layer d/old must be cleared by the opaque marker"
+        );
+        assert_eq!(
+            fs::read(dir.path().join("d/keep")).unwrap(),
+            b"keep",
+            "same-layer d/keep (written before the marker) must survive"
+        );
     }
 
     #[test]
