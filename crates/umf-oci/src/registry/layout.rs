@@ -315,6 +315,12 @@ impl ImageLayout {
     /// Best-effort I/O: a file that fails to delete is logged and
     /// the rest of the prune continues. Index updates are not made
     /// here — the index is what defines reachability.
+    ///
+    /// If a manifest referenced by the index is on disk but corrupt (its bytes
+    /// don't match its digest), the reachability walk can't enumerate its
+    /// config + layers, so the prune aborts with [`RegistryError::DigestMismatch`]
+    /// rather than risk deleting those still-referenced blobs (issue #243). A
+    /// genuinely-absent referenced manifest is a no-op leaf and does not abort.
     pub fn prune_blobs(&self) -> Result<(usize, u64), RegistryError> {
         use std::collections::HashSet;
 
@@ -397,9 +403,31 @@ impl ImageLayout {
 impl ImageLayout {
     /// Walk a manifest (or index) blob's transitive reachable set —
     /// config + layers + (for index) child manifests. Adds every visited
-    /// digest to `out`, including the starting one. Missing or non-manifest
-    /// blobs are treated as leaves. Shared by [`Self::prune_blobs`] and the
-    /// archive exporter ([`crate::archive`]) so the two GC walks can't drift.
+    /// digest to `out`, including the starting one. Shared by
+    /// [`Self::prune_blobs`] and the archive exporter ([`crate::archive`]) so
+    /// the two GC walks can't drift.
+    ///
+    /// Error handling is deliberately asymmetric to keep `prune_blobs` from
+    /// GC'ing blobs that are still referenced (issue #243). The `digest`
+    /// passed here is reachable *by construction* — it comes from `index.json`
+    /// or a parent manifest — so we must never silently drop its subtree:
+    ///
+    /// - **Genuinely absent** ([`RegistryError::Io`] with
+    ///   [`std::io::ErrorKind::NotFound`]) → leaf. There is no blob on disk, so
+    ///   there are no children to reach and nothing to prune under it.
+    /// - **Present but corrupt** ([`RegistryError::DigestMismatch`]) → the blob
+    ///   is on disk but its bytes don't hash to `digest`, so we can't trust
+    ///   (or even parse) its config/layer references. Returning the error
+    ///   aborts the prune rather than treating the manifest as a leaf — which
+    ///   would mark its still-referenced config + layers unreachable and delete
+    ///   them.
+    /// - **Malformed digest / other I/O** (any other [`RegistryError`]) →
+    ///   propagated for the same reason: a digest we can't resolve is not safe
+    ///   to assume childless.
+    ///
+    /// A blob that reads back *with a matching digest* but fails to parse as an
+    /// OCI manifest is a real leaf (a layer / config / unknown artifact), not
+    /// corruption, and is treated as such.
     pub(crate) fn collect_reachable(
         &self,
         digest: &str,
@@ -410,7 +438,13 @@ impl ImageLayout {
         }
         let bytes = match self.read_blob(digest) {
             Ok(b) => b,
-            Err(_) => return Ok(()), // missing — nothing to walk under it
+            // Genuinely absent: no blob, no children — a safe leaf.
+            Err(RegistryError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            // Corrupt / unresolvable but referenced by the index: do NOT treat
+            // as a leaf (that would prune its config + layers). Abort instead.
+            Err(e) => return Err(e),
         };
         let Ok(parsed) = serde_json::from_slice::<oci_client::manifest::OciManifest>(&bytes) else {
             return Ok(()); // not a manifest — leaf blob (layer / config / unknown)
@@ -912,5 +946,112 @@ mod tests {
         assert_eq!(bytes, b"erofs-orphan".len() as u64);
         assert!(referenced_erofs.exists(), "referenced erofs must survive");
         assert!(!orphan_erofs.exists(), "orphan erofs must be gone");
+    }
+
+    /// Regression for #243: a manifest that is still referenced by `index.json`
+    /// but whose on-disk blob is corrupt (digest no longer matches) must not be
+    /// treated as a leaf. If it were, its config + layers would be deemed
+    /// unreachable and `prune_blobs` would delete them. Instead the prune must
+    /// abort with a digest mismatch and leave every blob untouched.
+    #[test]
+    fn prune_blobs_keeps_subtree_of_referenced_corrupt_manifest() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+
+        // A config + a single layer, both written as real blobs.
+        let cfg = serde_json::json!({
+            "architecture": "amd64", "os": "linux", "config": {},
+            "rootfs": { "type": "layers", "diff_ids": [] }
+        });
+        let cfg_bytes = serde_json::to_vec(&cfg).expect("cfg json");
+        let cfg_digest = layout.write_blob(&cfg_bytes).expect("write cfg");
+        let layer_bytes = b"a layer blob".to_vec();
+        let layer_digest = layout.write_blob(&layer_bytes).expect("write layer");
+
+        // A manifest tying them together.
+        let manifest = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": { "mediaType": "application/vnd.oci.image.config.v1+json",
+                        "digest": cfg_digest, "size": cfg_bytes.len() },
+            "layers": [ { "mediaType": "application/vnd.oci.image.layer.v1.tar",
+                          "digest": layer_digest, "size": layer_bytes.len() } ]
+        });
+        let m_bytes = serde_json::to_vec(&manifest).expect("manifest json");
+        let m_digest = layout.write_blob(&m_bytes).expect("write manifest");
+
+        // The index references the manifest by its (correct) digest.
+        layout
+            .upsert_ref(
+                "example.invalid/corrupt-gc:1",
+                ImageIndexEntry {
+                    media_type: "application/vnd.oci.image.manifest.v1+json".to_string(),
+                    digest: m_digest.clone(),
+                    size: m_bytes.len() as i64,
+                    platform: None,
+                    annotations: None,
+                },
+            )
+            .expect("upsert ref");
+
+        // Corrupt the manifest blob in place: overwrite its bytes so the file
+        // still exists at `blobs/sha256/<hex>` but no longer hashes to its
+        // digest. read_blob() will now return DigestMismatch.
+        let manifest_path = layout.blob_path(&m_digest).expect("manifest path");
+        fs::write(&manifest_path, b"corrupted-not-json").expect("corrupt manifest");
+        assert!(
+            matches!(
+                layout.read_blob(&m_digest),
+                Err(RegistryError::DigestMismatch { .. })
+            ),
+            "precondition: corrupt manifest must read as a digest mismatch"
+        );
+
+        // Prune must refuse to proceed rather than GC the referenced subtree.
+        let err = layout
+            .prune_blobs()
+            .expect_err("prune must abort on a referenced corrupt manifest");
+        assert!(
+            matches!(err, RegistryError::DigestMismatch { .. }),
+            "expected DigestMismatch, got {err:?}"
+        );
+
+        // Crucially, the config + layer blobs are still on disk.
+        assert!(layout.has_blob(&cfg_digest), "config blob must survive");
+        assert!(layout.has_blob(&layer_digest), "layer blob must survive");
+    }
+
+    /// Counterpart to the corrupt-manifest case: a manifest that is referenced
+    /// by the index but genuinely *absent* on disk is a safe leaf. The walk
+    /// treats it as childless and the prune completes (it cannot reach, and so
+    /// will not retain, any config/layers — but it also doesn't have any other
+    /// referenced blob to drop here). This guards the NotFound vs DigestMismatch
+    /// split from regressing back to "swallow every error".
+    #[test]
+    fn prune_blobs_tolerates_referenced_absent_manifest() {
+        let dir = tempdir().expect("tempdir");
+        let layout = ImageLayout::init(dir.path()).expect("init");
+
+        // Reference a manifest digest for which no blob was ever written.
+        let absent = format!("{SHA256_ALGO}:{}", "33".repeat(32));
+        layout
+            .upsert_ref(
+                "example.invalid/absent-gc:1",
+                ImageIndexEntry {
+                    media_type: "application/vnd.oci.image.manifest.v1+json".to_string(),
+                    digest: absent,
+                    size: 0,
+                    platform: None,
+                    annotations: None,
+                },
+            )
+            .expect("upsert ref");
+
+        // No blob on disk → nothing to remove, and no abort.
+        let (removed, bytes) = layout
+            .prune_blobs()
+            .expect("prune must tolerate a genuinely-absent referenced manifest");
+        assert_eq!(removed, 0);
+        assert_eq!(bytes, 0);
     }
 }

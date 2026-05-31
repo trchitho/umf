@@ -1,0 +1,13 @@
+---
+fixes:
+  - |
+    ``umf images --prune`` (and the layout blob GC underneath it) no longer
+    deletes blobs that are still referenced when a manifest in the layout is
+    corrupt. Previously the reachability walk treated any unreadable manifest
+    as a leaf, so a manifest whose on-disk bytes failed their digest check was
+    skipped without recursing, leaving its still-referenced config and layer
+    blobs marked unreachable and eligible for deletion even though
+    ``index.json`` still pointed at it. The walk now distinguishes a genuinely
+    absent blob (a safe leaf) from a present-but-corrupt one: a digest mismatch
+    on a referenced manifest aborts the prune instead of silently pruning its
+    subtree.
