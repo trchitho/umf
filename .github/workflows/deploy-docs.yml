@@ -103,11 +103,16 @@ jobs:
         # the roadmap board carries a per-release health log. Skips silently
         # if PROJECT_PAT isn't set.
         #
+        # Gated behind the ENABLE_PROJECT_SYNC repo variable so this
+        # org-specific board wiring (board id + PAT) stays opt-in and the
+        # public workflow carries no private-infra coupling: forks and
+        # repos without the variable set simply skip the step (#291).
+        #
         # Requires a repo secret PROJECT_PAT — a Personal Access Token (classic
         # with `project` scope, or fine-grained with `Projects: read and write`
         # on the imagilux org) so we can write to the org-scoped Projects v2
         # board (GITHUB_TOKEN can't, by design).
-        if: always()
+        if: always() && vars.ENABLE_PROJECT_SYNC == 'true'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.PROJECT_PAT }}

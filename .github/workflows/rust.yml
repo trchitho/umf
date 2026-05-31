@@ -79,6 +79,11 @@ jobs:
         # Records a "CI - Rust: passed/failed" entry on the GitHub Project so
         # the roadmap board carries a per-run health log.
         #
+        # Gated behind the ENABLE_PROJECT_SYNC repo variable so this
+        # org-specific board wiring (board id + PAT) stays opt-in and the
+        # public workflow carries no private-infra coupling: forks and
+        # repos without the variable set simply skip the step (#291).
+        #
         # Only runs on pushes to main — PR runs are too noisy. Skips silently
         # if PROJECT_PAT isn't set (e.g. on a fork) so missing secrets don't
         # break CI.
@@ -87,7 +92,7 @@ jobs:
         # with `project` scope, or fine-grained with `Projects: read and write`
         # on the imagilux org) so we can write to the org-scoped Projects v2
         # board (GITHUB_TOKEN can't, by design).
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        if: always() && vars.ENABLE_PROJECT_SYNC == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.PROJECT_PAT }}
