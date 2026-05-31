@@ -1,0 +1,10 @@
+---
+fixes:
+  - |
+    The ``ADD`` step cache now folds each source entry's permission bits
+    (``mode & 0o7777``) into its content digest, for both single-file and
+    directory sources. Previously only path, content, and symlink target were
+    hashed, so an ``ADD ./x.sh /x`` followed by ``chmod +x x.sh`` and a rebuild
+    produced a stale cache hit that shipped the non-executable layer. Changing
+    a mode bit now correctly busts the cache, while identical inputs still hash
+    identically so reproducibility is preserved.

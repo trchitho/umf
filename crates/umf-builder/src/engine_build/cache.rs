@@ -8,6 +8,7 @@
 //! container execution and the layer-packaging tarball. The acceptance
 //! criterion for #76 calls this out explicitly.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
@@ -77,12 +78,14 @@ pub(crate) fn add_source_digest(src: &Path) -> Result<String, EngineBuildError> 
     let mut hasher = Sha256::new();
     if src.is_file() {
         let bytes = std::fs::read(src)?;
+        let mode = std::fs::metadata(src)?.permissions().mode() & 0o7777;
         hasher.update(b"file:");
         hasher.update(
             src.file_name()
                 .map_or(b"" as &[u8], |s| s.as_encoded_bytes()),
         );
         hasher.update(b"\n");
+        hasher.update(format!("mode:{mode:o}\n").as_bytes());
         hasher.update(&bytes);
         return Ok(hex::encode(hasher.finalize()));
     }
@@ -103,6 +106,11 @@ pub(crate) fn add_source_digest(src: &Path) -> Result<String, EngineBuildError> 
             .to_path_buf();
         hasher.update(rel.to_string_lossy().as_bytes());
         hasher.update(b"\n");
+        // `symlink_metadata` (lstat) so a symlink's own mode is hashed
+        // rather than the target's, and it yields `std::io::Error` which
+        // folds cleanly into `EngineBuildError` (unlike `walkdir::Error`).
+        let mode = entry.path().symlink_metadata()?.permissions().mode() & 0o7777;
+        hasher.update(format!("mode:{mode:o}\n").as_bytes());
         if entry.file_type().is_file() {
             let bytes = std::fs::read(entry.path())?;
             hasher.update(&bytes);
@@ -211,6 +219,8 @@ pub(crate) fn layer_from_cache(
 #[cfg(test)]
 #[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use super::*;
     use tempfile::TempDir;
 
@@ -223,6 +233,57 @@ mod tests {
         std::fs::write(&f, b"two").unwrap();
         let d2 = add_source_digest(&f).unwrap();
         assert_ne!(d1, d2);
+    }
+
+    /// Build two identical source trees under a fresh temp root and
+    /// return `(tree_a, tree_b)`. Each holds `bin/run.sh` (0644) plus a
+    /// plain `note.txt`. Callers tweak one file's mode to assert the
+    /// digest reacts.
+    fn twin_trees(root: &Path) -> (PathBuf, PathBuf) {
+        let mk = |name: &str| -> PathBuf {
+            let tree = root.join(name);
+            std::fs::create_dir_all(tree.join("bin")).unwrap();
+            let script = tree.join("bin").join("run.sh");
+            std::fs::write(&script, b"#!/bin/sh\necho hi\n").unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::write(tree.join("note.txt"), b"plain\n").unwrap();
+            tree
+        };
+        (mk("a"), mk("b"))
+    }
+
+    #[test]
+    fn add_source_digest_dir_changes_with_file_mode() {
+        let root = TempDir::new().unwrap();
+        let (a, b) = twin_trees(root.path());
+        // Identical inputs ⇒ identical digests.
+        assert_eq!(
+            add_source_digest(&a).unwrap(),
+            add_source_digest(&b).unwrap()
+        );
+        // Flip one file's executable bit in tree `b`.
+        let script_b = b.join("bin").join("run.sh");
+        std::fs::set_permissions(&script_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(
+            add_source_digest(&a).unwrap(),
+            add_source_digest(&b).unwrap(),
+            "0644 vs 0755 on a tree member must change the ADD digest"
+        );
+    }
+
+    #[test]
+    fn add_source_digest_single_file_changes_with_mode() {
+        let dir = TempDir::new().unwrap();
+        let f = dir.path().join("x.sh");
+        std::fs::write(&f, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let non_exec = add_source_digest(&f).unwrap();
+        // Idempotent for unchanged input.
+        assert_eq!(non_exec, add_source_digest(&f).unwrap());
+        // `chmod +x` must bust the cache — the #240 regression case.
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let exec = add_source_digest(&f).unwrap();
+        assert_ne!(non_exec, exec);
     }
 
     #[test]
