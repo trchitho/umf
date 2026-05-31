@@ -93,6 +93,16 @@ jobs:
         with:
           tool: cross
 
+      - name: Install libseccomp (native gnu)
+        # The native gnu jobs compile the workspace directly on the runner, and
+        # umf-engine builds libcontainer with its `libseccomp` feature on (#231),
+        # which links the system libseccomp C library + headers. The aarch64-gnu
+        # job runs on a native ARM runner, so the runner-arch dev package is the
+        # right one in both cases. (The musl `cross` jobs build libseccomp inside
+        # the container instead; see Cross.toml.)
+        if: ${{ !matrix.cross }}
+        run: sudo apt-get update && sudo apt-get install -y libseccomp-dev
+
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
@@ -108,7 +118,20 @@ jobs:
         # cross builds in a container that handles the cross-compile
         # toolchain + musl headers + libc bridge — much cleaner than
         # wrangling musl-gcc and CC env vars by hand.
+        #
+        # Cross.toml's per-target pre-build compiles a static musl libseccomp
+        # into /usr/local inside the container (the image ships no musl build
+        # of it). These env vars tell the build scripts to link that static
+        # archive: `libseccomp-sys` is purely env-driven (LIBSECCOMP_LINK_TYPE
+        # + LIBSECCOMP_LIB_PATH), and the higher-level `libseccomp` crate's
+        # pkg-config probe needs PKG_CONFIG_ALLOW_CROSS for a cross target. They
+        # are listed under Cross.toml `[build.env] passthrough` so cross
+        # forwards them from the runner into the build container.
         if: matrix.cross
+        env:
+          LIBSECCOMP_LINK_TYPE: static
+          LIBSECCOMP_LIB_PATH: /usr/local/lib
+          PKG_CONFIG_ALLOW_CROSS: "1"
         run: cross build --release --locked --target ${{ matrix.target }} --bin umf
 
       - name: Strip binary
