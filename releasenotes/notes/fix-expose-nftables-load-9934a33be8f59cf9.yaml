@@ -1,0 +1,12 @@
+---
+security:
+  - |
+    **EXPOSE's default-deny firewall is now actually loaded by the built
+    image.** ``EXPOSE`` wrote its default-deny ruleset to
+    ``/etc/nftables.d/umf-expose.nft`` and enabled ``nftables.service``, but the
+    stock service loads ``/etc/nftables.conf`` — not the ``/etc/nftables.d/``
+    drop-in directory — so unless the base image happened to already include
+    that directory the rules were never applied and the image booted with an
+    open (base-image-default) firewall. The builder now also emits an
+    ``/etc/nftables.conf`` that flushes the ruleset and includes the drop-in, so
+    the spec's "EXPOSE = default-deny" guarantee holds for the produced image.
