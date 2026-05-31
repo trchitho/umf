@@ -200,6 +200,18 @@ pub enum EngineBuildError {
         context: String,
     },
 
+    /// An ADD source or destination path contains a `..` component that would
+    /// escape its containment root (the build context, a producing stage's
+    /// rootfs, or the consumer's upper-dir). Rejected to prevent arbitrary
+    /// host-file reads into a layer and out-of-tree writes.
+    #[error("ADD {kind} `{path}` escapes its containment root: `..` components are not allowed")]
+    AddPathTraversal {
+        /// Which side of the ADD was offending: `"source"` or `"destination"`.
+        kind: &'static str,
+        /// The offending path exactly as written in the recipe.
+        path: String,
+    },
+
     /// A RUN step exited non-zero. Carries the exit code and a short
     /// excerpt of the failing command for the diagnostic.
     #[error("RUN step `{summary}` exited with status {code}")]

@@ -351,6 +351,15 @@ fn apply_add(
     };
     let dst = add.destination.value.as_str().to_string();
 
+    // Containment (#229): every ADD path is resolved relative to a root — the
+    // build context, a producing stage's rootfs, or the consumer's upper-dir.
+    // A `..` component lets `Path::join` climb out of that root and read host
+    // files into a layer or write outside the image, so reject it on both the
+    // source and destination before any join. This single check guards both
+    // the local and the cross-stage paths below.
+    reject_traversal("source", &src_path_str)?;
+    reject_traversal("destination", &dst)?;
+
     // Cross-stage `ADD --from=<stage>` resolves against the producing stage's
     // rootfs (materialised from its OCI image in the layout); a local source
     // resolves against `context_dir`.
@@ -367,8 +376,11 @@ fn apply_add(
 
     let history_line = format!("ADD {src_path_str} {dst}");
 
-    // Resolve source relative to context_dir.
-    let src_abs = context_dir.join(&src_path_str);
+    // Resolve source relative to context_dir. Strip a leading `/` first:
+    // `Path::join` with an absolute path discards `context_dir`, so an absolute
+    // ADD source would otherwise read straight from the host root (#229). The
+    // cross-stage handler strips the same way; `..` is already rejected above.
+    let src_abs = context_dir.join(src_path_str.trim_start_matches('/'));
     if !src_abs.exists() {
         return Err(EngineBuildError::AddSourceNotFound {
             path: src_path_str.clone(),
@@ -728,6 +740,28 @@ fn apply_timezone(state: &mut BuildState, t: &Timezone) -> Result<(), EngineBuil
 
 // ── ADD helpers ─────────────────────────────────────────────────────────────
 
+/// Reject an ADD source/destination that would escape its containment root.
+///
+/// UMF resolves every ADD path relative to a root (the build context, a
+/// producing stage's rootfs, or the consumer's upper-dir). A `..` component
+/// lets `Path::join` climb out of that root, which would let a recipe read
+/// arbitrary host files into a layer (e.g. `ADD ../../etc/passwd /loot`) or
+/// write outside the image (e.g. `ADD foo /../../etc/cron.d/x`). This is the
+/// builder-side analogue of `umf-oci::materialize`'s `safe_descend` and
+/// `umf-compile`'s `rootfs_subpath` containment guards.
+fn reject_traversal(kind: &'static str, raw: &str) -> Result<(), EngineBuildError> {
+    if Path::new(raw)
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(EngineBuildError::AddPathTraversal {
+            kind,
+            path: raw.to_string(),
+        });
+    }
+    Ok(())
+}
+
 fn compute_add_destination(dst: &str, src: &Path) -> String {
     // Trailing-slash + source-shape rules:
     //  - If `dst` ends with `/`, dst is always a directory; src lands inside.
@@ -799,6 +833,29 @@ mod tests {
             path_within_upper(upper, "etc/foo"),
             std::path::PathBuf::from("/tmp/staging/upper/etc/foo"),
         );
+    }
+
+    #[test]
+    fn reject_traversal_blocks_parent_dir_in_source_and_destination() {
+        // Sources that climb out of the containment root (#229).
+        assert!(reject_traversal("source", "../../etc/passwd").is_err());
+        assert!(reject_traversal("source", "a/../../b").is_err());
+        // A cross-stage source like `ADD --from=s ../../../etc/shadow`.
+        assert!(reject_traversal("source", "../../../etc/shadow").is_err());
+        // Destinations that escape the upper-dir even after the leading-slash
+        // strip in `path_within_upper`.
+        assert!(reject_traversal("destination", "/../../etc/cron.d/x").is_err());
+        assert!(reject_traversal("destination", "opt/../../escape").is_err());
+    }
+
+    #[test]
+    fn reject_traversal_allows_normal_paths() {
+        assert!(reject_traversal("source", "foo/bar.conf").is_ok());
+        assert!(reject_traversal("source", "./nginx.conf").is_ok());
+        assert!(reject_traversal("destination", "/etc/app/app.conf").is_ok());
+        assert!(reject_traversal("destination", "usr/local/bin/app").is_ok());
+        // A bare `..`-free name with internal dots is fine.
+        assert!(reject_traversal("source", "a.b.c/d..e").is_ok());
     }
 
     // ── UMF-native semantics — directives that emit synthesised

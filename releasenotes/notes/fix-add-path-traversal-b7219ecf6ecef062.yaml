@@ -1,0 +1,15 @@
+---
+security:
+  - |
+    **ADD path-traversal containment.** The engine-backed container builder
+    now rejects ``ADD`` source and destination paths that contain a ``..``
+    component, and resolves absolute local sources relative to the build
+    context instead of the host root. Previously a recipe could escape its
+    containment root with ``ADD ../../etc/passwd /loot`` (reading an arbitrary
+    host file into a layer), ``ADD --from=<stage> ../../../etc/shadow /x``
+    (climbing out of the producing stage's rootfs), ``ADD foo /../../etc/cron.d/x``
+    (writing outside the image), or an absolute source such as
+    ``ADD /etc/passwd /x`` (``Path::join`` discarded the build context). This
+    is the builder-side analogue of the ``safe_descend`` / ``rootfs_subpath``
+    containment already enforced in the OCI materialize and disk-projection
+    paths.
