@@ -25,6 +25,16 @@ pub(crate) enum CliInspectError {
         reference: String,
         err: oci_client::ParseError,
     },
+    #[error("invalid --platform: {0}")]
+    BadPlatform(umf_core::architecture::PlatformParseError),
+    #[error(
+        "image index {reference} has no manifest for {arch}; available: {available} (build that arch first, or pass a different --platform)"
+    )]
+    NoManifestForPlatform {
+        reference: String,
+        arch: String,
+        available: String,
+    },
     #[error("registry: {0}")]
     Registry(#[from] RegistryError),
     #[error("I/O: {0}")]
@@ -47,6 +57,10 @@ pub(crate) struct InspectArgs<'a> {
     pub(crate) reference: &'a str,
     pub(crate) format: InspectFormat,
     pub(crate) show_blobs: bool,
+    /// `--platform` (`os/arch`). When the reference resolves to a multi-arch
+    /// image index, selects which child to report; defaults to the host arch.
+    /// Ignored for a single-arch image.
+    pub(crate) platform: Option<&'a str>,
     pub(crate) layout_dir_override: Option<&'a Path>,
     pub(crate) insecure_registry: bool,
     pub(crate) username: Option<&'a str>,
@@ -73,6 +87,15 @@ pub(crate) fn run_inspect(args: InspectArgs<'_>) -> Result<(), CliInspectError> 
             },
         )?;
 
+    // `--platform` selects the child to report when the reference resolves to
+    // a multi-arch index. Default to the host arch (matches the build / run
+    // consume paths). A single-arch image ignores it.
+    let architecture = match args.platform {
+        Some(p) => umf_core::architecture::Architecture::from_platform_str(p)
+            .map_err(CliInspectError::BadPlatform)?,
+        None => umf_core::architecture::Architecture::host(),
+    };
+
     // Pull-on-miss using the same chain `umf run` / `umf build --push` use.
     util::pull_if_missing::<CliInspectError>(
         &layout,
@@ -83,7 +106,7 @@ pub(crate) fn run_inspect(args: InspectArgs<'_>) -> Result<(), CliInspectError> 
         args.insecure_registry,
     )?;
 
-    let report = build_inspect_report(&layout, args.reference)?;
+    let report = build_inspect_report(&layout, args.reference, architecture)?;
     match args.format {
         InspectFormat::Table => render_inspect_table(&report, args.show_blobs),
         InspectFormat::Json => {
@@ -168,41 +191,43 @@ struct HistoryEntry {
 fn build_inspect_report(
     layout: &ImageLayout,
     ref_name: &str,
+    architecture: umf_core::architecture::Architecture,
 ) -> Result<InspectReport, CliInspectError> {
     use oci_client::manifest::OciManifest;
 
-    let profile = umf_builder::introspect::introspect(layout, ref_name)?;
-
-    // Resolve manifest bytes; for image-index entries, pick the linux/amd64
-    // child manifest the same way `umf-engine::bundle::Bundle::from_image`
-    // does. Inspect doesn't unpack layers so this stays cheap.
     let entry = layout
         .lookup_ref(ref_name)?
         .ok_or_else(|| RegistryError::NotFound(ref_name.to_string()))?;
     let top_bytes = layout.read_blob(&entry.digest)?;
     let parsed: OciManifest = serde_json::from_slice(&top_bytes)?;
-    let (manifest_digest, manifest_bytes) = match parsed {
-        OciManifest::Image(_) => (entry.digest.clone(), top_bytes),
-        OciManifest::ImageIndex(index) => {
-            use oci_spec::image::{Arch, Os};
-            let chosen = index
-                .manifests
-                .iter()
-                .find(|m| {
-                    m.platform.as_ref().is_some_and(|p| {
-                        p.os == Os::Linux
-                            && p.architecture == Arch::Amd64
-                            && p.variant.as_deref().is_none_or(str::is_empty)
-                    })
-                })
-                .or_else(|| index.manifests.first())
-                .ok_or_else(|| {
-                    RegistryError::InvalidLayout("image index has no manifests".into())
-                })?;
-            let child = layout.read_blob(&chosen.digest)?;
-            (chosen.digest.clone(), child)
-        }
-    };
+
+    // Resolve to the concrete single-arch manifest + its L0 profile.
+    //
+    // * Single image: introspect it directly (the established path — label or
+    //   manifest-shape inference, unchanged).
+    // * Image index: select the child matching the requested `--platform`
+    //   arch via the shared `umf-oci` selector (the same preference order the
+    //   build / run consume paths use), then derive the profile from that
+    //   child's config. Inspect doesn't unpack layers so this stays cheap.
+    let (profile, manifest_digest, manifest_bytes) =
+        match parsed {
+            OciManifest::Image(_) => {
+                let profile = umf_builder::introspect::introspect(layout, ref_name)?;
+                (profile, entry.digest.clone(), top_bytes)
+            }
+            OciManifest::ImageIndex(index) => {
+                let oci_arch = architecture.oci_arch_string();
+                let chosen = umf_oci::image::select_manifest_for_arch(&index, oci_arch)
+                    .ok_or_else(|| CliInspectError::NoManifestForPlatform {
+                        reference: ref_name.to_string(),
+                        arch: oci_arch.to_string(),
+                        available: available_platforms(&index),
+                    })?;
+                let child_bytes = layout.read_blob(&chosen.digest)?;
+                let profile = profile_from_child(layout, &chosen.digest, &child_bytes)?;
+                (profile, chosen.digest.clone(), child_bytes)
+            }
+        };
     let manifest: oci_client::manifest::OciImageManifest = serde_json::from_slice(&manifest_bytes)?;
     let config_bytes = layout.read_blob(&manifest.config.digest)?;
     let config: InspectImageConfig = serde_json::from_slice(&config_bytes).unwrap_or_default();
@@ -279,6 +304,77 @@ fn nonempty(s: &str) -> Option<String> {
     }
 }
 
+/// Comma-joined `os/arch[/variant]` list of the platforms an index advertises,
+/// for the "no manifest for <arch>" diagnostic.
+fn available_platforms(index: &oci_client::manifest::OciImageIndex) -> String {
+    let mut seen: Vec<String> = index
+        .manifests
+        .iter()
+        .map(|m| match &m.platform {
+            Some(p) => match &p.variant {
+                Some(v) if !v.is_empty() => format!("{}/{}/{}", p.os, p.architecture, v),
+                _ => format!("{}/{}", p.os, p.architecture),
+            },
+            None => "(no platform)".to_string(),
+        })
+        .collect();
+    seen.sort();
+    seen.dedup();
+    if seen.is_empty() {
+        "(none)".to_string()
+    } else {
+        seen.join(", ")
+    }
+}
+
+/// Derive an [`L0Profile`] for the selected child of an image index.
+///
+/// `umf_builder::introspect::introspect` only takes a ref name and rejects an
+/// index outright, so for the index case we reproduce its logic against the
+/// already-selected child manifest + config: read `org.imagilux.umf.type` when
+/// present (provenance [`L0Source::Label`]), else infer container-shape from
+/// the child manifest structure (a container-like config media type plus at
+/// least one layer ⇒ [`L0Kind::Container`], provenance [`L0Source::Inferred`]).
+fn profile_from_child(
+    layout: &ImageLayout,
+    manifest_digest: &str,
+    manifest_bytes: &[u8],
+) -> Result<umf_builder::introspect::L0Profile, CliInspectError> {
+    use oci_client::manifest::{
+        IMAGE_CONFIG_MEDIA_TYPE, IMAGE_DOCKER_CONFIG_MEDIA_TYPE, OciImageManifest,
+    };
+    use umf_core::l0::{L0Kind, L0Source};
+
+    let manifest: OciImageManifest = serde_json::from_slice(manifest_bytes)?;
+    let config_bytes = layout.read_blob(&manifest.config.digest)?;
+    // Reuse the inspect-config shape but read only Labels off it.
+    let doc: InspectImageConfig = serde_json::from_slice(&config_bytes).unwrap_or_default();
+    let labels: std::collections::BTreeMap<String, String> = doc.config.labels;
+
+    let (kind, source) = match labels.get(umf_core::label::TYPE) {
+        Some(value) => (L0Kind::from_label(value), L0Source::Label),
+        None => {
+            let container_like = matches!(
+                manifest.config.media_type.as_str(),
+                IMAGE_CONFIG_MEDIA_TYPE | IMAGE_DOCKER_CONFIG_MEDIA_TYPE,
+            );
+            let kind = if container_like && !manifest.layers.is_empty() {
+                L0Kind::Container
+            } else {
+                L0Kind::Unknown(String::new())
+            };
+            (kind, L0Source::Inferred)
+        }
+    };
+
+    Ok(umf_builder::introspect::L0Profile {
+        kind,
+        source,
+        manifest_digest: manifest_digest.to_string(),
+        labels,
+    })
+}
+
 /// Local mirror of the OCI image-config JSON shape — richer than what
 /// `umf-engine::bundle` reads (we need user / exposed-ports / volumes /
 /// stop-signal / history / labels for the inspect view).
@@ -318,6 +414,11 @@ struct InspectContainerConfig {
     volumes: std::collections::BTreeMap<String, serde_json::Value>,
     #[serde(default, rename = "StopSignal")]
     stop_signal: Option<String>,
+    /// OCI config `Labels`. Read for the index-child path's L0 profile (the
+    /// table/JSON `labels` block otherwise comes from
+    /// `umf_builder::introspect`).
+    #[serde(default, rename = "Labels")]
+    labels: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]

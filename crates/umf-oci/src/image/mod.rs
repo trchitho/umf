@@ -36,8 +36,11 @@
 //!   directory contents produce byte-identical tar (and therefore identical
 //!   diff_ids).
 
+mod index;
 mod serde;
 mod tar_util;
+
+pub use index::{IndexChild, emit_index, platform_for, select_manifest_for_arch};
 
 use std::collections::BTreeMap;
 use std::io::Write as _;

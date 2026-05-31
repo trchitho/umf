@@ -1,0 +1,26 @@
+---
+features:
+  - |
+    New ``umf index`` command composes a multi-arch OCI image index
+    (``application/vnd.oci.image.index.v1+json``) from already-built per-arch
+    images. The flow is one ``umf build --platform=linux/<arch> --tag <ref>``
+    per architecture, then ``umf index --tag <multi-ref> <amd64-ref>
+    <arm64-ref>``: each child's ``platform`` descriptor is read from that
+    child's own OCI config (``architecture`` / ``os``), the children are sorted
+    deterministically so the emitted index is byte-for-byte reproducible, and
+    ``--push`` uploads the index together with every child manifest tree. The
+    index pushes / pulls like any other ref and is a valid ``FROM`` base.
+  - |
+    ``umf inspect`` is now multi-arch aware. A new ``--platform=<os/arch>``
+    flag selects which per-arch child of an image index to report (defaulting
+    to the host architecture, matching the build / run consume paths);
+    inspecting an index previously failed because introspection requires a
+    per-arch selection. Requesting an architecture the index does not carry
+    fails with a clear error that lists the architectures that are available.
+  - |
+    ``umf-oci`` gains an index-authoring API: ``image::emit_index`` writes a
+    reproducible image index into a layout from a set of per-arch child
+    manifests, ``image::platform_for`` builds a minimal linux platform
+    descriptor, and ``image::select_manifest_for_arch`` picks the child
+    manifest matching a target architecture (variant-less match preferred),
+    mirroring the selector the container build path already uses.

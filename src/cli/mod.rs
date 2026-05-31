@@ -16,6 +16,7 @@ mod compile;
 mod debug;
 mod doctor;
 mod images;
+mod index;
 mod inspect;
 mod parse;
 mod process;
@@ -325,6 +326,38 @@ enum Command {
         #[arg(long)]
         password_stdin: bool,
     },
+    /// Compose a multi-arch image index from already-built per-arch images.
+    /// Build each arch first (`umf build --platform=linux/<arch> --tag <ref>`),
+    /// then stitch them: `umf index --tag <multi-ref> <amd64-ref> <arm64-ref>`.
+    /// The result is one `application/vnd.oci.image.index.v1+json` registered
+    /// under `--tag`; each child's `platform` is read from its own OCI config.
+    /// `--push` uploads it (and every child tree) to the registry implied by
+    /// `--tag`. Consume it with `umf inspect --platform=…` (per-arch select)
+    /// or as a `FROM` base.
+    Index {
+        /// Reference the composed index is registered under (e.g.
+        /// `registry.example.com/repo:tag`).
+        #[arg(long)]
+        tag: String,
+        /// Per-arch child image refs, already present in the local layout.
+        /// At least one; typically one per architecture.
+        #[arg(required = true)]
+        children: Vec<String>,
+        /// Push the composed index to the registry implied by `--tag` after
+        /// writing it locally (mirrors `umf build --push`).
+        #[arg(long)]
+        push: bool,
+        /// Allow plain-HTTP push (e.g. for a local `registry:2`).
+        #[arg(long)]
+        insecure_registry: bool,
+        /// Registry username for `--push`. Same resolution chain as
+        /// `umf push` / `umf build --push`.
+        #[arg(long, value_name = "NAME")]
+        username: Option<String>,
+        /// Read the registry password from stdin (use with `--username`).
+        #[arg(long)]
+        password_stdin: bool,
+    },
     /// Save layout content to a file. Default (`--type=oci-archive`): one or
     /// more refs to an OCI Image Layout tarball, round-trip compatible with
     /// `skopeo copy oci-archive:<file>` and `docker save`. With `--type=block`:
@@ -425,6 +458,11 @@ enum Command {
         /// blob info).
         #[arg(long)]
         show_blobs: bool,
+        /// `os/arch` (e.g. `linux/arm64`). When the reference resolves to a
+        /// multi-arch image index, selects which per-arch child to report;
+        /// defaults to the host arch. Ignored for a single-arch image.
+        #[arg(long, value_name = "OS/ARCH")]
+        platform: Option<String>,
         /// Allow plain-HTTP pull (e.g. for a local `registry:2` on
         /// `localhost:<port>`).
         #[arg(long)]
@@ -721,6 +759,22 @@ pub fn run() -> ExitCode {
             password_stdin,
             layout_dir_override,
         )),
+        Command::Index {
+            tag,
+            children,
+            push,
+            insecure_registry,
+            username,
+            password_stdin,
+        } => finish(index::run_index(index::IndexArgs {
+            tag: &tag,
+            children: &children,
+            push,
+            layout_dir_override,
+            insecure_registry,
+            username: username.as_deref(),
+            password_stdin,
+        })),
         Command::Save {
             references,
             output,
@@ -770,6 +824,7 @@ pub fn run() -> ExitCode {
             reference,
             format,
             show_blobs,
+            platform,
             insecure_registry,
             username,
             password_stdin,
@@ -777,6 +832,7 @@ pub fn run() -> ExitCode {
             reference: &reference,
             format,
             show_blobs,
+            platform: platform.as_deref(),
             layout_dir_override,
             insecure_registry,
             username: username.as_deref(),

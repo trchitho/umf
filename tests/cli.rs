@@ -1484,3 +1484,180 @@ fn images_prune_reaps_the_block_cache() {
         .success()
         .stdout(contains("block"));
 }
+
+/// Stage a synthetic single-arch container image whose OCI config records
+/// `architecture = <oci_arch>` and a per-arch entrypoint marker, returning the
+/// ref it was emitted under. Used to compose a multi-arch index without a
+/// network or a real build.
+#[cfg(test)]
+fn stage_arch_image(layout_dir: &std::path::Path, oci_arch: &str) -> String {
+    use umf_core::l0::L0Kind;
+    use umf_oci::image::{ContainerConfig, ImageConfig, emit_image};
+    use umf_oci::registry::ImageLayout;
+
+    let layout = ImageLayout::open(layout_dir).expect("open layout");
+    let ref_name = format!("example.invalid/app:{oci_arch}");
+    let cfg = ImageConfig {
+        architecture: oci_arch.to_string(),
+        os: "linux".to_string(),
+        container: ContainerConfig {
+            entrypoint: Some(vec![format!("/bin/{oci_arch}-marker")]),
+            ..ContainerConfig::default()
+        },
+        umf_type: L0Kind::Container,
+        ..ImageConfig::default()
+    };
+    emit_image(&layout, &[], &cfg, &ref_name).expect("emit per-arch image");
+    ref_name
+}
+
+/// End to end: stage two per-arch images, compose them into one index with
+/// `umf index`, then `umf inspect --platform=…` and confirm each arch selects
+/// its own child (the per-arch entrypoint marker + `architecture` field prove
+/// which manifest was chosen). No network — everything is staged in a temp
+/// layout. Covers the OCI-3 acceptance: build N arches → one index → introspect
+/// selects per-arch.
+#[test]
+fn index_composes_multiarch_and_inspect_selects_per_arch() {
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    ImageLayout::init(layout_dir.path()).expect("init layout");
+
+    let amd_ref = stage_arch_image(layout_dir.path(), "amd64");
+    let arm_ref = stage_arch_image(layout_dir.path(), "arm64");
+    let index_ref = "example.invalid/app:multi";
+
+    // Compose the index from the two per-arch refs.
+    umf()
+        .args(["index", "--tag", index_ref, "--layout-dir"])
+        .arg(layout_dir.path())
+        .args([&amd_ref, &arm_ref])
+        .assert()
+        .success()
+        .stdout(contains("Composed index"))
+        .stdout(contains(index_ref))
+        .stdout(contains("2 arches"));
+
+    // Inspect the index selecting arm64 → arm64 child.
+    let arm_json = inspect_index_json(layout_dir.path(), index_ref, Some("linux/arm64"));
+    assert_eq!(arm_json["image"]["architecture"].as_str(), Some("arm64"));
+    assert_eq!(
+        arm_json["runtime"]["entrypoint"][0].as_str(),
+        Some("/bin/arm64-marker"),
+    );
+
+    // ...and amd64 → amd64 child.
+    let amd_json = inspect_index_json(layout_dir.path(), index_ref, Some("linux/amd64"));
+    assert_eq!(amd_json["image"]["architecture"].as_str(), Some("amd64"));
+    assert_eq!(
+        amd_json["runtime"]["entrypoint"][0].as_str(),
+        Some("/bin/amd64-marker"),
+    );
+
+    // The two selections must resolve to *different* child manifests.
+    assert_ne!(
+        arm_json["manifest"]["digest"].as_str(),
+        amd_json["manifest"]["digest"].as_str(),
+    );
+}
+
+/// Run `umf inspect --format=json` (optionally with `--platform`) against an
+/// index in `layout_dir` and parse the report.
+#[cfg(test)]
+fn inspect_index_json(
+    layout_dir: &std::path::Path,
+    reference: &str,
+    platform: Option<&str>,
+) -> serde_json::Value {
+    let mut cmd = umf();
+    cmd.args(["inspect", "--format=json", "--layout-dir"])
+        .arg(layout_dir)
+        .arg(reference);
+    if let Some(p) = platform {
+        cmd.args(["--platform", p]);
+    }
+    let out = cmd.assert().success().get_output().stdout.clone();
+    serde_json::from_slice(&out).expect("inspect --format=json must be valid JSON")
+}
+
+/// `umf inspect` on an index without `--platform` falls back to the host arch.
+/// On the (x86_64) CI host that selects the amd64 child; the test asserts the
+/// selection is one of the advertised arches rather than erroring on the index.
+#[test]
+fn inspect_index_without_platform_selects_a_child() {
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    ImageLayout::init(layout_dir.path()).expect("init layout");
+    let amd_ref = stage_arch_image(layout_dir.path(), "amd64");
+    let arm_ref = stage_arch_image(layout_dir.path(), "arm64");
+    let index_ref = "example.invalid/app:multi";
+    umf()
+        .args(["index", "--tag", index_ref, "--layout-dir"])
+        .arg(layout_dir.path())
+        .args([&amd_ref, &arm_ref])
+        .assert()
+        .success();
+
+    let json = inspect_index_json(layout_dir.path(), index_ref, None);
+    let arch = json["image"]["architecture"].as_str().expect("arch string");
+    assert!(
+        arch == "amd64" || arch == "arm64",
+        "host-arch fallback should select an advertised child, got {arch}",
+    );
+}
+
+/// `umf inspect --platform` for an arch the index doesn't carry fails with a
+/// clear, listing-the-available-arches error rather than silently picking the
+/// wrong one.
+#[test]
+fn inspect_index_missing_platform_errors_clearly() {
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    ImageLayout::init(layout_dir.path()).expect("init layout");
+    let amd_ref = stage_arch_image(layout_dir.path(), "amd64");
+    let index_ref = "example.invalid/app:amd-only";
+    umf()
+        .args(["index", "--tag", index_ref, "--layout-dir"])
+        .arg(layout_dir.path())
+        .args([&amd_ref])
+        .assert()
+        .success();
+
+    umf()
+        .args(["inspect", "--platform", "linux/arm64", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg(index_ref)
+        .assert()
+        .failure()
+        .stderr(contains("no manifest for arm64"))
+        .stderr(contains("linux/amd64"));
+}
+
+/// `umf index` requires at least one child ref (clap `required = true`).
+#[test]
+fn index_requires_at_least_one_child() {
+    umf()
+        .args(["index", "--tag", "example.invalid/x:multi"])
+        .assert()
+        .failure();
+}
+
+/// `umf index` on a ref absent from the layout fails with a build-it-first hint.
+#[test]
+fn index_errors_on_unknown_child() {
+    use umf_oci::registry::ImageLayout;
+
+    let layout_dir = tempfile::tempdir().expect("layout tempdir");
+    ImageLayout::init(layout_dir.path()).expect("init layout");
+
+    umf()
+        .args(["index", "--tag", "example.invalid/x:multi", "--layout-dir"])
+        .arg(layout_dir.path())
+        .arg("example.invalid/does-not-exist:latest")
+        .assert()
+        .failure()
+        .stderr(contains("child ref not found"));
+}

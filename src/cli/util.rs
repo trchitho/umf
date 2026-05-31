@@ -210,7 +210,12 @@ pub(crate) fn pull_if_missing<E>(
 where
     E: From<CredentialError> + From<umf_oci::registry::RegistryError> + From<std::io::Error>,
 {
-    if umf_builder::introspect::introspect(layout, raw_reference).is_err() {
+    // Presence is "is this ref in the layout's index.json", not "does it
+    // introspect cleanly": a multi-arch image index is present-but-not-
+    // introspectable (introspect requires a per-arch selection), and a
+    // locally-composed index (`umf index`, never pushed) must inspect offline
+    // rather than trigger a doomed network pull.
+    if layout.lookup_ref(raw_reference).map_err(E::from)?.is_none() {
         tracing::info!(reference = %reference, "image not in layout; pulling");
         let credentials = credential_override(username, password_stdin)?;
         let auth =

@@ -90,7 +90,10 @@ oci-client = { version = "0.16", default-features = false, features = ["rustls-t
 # step. Building therefore needs `libseccomp-dev` headers present (CI installs
 # it; see docs/quickstart.md and docs/architecture.md build prerequisites).
 libcontainer = { version = "0.6", default-features = false, features = ["systemd", "v1", "v2", "libseccomp"] }
-oci-spec = { version = "0.9", features = ["runtime"] }
+# `runtime` supplies the runtime-spec bundle types (umf-engine); `image`
+# supplies the image-spec `Arch` / `Os` enums used to populate / select
+# image-index `platform` descriptors (umf-oci, umf-builder, umf-engine).
+oci-spec = { version = "0.9", features = ["runtime", "image"] }
 # Safe wrappers over libc — used by umf-engine to query the current uid/gid
 # for rootless mapping defaults. Avoids an unsafe-extern block.
 nix = { version = "0.29", default-features = false, features = ["user", "mount", "process"] }

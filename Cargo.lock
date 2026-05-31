@@ -3600,6 +3600,7 @@ dependencies = [
  "http",
  "jsonschema",
  "oci-client",
+ "oci-spec",
  "serde",
  "serde_json",
  "sha2",
