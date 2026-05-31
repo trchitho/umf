@@ -1,0 +1,14 @@
+---
+prelude: >
+    UMF 3.0.0-rc.1 is the first release candidate for the 3.0.0 public release.
+    It closes the headline gap that kept the project pre-public: the bootable
+    target is now validated end to end. A CI boot-smoke lane builds a minimal
+    kernel + rootfs image, ``umf compile``s it to a GPT/ESP/UKI disk, and boots
+    it to a userspace marker under QEMU/KVM; a privileged CI lane exercises
+    rootful libcontainer ``RUN`` (overlayfs) and live NAT'd egress (veth + nft).
+    The OCI surface gains image-spec conformance gating and multi-arch image
+    index authoring, and the release ships an install story (``curl | sh`` plus
+    a container image), arch-aware aarch64 boot, and a documentation pass
+    (known-limitations, prerequisites, troubleshooting, and a spec
+    stability-and-versioning section). The reference implementation versions
+    independently from the UMF spec, which stays at 0.5.0.

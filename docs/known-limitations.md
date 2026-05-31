@@ -1,6 +1,6 @@
 # Known limitations
 
-The paths the reference implementation (`umf` **v2.7.0**) does not yet support, and the cases where the [Specification](specification.md) describes something the implementation currently rejects. Each entry is a real, reachable error (not a hypothetical), so you can recognise it and reach for the documented workaround. The DSL is pre-1.0; see [Stability & versioning](specification.md#stability-versioning).
+The paths the reference implementation (`umf` **v3.0.0-rc.1**) does not yet support, and the cases where the [Specification](specification.md) describes something the implementation currently rejects. Each entry is a real, reachable error (not a hypothetical), so you can recognise it and reach for the documented workaround. The DSL is pre-1.0; see [Stability & versioning](specification.md#stability-versioning).
 
 For the failure messages and fixes, see [Troubleshooting](troubleshooting.md). For host setup, [Prerequisites](prerequisites.md).
 

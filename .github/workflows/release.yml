@@ -20,6 +20,7 @@ on:
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-rc.[0-9]+'
   workflow_dispatch:
     inputs:
       tag:
@@ -212,6 +213,9 @@ jobs:
         with:
           tag_name: ${{ steps.tag.outputs.tag_name }}
           name: ${{ steps.tag.outputs.tag_name }}
+          # Mark -rc (and any pre-release) tags as a GitHub prerelease so they
+          # never become the "Latest" release that `install.sh` resolves to.
+          prerelease: ${{ contains(steps.tag.outputs.tag_name, '-rc') }}
           # Auto-generated commit/PR list lands BELOW the body below.
           generate_release_notes: true
           body: |
