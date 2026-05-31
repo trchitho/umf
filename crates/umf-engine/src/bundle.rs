@@ -38,7 +38,7 @@ use oci_client::manifest::{OciImageManifest, OciManifest};
 use oci_spec::runtime::{
     Capability, LinuxBuilder, LinuxCapabilitiesBuilder, LinuxIdMappingBuilder,
     LinuxNamespaceBuilder, LinuxNamespaceType, MountBuilder, ProcessBuilder, RootBuilder, Spec,
-    SpecBuilder, UserBuilder,
+    SpecBuilder, UserBuilder, get_default_maskedpaths, get_default_readonly_paths,
 };
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -620,6 +620,13 @@ fn build_runtime_spec(
     }
     let linux = linux_builder
         .namespaces(namespaces)
+        // Mask + read-only the conventional /proc and /sys paths a sandboxed
+        // process must not read or tamper with (kcore, keys, sysrq-trigger,
+        // firmware, ...). These are the standard runc/crun defaults; the
+        // hand-built spec previously shipped neither, so a RUN step saw an
+        // unmasked /proc and a writable /proc/sysrq-trigger.
+        .masked_paths(get_default_maskedpaths())
+        .readonly_paths(get_default_readonly_paths())
         .build()
         .map_err(spec_build_error)?;
 
@@ -707,11 +714,17 @@ fn standard_mounts() -> Result<Vec<oci_spec::runtime::Mount>, EngineError> {
             "mqueue",
             &["nosuid", "noexec", "nodev"],
         )?,
+        // Fresh sysfs, not an rbind of the host's /sys. An rbind exposes the
+        // host's firmware/DMI/device topology and full cgroup hierarchy to the
+        // (untrusted) RUN step; a fresh sysfs is namespaced to the container.
+        // It is mountable here because we always unshare a new network
+        // namespace (and a user namespace when rootless), so the mounting
+        // namespace owns the netns this sysfs is scoped to.
         mount(
             "/sys",
-            "none",
-            "/sys",
-            &["rbind", "nosuid", "noexec", "nodev", "ro"],
+            "sysfs",
+            "sysfs",
+            &["nosuid", "noexec", "nodev", "ro"],
         )?,
     ];
 
@@ -810,6 +823,38 @@ mod tests {
         assert!(!caps.contains(&Capability::SysAdmin));
         assert!(!caps.contains(&Capability::SysModule));
         assert!(!caps.contains(&Capability::SysTime));
+    }
+
+    #[test]
+    fn runtime_spec_masks_paths_and_uses_fresh_sysfs() {
+        let rootfs = std::path::PathBuf::from("/tmp/umf-spec-test-rootfs");
+        let spec = build_runtime_spec(
+            &rootfs,
+            &ImageConfigDoc::default(),
+            &BundleOptions::default(),
+        )
+        .expect("build runtime spec");
+        let linux = spec.linux().as_ref().expect("linux section present");
+
+        // Standard runc/crun masked + readonly paths must be present (#230).
+        let masked = linux.masked_paths().as_ref().expect("masked_paths set");
+        assert!(masked.iter().any(|p| p == "/proc/kcore"));
+        assert!(masked.iter().any(|p| p == "/sys/firmware"));
+        let ro = linux.readonly_paths().as_ref().expect("readonly_paths set");
+        assert!(ro.iter().any(|p| p == "/proc/sysrq-trigger"));
+
+        // /sys must be a fresh sysfs, never an rbind of the host tree.
+        let mounts = spec.mounts().as_ref().expect("mounts set");
+        let sys = mounts
+            .iter()
+            .find(|m| m.destination().to_str() == Some("/sys"))
+            .expect("/sys mount present");
+        assert_eq!(sys.typ().as_deref(), Some("sysfs"));
+        let has_rbind = sys
+            .options()
+            .as_ref()
+            .is_some_and(|o| o.iter().any(|x| x == "rbind"));
+        assert!(!has_rbind, "/sys must not be an rbind of the host /sys");
     }
 
     /// Build a tiny gzipped tar carrying one regular file at the requested

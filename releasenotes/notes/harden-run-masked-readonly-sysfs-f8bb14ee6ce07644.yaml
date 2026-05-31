@@ -1,0 +1,12 @@
+---
+security:
+  - |
+    **Hardened the RUN sandbox: masked/read-only paths + fresh sysfs.** The
+    container build/run engine hand-builds the OCI runtime spec and previously
+    shipped no ``maskedPaths`` or ``readonlyPaths``, and bind-mounted the
+    host's ``/sys`` tree read-only into the container. A RUN step therefore saw
+    an unmasked ``/proc`` (writable ``/proc/sysrq-trigger``, readable
+    ``/proc/kcore``) and could read the host's firmware/DMI/device topology and
+    full cgroup hierarchy through the rbind of ``/sys``. The spec now carries
+    the standard runc/crun masked + read-only path sets, and ``/sys`` is mounted
+    as a fresh, namespaced ``sysfs`` instead of an rbind of the host tree.
