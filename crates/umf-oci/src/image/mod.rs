@@ -36,10 +36,14 @@
 //!   directory contents produce byte-identical tar (and therefore identical
 //!   diff_ids).
 
+mod artifact;
 mod index;
 mod serde;
 mod tar_util;
 
+pub use artifact::{
+    ArtifactBlob, EMPTY_JSON_MEDIA_TYPE, emit_artifact_manifest, subject_from_entry,
+};
 pub use index::{IndexChild, emit_index, platform_for, select_manifest_for_arch};
 
 use std::collections::BTreeMap;

@@ -1,0 +1,18 @@
+---
+features:
+  - |
+    OCI 1.1 **artifact manifests** can now be emitted (OCI-4a, the producer
+    half of the referrers work). ``umf_oci::image::emit_artifact_manifest``
+    writes an image manifest whose config is the canonical empty-JSON
+    descriptor (``application/vnd.oci.empty.v1+json``), with ``artifactType``
+    set and an optional ``subject`` descriptor pointing at the manifest the
+    artifact refers to — the association the OCI 1.1 referrers API serves.
+    Artifact blobs (SBOM documents, signature envelopes, attestations) are
+    stored verbatim as ``layers`` entries; a content-less artifact emits the
+    spec-mandated single empty-descriptor layer. Emission stays
+    byte-reproducible (sorted annotation maps, no implicit timestamps), the
+    ``artifactType`` and every blob media type are validated against the RFC
+    6838 ``type/subtype`` shape, and the image-spec conformance gate now
+    validates the artifact shape alongside the container and bootable ones.
+    Library-level only for now: the referrers list API and the
+    ``<algo>-<hex>`` fallback tag (4b) are tracked in issue 287.

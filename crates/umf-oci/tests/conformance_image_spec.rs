@@ -32,12 +32,16 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::process::Command;
 
+use bytes::Bytes;
 use jsonschema::{Retrieve, Uri, Validator};
 use oci_client::manifest::{ImageIndexEntry, OCI_IMAGE_INDEX_MEDIA_TYPE, OCI_IMAGE_MEDIA_TYPE};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use umf_core::l0::L0Kind;
-use umf_oci::image::{ContainerConfig, ImageConfig, LayerSource, emit_image};
+use umf_oci::image::{
+    ArtifactBlob, ContainerConfig, ImageConfig, LayerSource, emit_artifact_manifest, emit_image,
+    subject_from_entry,
+};
 use umf_oci::registry::ImageLayout;
 
 // ── Vendored schemas ─────────────────────────────────────────────────────────
@@ -256,6 +260,59 @@ fn authored_multi_arch_index_matches_image_spec() {
         ]
     });
     assert_valid(&index_v, &index, "authored multi-arch index");
+}
+
+#[test]
+fn emitted_artifact_manifest_matches_image_spec() {
+    // OCI-4a: an artifact manifest (empty-JSON config + `artifactType` +
+    // `subject`) is still an image manifest and must satisfy the same schema —
+    // including the OCI 1.1 fields none of the other emitted shapes set.
+    let manifest_v = validator_for(MANIFEST_SCHEMA);
+    let index_v = validator_for(INDEX_SCHEMA);
+
+    let dir = TempDir::new().expect("layout tempdir");
+    let layout = ImageLayout::init(dir.path()).expect("init layout");
+    let subject = emit_container(&layout, "example.invalid/app:1");
+
+    let blob = ArtifactBlob {
+        media_type: "application/spdx+json".to_string(),
+        data: Bytes::from_static(b"{\"spdxVersion\":\"SPDX-2.3\"}"),
+        annotations: None,
+    };
+    let artifact = emit_artifact_manifest(
+        &layout,
+        "application/spdx+json",
+        Some(&subject_from_entry(&subject)),
+        std::slice::from_ref(&blob),
+        None,
+        Some("example.invalid/app-sbom:1"),
+    )
+    .expect("emit artifact");
+
+    let manifest = read_json_blob(&layout, &artifact.digest);
+    assert_valid(&manifest_v, &manifest, "artifact manifest");
+    assert_eq!(
+        manifest.get("artifactType").and_then(Value::as_str),
+        Some("application/spdx+json"),
+        "artifactType is on the wire"
+    );
+    assert_eq!(
+        manifest.pointer("/subject/digest").and_then(Value::as_str),
+        Some(subject.digest.as_str()),
+        "subject points at the referred manifest"
+    );
+    assert_eq!(
+        manifest
+            .pointer("/config/mediaType")
+            .and_then(Value::as_str),
+        Some("application/vnd.oci.empty.v1+json"),
+        "config is the empty descriptor"
+    );
+
+    // The ref'd artifact lands in index.json, which must stay schema-valid.
+    let index_bytes = std::fs::read(dir.path().join("index.json")).expect("read index.json");
+    let index: Value = serde_json::from_slice(&index_bytes).expect("index.json is JSON");
+    assert_valid(&index_v, &index, "index.json with an artifact ref");
 }
 
 #[test]
