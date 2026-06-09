@@ -111,6 +111,7 @@ rtnetlink = "0.14"
 futures = "0.3"
 bytes = "1"
 flate2 = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 # zstd layer compression — the `+zstd` OCI image-layer media type (OCI-2).
 # `default-features = false` keeps the bundled libzstd C build off the
 # multithreading + zdict surface we don't use; gzip stays the default codec.

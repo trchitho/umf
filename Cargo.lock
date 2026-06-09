@@ -3511,6 +3511,7 @@ dependencies = [
  "http",
  "oci-client",
  "oci-spec",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

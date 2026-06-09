@@ -1,0 +1,13 @@
+---
+features:
+  - |
+    ``ADD <url>`` works on container builds (issue 284): the payload is
+    fetched up front (rustls, bounded redirects, 8 GiB ceiling, streamed
+    to disk — never buffered unbounded), sniffed by magic number per the
+    spec's fingerprinting contract, and either extracted (tar / tar.gz,
+    through the traversal-contained staging unpack) or placed as a plain
+    file with docker's trailing-slash naming rule. The URL is re-fetched
+    every build, docker-style, while the layer cache keys on the
+    payload's sha256 — an unchanged remote is a cache hit, a
+    silently-changed one busts. Archives sniffing as xz / bzip2 / zstd /
+    zip are rejected with a clear error rather than silently mis-placed.

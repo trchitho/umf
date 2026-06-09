@@ -207,6 +207,28 @@ pub(crate) fn add_cache_key(
     hex::encode(hasher.finalize())
 }
 
+/// Cache key for `ADD <url>`. Keyed on the *fetched payload's* sha256 —
+/// the URL is re-fetched every build (docker semantics), and the digest
+/// decides whether the layer is reused, so an unchanged remote hits and a
+/// silently-changed one busts.
+pub(crate) fn url_add_cache_key(
+    codec: &str,
+    parent: &str,
+    payload_digest: &str,
+    dst: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"ADD-URL\ncodec:");
+    hasher.update(codec.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(parent.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(payload_digest.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(dst.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Cache key for a bare `ADD <oci-ref>`. Keyed on the resolved image's
 /// manifest digest plus destination (and codec), so a retagged upstream
 /// image busts the cache through the digest rather than the tag.

@@ -263,3 +263,151 @@ async fn add_oci_image_with_traversal_destination_is_rejected() {
         "expected a traversal rejection, got {err:?}",
     );
 }
+
+/// Minimal HTTP/1.1 fixture server: serves `payload` with `status` for
+/// every request until the test process exits. Std-only, no shell.
+fn spawn_http(status: &'static str, payload: Vec<u8>) -> String {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { break };
+            // Drain the request head; the fixtures never need the body.
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                payload.len(),
+            );
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&payload);
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// A one-file tar.gz built in memory.
+fn targz_payload(path_in_tar: &str, contents: &[u8]) -> Vec<u8> {
+    use std::io::Write as _;
+    let mut tar_bytes = Vec::new();
+    {
+        let mut builder = tar::Builder::new(&mut tar_bytes);
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, path_in_tar, contents)
+            .unwrap();
+        builder.finish().unwrap();
+    }
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&tar_bytes).unwrap();
+    gz.finish().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_url_extracts_archives_and_places_files() {
+    use umf_engine::bundle::{Bundle, BundleOptions};
+
+    let archive_url = spawn_http(
+        "200 OK",
+        targz_payload("etc/payload.conf", b"from-archive\n"),
+    );
+    let file_url = spawn_http("200 OK", b"plain payload\n".to_vec());
+
+    let src = format!(
+        "FROM scratch\n\
+         ADD {archive_url}/dist/bundle.tar.gz /\n\
+         ADD {file_url}/notes.txt /docs/\n\
+         ADD {file_url}/anything.bin /exact-name\n"
+    );
+    let ast = parse(&src).expect("parse");
+    let layout_dir = TempDir::new().unwrap();
+    let layout = ImageLayout::init(layout_dir.path()).unwrap();
+    let context = TempDir::new().unwrap();
+    let entry = build_single_stage(
+        &layout,
+        context.path(),
+        &ast,
+        "example.invalid/from-urls:1",
+        &EngineBuildOptions::default(),
+    )
+    .await
+    .expect("ADD <url> build succeeds");
+
+    let manifest: oci_client::manifest::OciImageManifest =
+        serde_json::from_slice(&layout.read_blob(&entry.digest).unwrap()).unwrap();
+    assert_eq!(manifest.layers.len(), 3, "one layer per ADD");
+
+    let built = Bundle::from_image(
+        &layout,
+        "example.invalid/from-urls:1",
+        &BundleOptions::default(),
+    )
+    .expect("bundle the built image");
+    // tar.gz sniffed and extracted: contents at /, no leaf nesting.
+    assert_eq!(
+        std::fs::read(built.rootfs().join("etc/payload.conf")).unwrap(),
+        b"from-archive\n",
+    );
+    // Plain file + trailing-slash dst: the URL leaf names the file.
+    assert_eq!(
+        std::fs::read(built.rootfs().join("docs/notes.txt")).unwrap(),
+        b"plain payload\n",
+    );
+    // Plain file + explicit dst: dst names the file.
+    assert_eq!(
+        std::fs::read(built.rootfs().join("exact-name")).unwrap(),
+        b"plain payload\n",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_url_fetch_failure_is_a_clear_error() {
+    let gone = spawn_http("404 Not Found", b"nope".to_vec());
+    let src = format!("FROM scratch\nADD {gone}/missing.tar.gz /\n");
+    let ast = parse(&src).expect("parse");
+    let layout_dir = TempDir::new().unwrap();
+    let layout = ImageLayout::init(layout_dir.path()).unwrap();
+    let context = TempDir::new().unwrap();
+    let err = build_single_stage(
+        &layout,
+        context.path(),
+        &ast,
+        "example.invalid/x:1",
+        &EngineBuildOptions::default(),
+    )
+    .await
+    .expect_err("a 404 must fail the build");
+    assert!(
+        matches!(err, EngineBuildError::AddUrlFetchFailed { .. }),
+        "expected AddUrlFetchFailed, got {err:?}",
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn add_url_unsupported_archive_is_a_clear_error() {
+    // A zstd frame: sniffable, but not extractable yet.
+    let zstd_magic = vec![0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x00];
+    let url = spawn_http("200 OK", zstd_magic);
+    let src = format!("FROM scratch\nADD {url}/payload.tar.zst /\n");
+    let ast = parse(&src).expect("parse");
+    let layout_dir = TempDir::new().unwrap();
+    let layout = ImageLayout::init(layout_dir.path()).unwrap();
+    let context = TempDir::new().unwrap();
+    let err = build_single_stage(
+        &layout,
+        context.path(),
+        &ast,
+        "example.invalid/x:1",
+        &EngineBuildOptions::default(),
+    )
+    .await
+    .expect_err("an unsupported archive must fail clearly");
+    assert!(
+        matches!(err, EngineBuildError::AddUrlArchiveUnsupported { .. }),
+        "expected AddUrlArchiveUnsupported, got {err:?}",
+    );
+}

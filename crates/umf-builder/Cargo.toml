@@ -16,6 +16,7 @@ umf-engine = { workspace = true }
 umf-vmm = { workspace = true }
 bytes = { workspace = true }
 flate2 = { workspace = true }
+reqwest = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 oci-client = { workspace = true }

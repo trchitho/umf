@@ -55,13 +55,14 @@ UMF is UEFI-only and needs an OVMF/EDK II firmware blob to boot a compiled disk.
 
 `FROM scratch` starts from a genuinely empty filesystem, so the first `RUN` has no shell — or any binary — to execute, and fails at exec the same way docker's does. `ADD` the tooling first (a static busybox, your compiled binary) and a subsequent `RUN` sees it through the overlay; or keep scratch stages to `ADD` + metadata, the static-appliance shape they're made for.
 
-## `ADD <url>` rejected
+## `ADD <url>` fails with "fetched payload is a … archive"
 
 ```
-error: ADD with a URL source is not yet supported — use a local path
+error: ADD <url>: fetched payload is a zstd archive, which is not extracted yet —
+       pre-extract it, or repackage as tar/tar.gz
 ```
 
-`http://` / `https://` sources are not wired yet. Pre-fetch the content with a separate tool into the build context and `ADD` it as a local path. See [Known limitations](known-limitations.md#add-url-remote-blob).
+The payload is sniffed by magic number, never by extension. tar and tar.gz extract natively; xz / bzip2 / zstd / zip do not yet — repackage as tar/tar.gz or pre-extract into the build context. A payload with no recognised archive magic is placed as a plain file at the destination, so a *misnamed* `.tar.gz` that is actually HTML lands as a file rather than failing — check what the URL actually serves. See [Known limitations](known-limitations.md#add-url-archive-coverage).
 
 ## Registry push/pull is anonymous although my credential helper has the login
 

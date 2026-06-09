@@ -10,11 +10,12 @@ A few of these are gaps between the **normative spec** (which describes the inte
 
 ## Build inputs
 
-### `ADD <url>` (remote blob)
+### `ADD <url>` archive coverage
 
-`http://` / `https://` ADD sources are not wired: *ADD with a URL source is not yet supported*. The spec's [ADD](specification.md#add) directive documents URL fetch + archive extraction as the intended behavior; the engine rejects it today.
+`ADD <url>` fetches the payload (size-capped, re-fetched every build with the layer cache keyed on the payload digest) and extracts archives sniffed as **tar** or **tar.gz**; anything unrecognised is placed as a plain file. Payloads sniffing as **xz / bzip2 / zstd / zip** are rejected with *fetched payload is a … archive, which is not extracted yet*.
 
-- **Workaround.** Pre-fetch the resource into the build context with a separate tool and `ADD` it as a local path.
+- **Spec vs. impl.** The [ADD](specification.md#add) directive lists `.tar.xz` and `.zip` among the recognised archives; the engine extracts tar and tar.gz today.
+- **Workaround.** Repackage the resource as tar/tar.gz, or pre-extract it into the build context.
 
 ### Multi-stage on a bootable build
 

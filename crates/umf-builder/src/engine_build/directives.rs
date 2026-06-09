@@ -27,8 +27,9 @@ use umf_oci::registry::layout::sha256_digest;
 use super::EngineBuildError;
 use super::cache::{
     CachedStep, StepCache, add_cache_key, add_source_digest, cross_stage_add_cache_key,
-    layer_from_cache, oci_image_add_cache_key, parent_state_hash, run_cache_key,
+    layer_from_cache, oci_image_add_cache_key, parent_state_hash, run_cache_key, url_add_cache_key,
 };
+use super::fetch::{FetchedUrl, url_leaf};
 use super::secrets::ResolvedSecrets;
 use super::state::{BuildState, InitSystem, UnitAction, UnitOp};
 use super::units::stage_upper_via;
@@ -128,6 +129,9 @@ pub(crate) struct BuildCtx<'a> {
     /// [`super::EngineBuildOptions::compression`]); stamped onto the
     /// [`BuildState`] so packaging and cache keys agree on it.
     pub compression: LayerCompression,
+    /// `ADD <url>` payloads, fetched once in [`super::build`]'s async
+    /// phase and staged in tempfiles, keyed by the recipe's URL string.
+    pub fetched_urls: &'a BTreeMap<String, FetchedUrl>,
     /// Map of completed stage name → in-layout ref (for `ADD --from`).
     pub produced: &'a BTreeMap<String, String>,
     /// Target CPU architecture (from `--platform`). Folded into the RUN /
@@ -353,10 +357,17 @@ fn apply_add(
         architecture,
         ..
     } = ctx;
-    // Reject URL sources for #76; they land in a follow-up.
     let src_path_str = match &add.source {
         AddSource::Path(spanned) => spanned.value.as_str().to_string(),
-        AddSource::Url(_) => return Err(EngineBuildError::AddUrlNotSupported),
+        AddSource::Url(spanned) => {
+            return apply_add_url(
+                ctx,
+                state,
+                spanned.value.as_str(),
+                add.destination.value.as_str(),
+                lookup_cache,
+            );
+        }
         AddSource::Oci(spanned) => {
             return apply_add_oci_image(
                 ctx,
@@ -550,6 +561,110 @@ fn apply_add_from_stage(
         crate::fsutil::copy_dir_recursive(&src_abs, &dst_in_upper)?;
     } else {
         std::fs::copy(&src_abs, &dst_in_upper)?;
+    }
+
+    package_and_cache_upper(state, cache, &key, upper_holder, upper_root, history_line)
+}
+
+/// Handle `ADD <url> <dst>`: consume the payload fetched up front by
+/// [`super::build`]'s async phase, sniff it by magic number (the spec's
+/// fingerprinting contract — extensions are never trusted), and either
+/// extract it or place it as a file:
+///
+/// - **tar / tar.gz** — extracted so the *contents* land at `dst` (always
+///   a directory), via [`BuildStaging`]'s traversal-contained unpack.
+/// - **xz / bzip2 / zstd / zip-like** — a clear "not extracted yet" error
+///   rather than a silent file placement of something the recipe author
+///   expected to be unpacked.
+/// - **anything else** — a plain file at `dst`, with docker's
+///   trailing-slash rule (the URL's leaf name lands inside a `dst/`).
+///
+/// The layer cache keys on the payload's sha256 — computed during the
+/// fetch — so an unchanged remote is a cache hit even though it is
+/// re-downloaded every build (docker semantics), and a silently-changed
+/// remote busts the cache.
+fn apply_add_url(
+    ctx: &BuildCtx,
+    state: &mut BuildState,
+    url: &str,
+    dst: &str,
+    lookup_cache: bool,
+) -> Result<(), EngineBuildError> {
+    let &BuildCtx {
+        layout,
+        cache,
+        fetched_urls,
+        ..
+    } = ctx;
+    let history_line = format!("ADD {url} {dst}");
+    reject_traversal("destination", dst)?;
+
+    let fetched = fetched_urls.get(url).ok_or_else(|| {
+        // Unreachable by construction — build() fetches every URL source
+        // before walking directives — but a clear error beats a panic.
+        EngineBuildError::AddUrlFetchFailed {
+            url: url.to_string(),
+            detail: "payload was not staged by the fetch phase".to_string(),
+        }
+    })?;
+
+    let parent = parent_state_hash(state);
+    let key = url_add_cache_key(
+        state.compression.media_type(),
+        &parent,
+        &fetched.digest,
+        dst,
+    );
+    if lookup_cache
+        && let Some(cached) = cache.lookup(&key)
+        && let Some(reused) = layer_from_cache(layout, &cached)?
+    {
+        info!("engine build: ADD <url> cache hit (skipping unpack)");
+        state.adopt_cached_layer(reused, cached.history_line);
+        return Ok(());
+    }
+
+    // Sniff the payload by magic number, never by extension.
+    let payload = std::fs::read(fetched.file.path())?;
+    let format = umf_oci::format::detect(&payload);
+
+    let upper_holder = TempDir::new()?;
+    let upper_root = upper_holder.path().join("upper");
+    std::fs::create_dir_all(&upper_root)?;
+
+    use umf_oci::format::Format;
+    match format {
+        Format::Tar | Format::Gzip => {
+            // Extract through the staging machinery: it decodes gzip or
+            // plain tar and contains path traversal, the same guarantees
+            // the bootable userland unpack already relies on.
+            let mut staging = umf_oci::staging::BuildStaging::new()?;
+            staging.unpack_tar_bytes(&payload)?;
+            let dst_dir = path_within_upper(&upper_root, dst);
+            std::fs::create_dir_all(&dst_dir)?;
+            crate::fsutil::copy_dir_recursive(staging.path(), &dst_dir)?;
+        }
+        Format::Zstd | Format::Xz | Format::Bzip2 | Format::Squashfs => {
+            return Err(EngineBuildError::AddUrlArchiveUnsupported {
+                url: url.to_string(),
+                format: format.as_str().to_string(),
+            });
+        }
+        Format::Unknown => {
+            // A plain file. Trailing-slash rule: `/dst/` takes the URL's
+            // leaf name; otherwise `dst` names the file itself.
+            let dst_inside = if dst.ends_with('/') {
+                format!("{dst}{}", url_leaf(url))
+            } else {
+                dst.to_string()
+            };
+            reject_traversal("destination", &dst_inside)?;
+            let dst_in_upper = path_within_upper(&upper_root, &dst_inside);
+            if let Some(parent) = dst_in_upper.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&dst_in_upper, &payload)?;
+        }
     }
 
     package_and_cache_upper(state, cache, &key, upper_holder, upper_root, history_line)

@@ -65,6 +65,7 @@ use tempfile::TempDir;
 mod base_image;
 mod cache;
 mod directives;
+mod fetch;
 mod secrets;
 mod state;
 mod units;
@@ -122,15 +123,33 @@ pub enum EngineBuildError {
     #[error("`build_single_stage` got a multi-stage AST — call `build` for multi-stage recipes")]
     MultiStageNotSupported,
 
-    /// `ADD <oci-ref>` (an external OCI image as a source) on the container
-    /// target. Supported only for the bootable target so far, where it supplies
-    /// the base userland; on a container build use a `FROM <image>` base or a
-    /// `ADD <url>` source — not yet supported by the engine.
-    ///
-    /// (Git-URL ADD lands in a follow-up; for now use a local path or
-    /// pre-fetch the content with a separate tool.)
-    #[error("ADD with a URL source is not yet supported — use a local path")]
-    AddUrlNotSupported,
+    /// Fetching an `ADD <url>` source failed (connection, HTTP status,
+    /// or the payload exceeded its size ceiling).
+    #[error("ADD {url}: fetch failed — {detail}")]
+    AddUrlFetchFailed {
+        /// The URL the directive asked for.
+        url: String,
+        /// Human-readable failure detail (never response content).
+        detail: String,
+    },
+
+    /// An `ADD <url>` payload sniffed as an archive format the engine
+    /// cannot extract yet (xz / bzip2 / zstd / zip). tar and tar.gz
+    /// extract natively; anything unrecognised is placed as a plain file.
+    #[error(
+        "ADD {url}: fetched payload is a {format} archive, which is not extracted yet — \
+        pre-extract it, or repackage as tar/tar.gz"
+    )]
+    AddUrlArchiveUnsupported {
+        /// The URL the directive asked for.
+        url: String,
+        /// The sniffed format name.
+        format: String,
+    },
+
+    /// Tar staging of a fetched `ADD <url>` archive failed.
+    #[error(transparent)]
+    Staging(#[from] umf_oci::staging::StagingError),
 
     /// `ADD --from=<name>` references a stage name that hasn't been
     /// declared anywhere in the AST.
@@ -377,6 +396,24 @@ pub async fn build(
     // next stage's `ADD --from` can read its rootfs back. The last
     // stage emits under the user-supplied `final_ref`.
     let cache = StepCache::for_layout(layout);
+
+    // Fetch every `ADD <url>` payload once, up front, while we're async —
+    // the directive walk is synchronous and reads the staged tempfiles
+    // from this map. Re-fetched every build (docker semantics); the layer
+    // cache keys on the payload digest, so unchanged content still hits.
+    let mut fetched_urls: BTreeMap<String, fetch::FetchedUrl> = BTreeMap::new();
+    for stage in &ast.stages {
+        for directive in &stage.directives {
+            if let Directive::Add(add) = directive
+                && let umf_core::ast::AddSource::Url(spanned) = &add.source
+                && !fetched_urls.contains_key(spanned.value.as_str())
+            {
+                let url = spanned.value.as_str();
+                fetched_urls.insert(url.to_string(), fetch::fetch_url(url).await?);
+            }
+        }
+    }
+
     let mut produced: BTreeMap<String, String> = BTreeMap::new();
     let mut last_entry: Option<ImageIndexEntry> = None;
 
@@ -399,6 +436,7 @@ pub async fn build(
                 produced: &produced,
                 architecture: options.architecture,
                 compression: options.compression,
+                fetched_urls: &fetched_urls,
             };
             build_one_stage(
                 &ctx,
