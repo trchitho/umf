@@ -27,7 +27,7 @@ use umf_oci::registry::layout::sha256_digest;
 use super::EngineBuildError;
 use super::cache::{
     CachedStep, StepCache, add_cache_key, add_source_digest, cross_stage_add_cache_key,
-    layer_from_cache, parent_state_hash, run_cache_key,
+    layer_from_cache, oci_image_add_cache_key, parent_state_hash, run_cache_key,
 };
 use super::secrets::ResolvedSecrets;
 use super::state::{BuildState, InitSystem, UnitAction, UnitOp};
@@ -358,9 +358,13 @@ fn apply_add(
         AddSource::Path(spanned) => spanned.value.as_str().to_string(),
         AddSource::Url(_) => return Err(EngineBuildError::AddUrlNotSupported),
         AddSource::Oci(spanned) => {
-            return Err(EngineBuildError::AddOciSourceUnsupported {
-                image: spanned.value.as_str().to_string(),
-            });
+            return apply_add_oci_image(
+                ctx,
+                state,
+                spanned.value.as_str(),
+                add.destination.value.as_str(),
+                lookup_cache,
+            );
         }
     };
     let dst = add.destination.value.as_str().to_string();
@@ -547,6 +551,79 @@ fn apply_add_from_stage(
     } else {
         std::fs::copy(&src_abs, &dst_in_upper)?;
     }
+
+    package_and_cache_upper(state, cache, &key, upper_holder, upper_root, history_line)
+}
+
+/// Handle a bare `ADD <oci-ref> <dst>` on the container target: lay the
+/// external image's merged rootfs **contents** at `dst`, packaged as one
+/// layer — the same base-userland semantics the bootable target gives the
+/// directive, so a recipe means one thing regardless of shape.
+///
+/// `dst` is always treated as a directory: `ADD imagilux/rootfs:7 /` lays
+/// a userland on the root tree; it never nests the source under a leaf
+/// directory the way a local directory ADD would. The image itself was
+/// pulled into the layout by the stage pre-pass (the directive walk is
+/// synchronous); resolution here re-canonicalizes the reference the same
+/// way, so the lookup key agrees. Platform selection and whiteout
+/// application come from [`Bundle::from_image`]'s merged unpack.
+fn apply_add_oci_image(
+    ctx: &BuildCtx,
+    state: &mut BuildState,
+    image_ref: &str,
+    dst: &str,
+    lookup_cache: bool,
+) -> Result<(), EngineBuildError> {
+    let &BuildCtx {
+        layout,
+        cache,
+        architecture,
+        ..
+    } = ctx;
+    let history_line = format!("ADD {image_ref} {dst}");
+    reject_traversal("destination", dst)?;
+
+    let reference: oci_client::Reference =
+        image_ref.parse().map_err(|e: oci_client::ParseError| {
+            EngineBuildError::InvalidReference(image_ref.to_string(), e.to_string())
+        })?;
+    let canonical = reference.whole();
+    let entry = layout.lookup_ref(&canonical)?.ok_or_else(|| {
+        EngineBuildError::Registry(umf_oci::registry::RegistryError::NotFound(
+            canonical.clone(),
+        ))
+    })?;
+
+    // Cache lookup, keyed on the resolved manifest digest — a retagged
+    // upstream busts the cache through the digest, not the tag.
+    let parent = parent_state_hash(state);
+    let key = oci_image_add_cache_key(state.compression.media_type(), &parent, &entry.digest, dst);
+    if lookup_cache
+        && let Some(cached) = cache.lookup(&key)
+        && let Some(reused) = layer_from_cache(layout, &cached)?
+    {
+        info!("engine build: ADD <oci-ref> cache hit (skipping unpack)");
+        state.adopt_cached_layer(reused, cached.history_line);
+        return Ok(());
+    }
+
+    // Materialise the image's merged rootfs (whiteouts applied, platform
+    // selected) and copy its contents at `dst` inside a fresh upper-dir.
+    let bundle_opts = BundleOptions {
+        hostname: "umf-build-add".to_string(),
+        rootless: false,
+        host_uid: 0,
+        host_gid: 0,
+        layer_strategy: LayerStrategy::Merge,
+        architecture,
+    };
+    let source_bundle = Bundle::from_image(layout, &canonical, &bundle_opts)?;
+
+    let upper_holder = TempDir::new()?;
+    let upper_root = upper_holder.path().join("upper");
+    std::fs::create_dir_all(&upper_root)?;
+    let dst_dir = path_within_upper(&upper_root, dst);
+    crate::fsutil::copy_dir_recursive(source_bundle.rootfs(), &dst_dir)?;
 
     package_and_cache_upper(state, cache, &key, upper_holder, upper_root, history_line)
 }

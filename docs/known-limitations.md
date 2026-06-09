@@ -10,12 +10,6 @@ A few of these are gaps between the **normative spec** (which describes the inte
 
 ## Build inputs
 
-### `ADD <oci-ref>` on a container build
-
-A bare `ADD <oci-ref> /` (an external OCI image as a source) lays down a base userland only in a **bootable** build. On a container build it errors with *ADD … (an OCI image source) is not yet supported on the container target*.
-
-- **Workaround.** Use `FROM <image>` for the base, or `ADD --from=<stage> <src> <dst>` to copy from an earlier build stage.
-
 ### `ADD <url>` (remote blob)
 
 `http://` / `https://` ADD sources are not wired: *ADD with a URL source is not yet supported*. The spec's [ADD](specification.md#add) directive documents URL fetch + archive extraction as the intended behavior; the engine rejects it today.

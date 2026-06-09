@@ -1,0 +1,14 @@
+---
+features:
+  - |
+    A bare ``ADD <oci-ref> <dst>`` now works on **container** builds
+    (issue 284), with the same base-userland semantics the bootable
+    target gives the directive: the external image's merged rootfs
+    *contents* are laid at ``dst`` (always treated as a directory —
+    ``ADD imagilux/rootfs:7 /`` lays a userland on the root tree),
+    packaged as one layer. Resolution runs through the usual
+    ``registry → cache`` chain; platform selection and whiteout
+    application come from the merged unpack. The step cache keys on the
+    resolved manifest digest, so a retagged upstream busts the cache
+    through the digest rather than the tag. Combined with ``FROM
+    scratch``, distro-less image composition is now a pure-recipe affair.

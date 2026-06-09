@@ -163,3 +163,103 @@ async fn from_scratch_builds_an_image_from_nothing() {
         Some(1),
     );
 }
+
+#[tokio::test]
+async fn add_oci_image_lays_rootfs_contents_at_destination() {
+    use umf_engine::bundle::{Bundle, BundleOptions};
+    use umf_oci::image::{ImageConfig, LayerSource, emit_image};
+
+    // Seed the layout with a tiny "userland" image under its canonical
+    // ref, so the stage pre-pull short-circuits to the cache — the whole
+    // test runs network-free and unprivileged.
+    let layout_dir = TempDir::new().unwrap();
+    let layout = ImageLayout::init(layout_dir.path()).unwrap();
+    let base_src = TempDir::new().unwrap();
+    std::fs::create_dir_all(base_src.path().join("etc")).unwrap();
+    std::fs::create_dir_all(base_src.path().join("usr/bin")).unwrap();
+    std::fs::write(base_src.path().join("etc/os-release"), b"NAME=tiny\n").unwrap();
+    std::fs::write(base_src.path().join("usr/bin/tool"), b"#!/bin/sh\n").unwrap();
+    let layer = LayerSource::from_directory(base_src.path()).unwrap();
+    emit_image(
+        &layout,
+        std::slice::from_ref(&layer),
+        &ImageConfig::default(),
+        "example.invalid/userland:1",
+    )
+    .expect("emit seed image");
+
+    // `ADD <oci-ref> /` lays the image's rootfs *contents* on the root
+    // tree; `ADD <oci-ref> /opt/base` nests them under the directory.
+    let src = "FROM scratch\n\
+               ADD example.invalid/userland:1 /\n\
+               ADD example.invalid/userland:1 /opt/base\n\
+               LABEL org.example.k=v\n";
+    let ast = parse(src).expect("parse");
+    let context = TempDir::new().unwrap();
+    let entry = build_single_stage(
+        &layout,
+        context.path(),
+        &ast,
+        "example.invalid/composed:1",
+        &EngineBuildOptions::default(),
+    )
+    .await
+    .expect("ADD <oci-ref> container build succeeds");
+
+    // Two ADD layers on a scratch base.
+    let manifest: oci_client::manifest::OciImageManifest =
+        serde_json::from_slice(&layout.read_blob(&entry.digest).unwrap()).unwrap();
+    assert_eq!(manifest.layers.len(), 2, "one layer per ADD");
+
+    // Materialise the built image and assert both placements: contents at
+    // `/` (not nested under a `rootfs/` leaf) and contents under the
+    // explicit directory.
+    let built = Bundle::from_image(
+        &layout,
+        "example.invalid/composed:1",
+        &BundleOptions::default(),
+    )
+    .expect("bundle the built image");
+    assert!(built.rootfs().join("etc/os-release").is_file());
+    assert!(built.rootfs().join("usr/bin/tool").is_file());
+    assert!(
+        !built.rootfs().join("rootfs").exists(),
+        "no rootfs/ nesting"
+    );
+    assert!(built.rootfs().join("opt/base/etc/os-release").is_file());
+    assert_eq!(
+        std::fs::read(built.rootfs().join("etc/os-release")).unwrap(),
+        b"NAME=tiny\n",
+    );
+}
+
+#[tokio::test]
+async fn add_oci_image_with_traversal_destination_is_rejected() {
+    let layout_dir = TempDir::new().unwrap();
+    let layout = ImageLayout::init(layout_dir.path()).unwrap();
+    // Seed so the pre-pull succeeds and the directive handler is reached.
+    umf_oci::image::emit_image(
+        &layout,
+        &[],
+        &umf_oci::image::ImageConfig::default(),
+        "example.invalid/userland:1",
+    )
+    .expect("emit seed image");
+
+    let src = "FROM scratch\nADD example.invalid/userland:1 /opt/../../escape\n";
+    let ast = parse(src).expect("parse");
+    let context = TempDir::new().unwrap();
+    let err = build_single_stage(
+        &layout,
+        context.path(),
+        &ast,
+        "example.invalid/x:1",
+        &EngineBuildOptions::default(),
+    )
+    .await
+    .expect_err("traversal destination must be rejected");
+    assert!(
+        format!("{err}").contains("destination"),
+        "expected a traversal rejection, got {err:?}",
+    );
+}

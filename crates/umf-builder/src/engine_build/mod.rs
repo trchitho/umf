@@ -125,16 +125,6 @@ pub enum EngineBuildError {
     /// `ADD <oci-ref>` (an external OCI image as a source) on the container
     /// target. Supported only for the bootable target so far, where it supplies
     /// the base userland; on a container build use a `FROM <image>` base or a
-    /// `--from=<stage>` cross-stage copy instead.
-    #[error(
-        "ADD {image} (an OCI image source) is not yet supported on the container target — \
-        use a base image or `--from=<stage>`"
-    )]
-    AddOciSourceUnsupported {
-        /// The image reference the directive asked for.
-        image: String,
-    },
-
     /// `ADD <url>` source — not yet supported by the engine.
     ///
     /// (Git-URL ADD lands in a follow-up; for now use a local path or
@@ -480,6 +470,19 @@ async fn build_one_stage(
     } else {
         pull_into_layout(layout, &from_ref_str).await?
     };
+
+    // Pre-pull every external `ADD <oci-ref>` source while we're in async
+    // context — the directive walk below is synchronous and reads them
+    // from the layout. `apply_add_oci_image` re-canonicalizes the same
+    // way (`Reference::whole`), so the lookup keys agree; a ref already
+    // in the layout short-circuits without touching the network.
+    for directive in &stage.directives {
+        if let Directive::Add(add) = directive
+            && let umf_core::ast::AddSource::Oci(spanned) = &add.source
+        {
+            pull_into_layout(layout, spanned.value.as_str()).await?;
+        }
+    }
 
     let bundle_opts = BundleOptions {
         hostname: "umf-build".to_string(),

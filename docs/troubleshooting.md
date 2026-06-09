@@ -55,15 +55,6 @@ UMF is UEFI-only and needs an OVMF/EDK II firmware blob to boot a compiled disk.
 
 `FROM scratch` starts from a genuinely empty filesystem, so the first `RUN` has no shell — or any binary — to execute, and fails at exec the same way docker's does. `ADD` the tooling first (a static busybox, your compiled binary) and a subsequent `RUN` sees it through the overlay; or keep scratch stages to `ADD` + metadata, the static-appliance shape they're made for.
 
-## `ADD <image>` rejected on a container build
-
-```
-error: ADD <image> (an OCI image source) is not yet supported on the container target —
-use a base image or `--from=<stage>`
-```
-
-A bare `ADD <oci-ref> /` lays down a base userland only in a **bootable** build. On a container build, get a base from `FROM <image>`, or copy files from an earlier stage with `ADD --from=<stage> <src> <dst>`. See [Known limitations](known-limitations.md#add-oci-ref-on-a-container-build).
-
 ## `ADD <url>` rejected
 
 ```
