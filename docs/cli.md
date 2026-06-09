@@ -53,6 +53,7 @@ Build a recipe into a **plain, layered OCI image** — container and bootable al
 | `--username <NAME>` / `--password-stdin` | Registry credentials (else env vars → `~/.docker/config.json`). |
 | `--secret id=<id>,src=<path>` *or* `id=<id>,env=<NAME>` | BuildKit-style build secret, bind-mounted at `/run/secrets/<id>` for RUN steps that opt in via `RUN --mount=type=secret`. Never enters a layer. Repeatable. (Container builds.) |
 | `--platform <os/arch>` | Bootable-target preflight today (`qemu-system-<arch>` detection); cross-arch container builds are a follow-up. |
+| `--compression <gzip\|zstd>` | Layer codec for everything this build packages. `gzip` (default) interoperates everywhere; `zstd` emits the OCI 1.1 `tar+zstd` media type — smaller and faster to decode, but the consumer must understand it. Step-cache entries are keyed per codec, so switching repackages layers instead of reusing the other codec's. |
 | `--metrics <text\|json\|none>` / `--metrics-output <PATH>` | Per-build summary — timings, layer count, total bytes. `text` to stderr (default), `json` for CI. |
 
 Bootable builds take the kernel from `FROM` and the rootfs from `ADD <oci-ref> /` in the recipe, both resolved through `registry → cache` (offline = already in the local OCI layout). There are no host-side override flags. One extra build flag is bootable-specific:
@@ -202,7 +203,7 @@ Report which host runtimes UMF needs and what's installed. With a recipe, scope 
 
 ### `umf debug build`
 
-`umf debug build [-f <PATH>] [PATH]`
+`umf debug build [--compression gzip|zstd] [-f <PATH>] [PATH]`
 
 Step through a container build directive-by-directive. The build pauses before each RUN / ADD / metadata directive and offers a small REPL — continue / step / inspect / breakpoint / quit — so you can walk a recipe and see what each directive does without rebuilding from scratch.
 

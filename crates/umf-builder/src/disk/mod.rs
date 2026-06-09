@@ -36,7 +36,7 @@ use crate::resolver::{
 };
 use crate::runtime_config::{RuntimeConfigError, RuntimeConfigReport, apply_runtime_config};
 use crate::vm_runner::RunStepResult;
-use umf_oci::image::{ContainerConfig, ImageConfig, LayerSource, emit_image};
+use umf_oci::image::{ContainerConfig, ImageConfig, LayerCompression, LayerSource, emit_image};
 use umf_oci::registry::{ImageLayout, RegistryClient};
 use umf_oci::staging::{BuildStaging, StagingError};
 
@@ -197,6 +197,9 @@ pub struct DiskBuildOptions {
     /// pick the UEFI fallback filename and bootloader binary at projection
     /// time. Defaults to [`Architecture::host`].
     pub architecture: Architecture,
+    /// Compression codec for the emitted image layer — the CLI's
+    /// `--compression`. Gzip default; zstd is the OCI 1.1 media type.
+    pub compression: LayerCompression,
 }
 
 impl Default for DiskBuildOptions {
@@ -210,6 +213,7 @@ impl Default for DiskBuildOptions {
             qemu_path: None,
             kvm_available: false,
             architecture: Architecture::host(),
+            compression: LayerCompression::Gzip,
         }
     }
 }
@@ -478,7 +482,7 @@ pub async fn build_vm(
     // Emit the bootable-OS image: the whole staging tree (rootfs + embedded
     // kernel + initramfs) as one layer, carrying the boot manifest. `type=
     // bootable` — projectable to a disk by `umf compile`, and a valid `FROM`.
-    let layer = LayerSource::from_directory(staging.path())?;
+    let layer = LayerSource::from_directory_with(staging.path(), options.compression)?;
     let config = ImageConfig {
         architecture: options.architecture.oci_arch_string().to_string(),
         os: "linux".to_string(),

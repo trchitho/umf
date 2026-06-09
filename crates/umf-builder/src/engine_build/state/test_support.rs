@@ -11,7 +11,7 @@ pub(crate) fn empty_state() -> BuildState {
         layers: Vec::new(),
         config: ImageConfig::default(),
     };
-    BuildState::new(base)
+    BuildState::new(base, umf_oci::image::LayerCompression::Gzip)
 }
 
 pub(crate) fn upper_root_of_last(state: &BuildState) -> &Path {

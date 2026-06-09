@@ -10,7 +10,7 @@ use tracing::debug;
 use umf_core::l0::L0Kind;
 use umf_engine::error::EngineError;
 use umf_engine::overlay::PersistedUpper;
-use umf_oci::image::{HistoryEntry, ImageConfig, LayerSource};
+use umf_oci::image::{HistoryEntry, ImageConfig, LayerCompression, LayerSource};
 use umf_oci::registry::layout::sha256_digest;
 
 use super::EngineBuildError;
@@ -76,10 +76,14 @@ pub(crate) struct BuildState {
     /// an incomplete filesystem. `build_one_stage` checks this to detect a
     /// partial-hit hazard and rebuild the stage without cache lookups.
     pub(crate) adopted_from_cache: bool,
+    /// Compression codec every [`Self::push_new_layer`] packages with.
+    /// Also folded into the step-cache keys (see `cache.rs`), so cached
+    /// layers of one codec are never adopted by a build using another.
+    pub(crate) compression: LayerCompression,
 }
 
 impl BuildState {
-    pub(crate) fn new(base: BaseImage) -> Self {
+    pub(crate) fn new(base: BaseImage, compression: LayerCompression) -> Self {
         let mut image_config = base.config;
         // Ensure umf_type is Container — the engine path is container-only.
         image_config.umf_type = L0Kind::Container;
@@ -95,6 +99,7 @@ impl BuildState {
             init_system: None,
             pending_units: Vec::new(),
             adopted_from_cache: false,
+            compression,
         }
     }
 
@@ -140,7 +145,7 @@ impl BuildState {
         upper: PersistedUpper,
         history_line: String,
     ) -> Result<&LayerSource, EngineBuildError> {
-        let source = LayerSource::from_directory(upper.path())?;
+        let source = LayerSource::from_directory_with(upper.path(), self.compression)?;
         debug!(
             diff_id = %source.diff_id,
             blob = %sha256_digest(&source.data),

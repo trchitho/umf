@@ -55,7 +55,7 @@ use umf_core::ast::{Ast, Directive, FromSource};
 use umf_engine::backends::LibcontainerRuntime;
 use umf_engine::bundle::{Bundle, BundleOptions, LayerStrategy};
 use umf_engine::error::EngineError;
-use umf_oci::image::emit_image;
+use umf_oci::image::{LayerCompression, emit_image};
 use umf_oci::registry::ImageLayout;
 use umf_oci::registry::error::RegistryError;
 
@@ -93,6 +93,11 @@ pub struct EngineBuildOptions {
     /// image's OCI `architecture`, and is folded into the RUN / ADD cache
     /// keys so a layout reused across arches can't cross-contaminate.
     pub architecture: Architecture,
+    /// Compression codec for every layer this build packages — the CLI's
+    /// `--compression`. Gzip (the [`Default`]) interoperates everywhere;
+    /// zstd is the OCI 1.1 layer media type. Folded into the step-cache
+    /// keys, so a layout shared across codecs can't cross-contaminate.
+    pub compression: LayerCompression,
     /// libcontainer state-root override. `None` ⇒ a per-build tempdir,
     /// cleaned up automatically. Operators only set this for diagnostics
     /// (peeking at runtime state directly).
@@ -409,6 +414,7 @@ pub async fn build(
                 context_dir,
                 produced: &produced,
                 architecture: options.architecture,
+                compression: options.compression,
             };
             build_one_stage(
                 &ctx,
@@ -494,7 +500,7 @@ async fn build_one_stage(
     let mut state = loop {
         let base = resolve_base_image(layout, &canonical_from, ctx.architecture)?;
         let mut bundle = Bundle::from_image(layout, &canonical_from, &bundle_opts)?;
-        let mut state = BuildState::new(base);
+        let mut state = BuildState::new(base, ctx.compression);
         let mut rebuild_without_cache = false;
         let mut step_n: u32 = 0;
 

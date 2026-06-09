@@ -19,7 +19,7 @@ use umf_engine::backends::LibcontainerRuntime;
 use umf_engine::bundle::{Bundle, BundleOptions, LayerStrategy};
 use umf_engine::overlay::{Overlay, PersistedUpper};
 use umf_engine::runtime::{ContainerRuntime, RunSpec};
-use umf_oci::image::LayerSource;
+use umf_oci::image::{LayerCompression, LayerSource};
 use umf_oci::registry::ImageLayout;
 use umf_oci::registry::error::RegistryError;
 use umf_oci::registry::layout::sha256_digest;
@@ -124,6 +124,10 @@ pub(crate) struct BuildCtx<'a> {
     pub secrets: &'a ResolvedSecrets,
     /// Build context directory (source root for `ADD`).
     pub context_dir: &'a Path,
+    /// Layer compression codec for this build (from
+    /// [`super::EngineBuildOptions::compression`]); stamped onto the
+    /// [`BuildState`] so packaging and cache keys agree on it.
+    pub compression: LayerCompression,
     /// Map of completed stage name → in-layout ref (for `ADD --from`).
     pub produced: &'a BTreeMap<String, String>,
     /// Target CPU architecture (from `--platform`). Folded into the RUN /
@@ -259,6 +263,7 @@ fn apply_run(
     let parent = parent_state_hash(state);
     let key = run_cache_key(
         architecture.oci_arch_string(),
+        state.compression.media_type(),
         &parent,
         &argv,
         &env,
@@ -401,7 +406,13 @@ fn apply_add(
     // and path, so any change busts the cache.
     let src_digest = add_source_digest(&src_abs)?;
     let parent = parent_state_hash(state);
-    let key = add_cache_key(architecture.oci_arch_string(), &parent, &src_digest, &dst);
+    let key = add_cache_key(
+        architecture.oci_arch_string(),
+        state.compression.media_type(),
+        &parent,
+        &src_digest,
+        &dst,
+    );
     if lookup_cache
         && let Some(entry) = cache.lookup(&key)
         && let Some(reused) = layer_from_cache(layout, &entry)?
@@ -479,7 +490,13 @@ fn apply_add_from_stage(
     // src path inside it. A no-change rebuild reuses the existing
     // layer blob.
     let parent = parent_state_hash(state);
-    let key = cross_stage_add_cache_key(&parent, &producer_manifest_digest, src_path_str, dst);
+    let key = cross_stage_add_cache_key(
+        state.compression.media_type(),
+        &parent,
+        &producer_manifest_digest,
+        src_path_str,
+        dst,
+    );
     if lookup_cache
         && let Some(entry) = cache.lookup(&key)
         && let Some(reused) = layer_from_cache(layout, &entry)?

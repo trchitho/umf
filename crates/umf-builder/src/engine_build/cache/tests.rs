@@ -73,6 +73,7 @@ fn add_source_digest_single_file_changes_with_mode() {
 fn run_cache_key_is_stable_for_equal_inputs() {
     let a = run_cache_key(
         "amd64",
+        "gzip",
         "parent-state",
         &["/bin/sh".into(), "-c".into(), "echo hi".into()],
         &["PATH=/usr/bin".into()],
@@ -82,6 +83,7 @@ fn run_cache_key_is_stable_for_equal_inputs() {
     );
     let b = run_cache_key(
         "amd64",
+        "gzip",
         "parent-state",
         &["/bin/sh".into(), "-c".into(), "echo hi".into()],
         &["PATH=/usr/bin".into()],
@@ -96,6 +98,7 @@ fn run_cache_key_is_stable_for_equal_inputs() {
 fn run_cache_key_changes_when_argv_changes() {
     let a = run_cache_key(
         "amd64",
+        "gzip",
         "parent",
         &["echo".into(), "hi".into()],
         &[],
@@ -105,6 +108,7 @@ fn run_cache_key_changes_when_argv_changes() {
     );
     let b = run_cache_key(
         "amd64",
+        "gzip",
         "parent",
         &["echo".into(), "bye".into()],
         &[],
@@ -119,16 +123,44 @@ fn run_cache_key_changes_when_argv_changes() {
 fn run_cache_key_changes_when_architecture_changes() {
     // Same recipe, same parent, different --platform arch ⇒ distinct keys
     // so an amd64 layer can't be reused for an arm64 build (and vice versa).
-    let amd64 = run_cache_key("amd64", "parent", &["sh".into()], &[], None, None, &[]);
-    let arm64 = run_cache_key("arm64", "parent", &["sh".into()], &[], None, None, &[]);
+    let amd64 = run_cache_key(
+        "amd64",
+        "gzip",
+        "parent",
+        &["sh".into()],
+        &[],
+        None,
+        None,
+        &[],
+    );
+    let arm64 = run_cache_key(
+        "arm64",
+        "gzip",
+        "parent",
+        &["sh".into()],
+        &[],
+        None,
+        None,
+        &[],
+    );
     assert_ne!(amd64, arm64);
 }
 
 #[test]
 fn run_cache_key_changes_when_referenced_secrets_change() {
-    let none = run_cache_key("amd64", "parent", &["sh".into()], &[], None, None, &[]);
+    let none = run_cache_key(
+        "amd64",
+        "gzip",
+        "parent",
+        &["sh".into()],
+        &[],
+        None,
+        None,
+        &[],
+    );
     let one = run_cache_key(
         "amd64",
+        "gzip",
         "parent",
         &["sh".into()],
         &[],
@@ -138,6 +170,7 @@ fn run_cache_key_changes_when_referenced_secrets_change() {
     );
     let two = run_cache_key(
         "amd64",
+        "gzip",
         "parent",
         &["sh".into()],
         &[],
@@ -153,6 +186,7 @@ fn run_cache_key_changes_when_referenced_secrets_change() {
 fn run_cache_key_independent_of_secret_id_order() {
     let a = run_cache_key(
         "amd64",
+        "gzip",
         "p",
         &[],
         &[],
@@ -162,6 +196,7 @@ fn run_cache_key_independent_of_secret_id_order() {
     );
     let b = run_cache_key(
         "amd64",
+        "gzip",
         "p",
         &[],
         &[],
@@ -174,7 +209,42 @@ fn run_cache_key_independent_of_secret_id_order() {
 
 #[test]
 fn add_cache_key_changes_when_architecture_changes() {
-    let amd64 = add_cache_key("amd64", "parent", "src-digest", "/dst");
-    let arm64 = add_cache_key("arm64", "parent", "src-digest", "/dst");
+    let amd64 = add_cache_key("amd64", "gzip", "parent", "src-digest", "/dst");
+    let arm64 = add_cache_key("arm64", "gzip", "parent", "src-digest", "/dst");
     assert_ne!(amd64, arm64);
+}
+
+#[test]
+fn cache_keys_change_when_the_compression_codec_changes() {
+    // Same step, same parent, different --compression codec ⇒ distinct keys
+    // so a gzip layer is never adopted by a zstd build (and vice versa).
+    let gz = run_cache_key(
+        "amd64",
+        "gzip",
+        "parent",
+        &["sh".into()],
+        &[],
+        None,
+        None,
+        &[],
+    );
+    let zst = run_cache_key(
+        "amd64",
+        "zstd",
+        "parent",
+        &["sh".into()],
+        &[],
+        None,
+        None,
+        &[],
+    );
+    assert_ne!(gz, zst);
+
+    let gz = add_cache_key("amd64", "gzip", "parent", "src-digest", "/dst");
+    let zst = add_cache_key("amd64", "zstd", "parent", "src-digest", "/dst");
+    assert_ne!(gz, zst);
+
+    let gz = cross_stage_add_cache_key("gzip", "parent", "sha256:m", "/bin/app", "/app");
+    let zst = cross_stage_add_cache_key("zstd", "parent", "sha256:m", "/bin/app", "/app");
+    assert_ne!(gz, zst);
 }

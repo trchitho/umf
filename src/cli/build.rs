@@ -10,6 +10,8 @@ use oci_client::Reference;
 use thiserror::Error;
 use tracing::info;
 use umf_builder::disk::{DiskBuildError, DiskBuildOptions, build_vm};
+use umf_oci::image::LayerCompression;
+
 use umf_builder::engine_build::{
     EngineBuildError, EngineBuildOptions, SecretInput, SecretSource, build as engine_build,
 };
@@ -85,6 +87,7 @@ pub(crate) struct BuildArgs<'a> {
     pub(crate) file: Option<&'a Path>,
     pub(crate) tag: Option<&'a str>,
     pub(crate) platform: Option<String>,
+    pub(crate) compression: LayerCompression,
     pub(crate) secret_specs: &'a [String],
     pub(crate) push: bool,
     pub(crate) layout_dir_override: Option<&'a Path>,
@@ -295,6 +298,7 @@ fn run_container_build(
     let engine_options = EngineBuildOptions {
         secrets,
         architecture,
+        compression: args.compression,
         ..EngineBuildOptions::default()
     };
 
@@ -440,7 +444,10 @@ fn run_vm_build(
         None => Architecture::host(),
     };
 
-    let mut options = DiskBuildOptions::default();
+    let mut options = DiskBuildOptions {
+        compression: args.compression,
+        ..DiskBuildOptions::default()
+    };
     if let Some(p) = args.staging_keep {
         options.staging_keep_path = Some(p.to_path_buf());
     }

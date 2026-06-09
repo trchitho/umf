@@ -1,0 +1,12 @@
+---
+features:
+  - |
+    ``umf build`` (and ``umf debug build``) gained ``--compression
+    {gzip|zstd}``, exposing the zstd layer-emission path end to end: every
+    layer the build packages — container RUN/ADD layers and the bootable
+    staging layer alike — is encoded with the selected codec. ``gzip``
+    stays the default and is byte-for-byte unchanged. Step-cache keys now
+    fold in the codec alongside the target architecture, so a layout
+    shared across ``--compression`` settings repackages layers rather
+    than adopting the other encoding (existing cache entries are keyed
+    anew once — a one-time cache miss on first rebuild after upgrading).

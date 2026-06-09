@@ -126,15 +126,19 @@ pub(crate) fn add_source_digest(src: &Path) -> Result<String, EngineBuildError> 
 
 /// Build a cache key for a RUN step.
 ///
-/// Folds in the target architecture, the parent diff-id chain, argv, env,
-/// cwd, user, and the referenced-secret IDs. The architecture is hashed
+/// Folds in the target architecture, the layer-compression codec, the
+/// parent diff-id chain, argv, env, cwd, user, and the referenced-secret
+/// IDs. The codec is hashed so a layout shared across `--compression`
+/// codecs never adopts a layer of the other encoding. The architecture is hashed
 /// so a layout reused across `--platform` arches can't cross-contaminate
 /// (an `amd64` upper must never be adopted for an `arm64` build of the
 /// same recipe). Secret *content* is never hashed, so an unchanged recipe
 /// with a rotated secret value still gets a cache hit; changing *which*
 /// secret a RUN references does bust the cache.
+#[allow(clippy::too_many_arguments)] // hash inputs are exactly these
 pub(crate) fn run_cache_key(
     arch: &str,
+    codec: &str,
     parent: &str,
     argv: &[String],
     env: &[String],
@@ -146,6 +150,8 @@ pub(crate) fn run_cache_key(
     hasher.update(b"RUN\n");
     hasher.update(b"arch:");
     hasher.update(arch.as_bytes());
+    hasher.update(b"\ncodec:");
+    hasher.update(codec.as_bytes());
     hasher.update(b"\n");
     hasher.update(parent.as_bytes());
     hasher.update(b"\n");
@@ -175,14 +181,23 @@ pub(crate) fn run_cache_key(
 
 /// Build a cache key for an ADD step.
 ///
-/// The target architecture is folded in alongside the source-content
-/// digest and destination so a layout shared across `--platform` arches
-/// keeps per-arch ADD layers distinct.
-pub(crate) fn add_cache_key(arch: &str, parent: &str, src_digest: &str, dst: &str) -> String {
+/// The target architecture and layer-compression codec are folded in
+/// alongside the source-content digest and destination so a layout shared
+/// across `--platform` arches (or `--compression` codecs) keeps the
+/// produced ADD layers distinct.
+pub(crate) fn add_cache_key(
+    arch: &str,
+    codec: &str,
+    parent: &str,
+    src_digest: &str,
+    dst: &str,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"ADD\n");
     hasher.update(b"arch:");
     hasher.update(arch.as_bytes());
+    hasher.update(b"\ncodec:");
+    hasher.update(codec.as_bytes());
     hasher.update(b"\n");
     hasher.update(parent.as_bytes());
     hasher.update(b"\n");
@@ -195,13 +210,16 @@ pub(crate) fn add_cache_key(arch: &str, parent: &str, src_digest: &str, dst: &st
 /// Cache key for `ADD --from=<stage>`. Uses the producer's manifest
 /// digest so any change upstream busts the cache.
 pub(crate) fn cross_stage_add_cache_key(
+    codec: &str,
     parent: &str,
     producer_manifest_digest: &str,
     src_path: &str,
     dst: &str,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(b"ADD-FROM\n");
+    hasher.update(b"ADD-FROM\ncodec:");
+    hasher.update(codec.as_bytes());
+    hasher.update(b"\n");
     hasher.update(parent.as_bytes());
     hasher.update(b"\n");
     hasher.update(producer_manifest_digest.as_bytes());

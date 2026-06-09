@@ -32,6 +32,7 @@ pub(crate) struct DebugBuildArgs<'a> {
     pub(crate) path: Option<&'a Path>,
     pub(crate) file: Option<&'a Path>,
     pub(crate) tag: &'a str,
+    pub(crate) compression: umf_oci::image::LayerCompression,
     pub(crate) layout_dir_override: Option<&'a Path>,
     pub(crate) break_on: Option<&'a str>,
 }
@@ -74,6 +75,7 @@ pub(crate) fn run_debug_build(args: DebugBuildArgs<'_>) -> Result<(), CliDebugEr
     let hook = std::sync::Arc::new(ReplHook::new(initial_breakpoints));
     let engine_options = umf_builder::engine_build::EngineBuildOptions {
         hook: Some(hook.clone() as umf_engine::SharedHook),
+        compression: args.compression,
         ..umf_builder::engine_build::EngineBuildOptions::default()
     };
 

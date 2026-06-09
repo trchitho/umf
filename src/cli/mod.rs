@@ -114,6 +114,12 @@ enum Command {
         /// preflight (`qemu-system-<arch>` detection).
         #[arg(long)]
         platform: Option<String>,
+        /// Compression codec for every layer this build packages: `gzip`
+        /// (default — universally compatible) or `zstd` (OCI 1.1 media
+        /// type; smaller, faster decode). Step-cache entries are keyed per
+        /// codec, so switching repackages rather than reusing layers.
+        #[arg(long, value_enum, value_name = "CODEC", default_value_t = CompressionArg::Gzip)]
+        compression: CompressionArg,
         /// Build-time secret in `id=<id>,src=<path>` or
         /// `id=<id>,env=<NAME>` form, matching BuildKit. Repeatable.
         /// Secrets are bind-mounted at `/run/secrets/<id>` (or the
@@ -561,6 +567,27 @@ pub(crate) enum MetricsFormat {
     None,
 }
 
+/// Layer compression codec selectable on `umf build` (`--compression`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(crate) enum CompressionArg {
+    /// gzip-compressed tar layers (default) — accepted by every registry
+    /// and runtime.
+    Gzip,
+    /// zstd-compressed tar layers (the OCI 1.1 media type) — smaller and
+    /// faster to decode, but consumers must understand
+    /// `application/vnd.oci.image.layer.v1.tar+zstd`.
+    Zstd,
+}
+
+impl From<CompressionArg> for umf_oci::image::LayerCompression {
+    fn from(arg: CompressionArg) -> Self {
+        match arg {
+            CompressionArg::Gzip => Self::Gzip,
+            CompressionArg::Zstd => Self::Zstd,
+        }
+    }
+}
+
 /// Output format for `umf bench`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(crate) enum BenchFormat {
@@ -596,6 +623,10 @@ enum DebugTarget {
         /// Container target: tag the debugged image will land under.
         #[arg(long, default_value = "umf-debug/local:latest")]
         tag: String,
+        /// Compression codec for packaged layers (`gzip` default, `zstd`
+        /// opt-in) — same semantics as `umf build --compression`.
+        #[arg(long, value_enum, value_name = "CODEC", default_value_t = CompressionArg::Gzip)]
+        compression: CompressionArg,
         /// Preset breakpoints, comma-separated 1-based step indices
         /// (e.g. `--break-on=3,5`). When set, `c` (continue) runs
         /// until the next breakpoint instead of to the end.
@@ -654,11 +685,13 @@ pub fn run() -> ExitCode {
             staging_keep,
             metrics,
             metrics_output,
+            compression,
         } => finish(build::run_build(build::BuildArgs {
             path: path.as_deref(),
             file: file.as_deref(),
             tag: tag.as_deref(),
             platform,
+            compression: compression.into(),
             secret_specs: &secret,
             push,
             layout_dir_override,
@@ -793,11 +826,13 @@ pub fn run() -> ExitCode {
                 path,
                 file,
                 tag,
+                compression,
                 break_on,
             } => finish(debug::run_debug_build(debug::DebugBuildArgs {
                 path: path.as_deref(),
                 file: file.as_deref(),
                 tag: &tag,
+                compression: compression.into(),
                 layout_dir_override,
                 break_on: break_on.as_deref(),
             })),
