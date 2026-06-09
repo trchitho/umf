@@ -7,9 +7,9 @@ This repository hosts two things, tightly coupled:
 1. The **UMF specification** — normative source under `docs/`, published via MkDocs Material at <https://umf.imagilux.org/>.
 2. The **UMF reference implementation** — Rust Cargo workspace: the `umf` CLI at the root (`src/main.rs`) and the library crates under `crates/` (`umf-core`, `umf-parser`, `umf-oci`, `umf-networking`, `umf-engine`, `umf-vmm`, `umf-builder`, `umf-compile`).
 
-The spec is normative; the implementation is canonical. Both live in the same git history so that spec changes and the implementation that matches them ship together. They version independently: the spec is at v0.5.0, the binary at v2.7.0.
+The spec is normative; the implementation is canonical. Both live in the same git history so that spec changes and the implementation that matches them ship together. They version independently: the spec is at v0.5.0, the binary at v3.0.0-rc.2.
 
-- **Status**: spec v0.5.0 (draft); reference implementation v2.7.0 — container target feature-complete (build / run / registry / OCI archives, all in-process). The unified **bootable** path is two steps: `umf build` emits an OCI image (`org.imagilux.umf.type=bootable`) and `umf compile` projects that image to a VM or bare-metal disk image (classic systemd-boot or UKI), with init-system or appliance (binary-`ENTRYPOINT`) PID 1. Container vs bootable is inferred purely from what `FROM` resolves to (see Design pillars); the boot chain has no dedicated directives. Real-kernel boot validation is the remaining gap.
+- **Status**: spec v0.5.0 (draft); reference implementation v3.0.0-rc.2 — container target feature-complete (build / run / registry / OCI archives, all in-process). The unified **bootable** path is two steps: `umf build` emits an OCI image (`org.imagilux.umf.type=bootable`) and `umf compile` projects that image to a VM or bare-metal disk image (classic systemd-boot or UKI), with init-system or appliance (binary-`ENTRYPOINT`) PID 1. Container vs bootable is inferred purely from what `FROM` resolves to (see Design pillars); the boot chain has no dedicated directives. Real-kernel boot is validated end to end in CI: the boot-smoke lane builds a minimal kernel + busybox image, `umf compile`s it, and boots it under QEMU/KVM to a userspace marker (#271). See `docs/known-limitations.md` for the remaining not-yet-supported paths.
 - **Author**: Gaël THEROND / Imagilux
 
 ## Naming
@@ -66,14 +66,14 @@ These are intentionally Docker-shaped — reach for Docker intuition first.
 - **Cross-architecture**: `--platform=linux/<arch>` runtime flag (Buildx convention), not a DSL directive. Drives every component-resolution decision (the kernel and userland images pulled via `FROM` / `ADD` must match the target arch); `binfmt_misc` + qemu-user-static handle RUN steps in container mode.
 - **Build secrets**: `RUN --mount=type=secret,id=<id>,target=<path> ...` for sensitive material (Secure Boot signing keys, pull credentials, etc.). Never via ARG. Secret is scoped to a single RUN, never enters a layer, never contaminates the cache key.
 
-## Reference implementation (v2.7.0)
+## Reference implementation (v3.0.0-rc.2)
 
 The `umf` CLI is daemonless and OCI-native end to end. Subcommands, grouped:
 
 - **Authoring / build**: `parse`, `build` — always emits an OCI image (`--tag`, `--push`, `--secret`, `--metrics`); the shape is inferred from what `FROM` resolves to (a `type=kernel` base produces a `type=bootable` image, otherwise a container image). There is no `--disk-out`.
 - **Project**: `compile` — projects a `type=bootable` OCI image to a VM or bare-metal disk image (GPT/ESP, UEFI; classic systemd-boot or UKI), reading the `org.imagilux.umf.flavor` label plus the image's layers. This is the former bootable `--disk-out` path, now a separate step.
 - **Run**: `run` — container via linked-in libcontainer (`-i`, `-e`, `--entrypoint`, CMD override); VM via `--vmm=qemu|ch --disk <img>`.
-- **Layout / distribution**: `images` (list / `--remove` / `--prune` — `rmi` was folded in here), `push`, `pull`, `save`, `load` (OCI Image Layout archives, skopeo/`docker save`-compatible).
+- **Layout / distribution**: `images` (list / `--remove` / `--prune` — `rmi` was folded in here), `index` (compose a multi-arch image index from already-built per-arch images), `push`, `pull`, `save`, `load` (OCI Image Layout archives, skopeo/`docker save`-compatible).
 - **Introspection / ops**: `inspect`, `ps` (process registry under `$XDG_STATE_HOME/umf/processes/`), `doctor` (host-runtime check).
 - **Dev tooling**: `debug build` (directive-by-directive step-through), `bench` (cold + N warm, cache-determinism flags).
 
@@ -91,6 +91,10 @@ umf/
 │   ├── examples.md              # workflow recipes
 │   ├── cli.md                   # CLI reference — every umf command + flag
 │   ├── architecture.md          # reference-implementation internals (crate tree, pipelines)
+│   ├── prerequisites.md         # host-setup checklist (kernel features, binaries, KVM)
+│   ├── troubleshooting.md       # failure messages → causes → fixes
+│   ├── known-limitations.md     # not-yet-supported paths + spec-vs-impl gaps
+│   ├── examples/                # recipes for the tutorial artifacts (kernel, kernel-build-env, rootfs)
 │   ├── assets/
 │   │   ├── logo-light.svg
 │   │   └── logo-dark.svg
@@ -104,7 +108,7 @@ umf/
 ├── uv.lock
 ├── src/                         # Rust — `umf` CLI binary
 │   ├── main.rs                  # thin entrypoint → cli::run
-│   ├── cli/                     # clap parsing + per-subcommand dispatch (build, compile, run, images, push/pull, save/load, inspect, ps, doctor, debug, bench)
+│   ├── cli/                     # clap parsing + per-subcommand dispatch (build, compile, run, images, index, push/pull, save/load, inspect, ps, doctor, debug, bench)
 │   └── render.rs                # `umf parse` table renderer
 ├── crates/                      # Rust — library crates (umf- prefix: avoids std::core shadow + ready for crates.io publication)
 │   ├── umf-core/                # shared types, errors, AST, OCI label namespace
@@ -132,25 +136,34 @@ umf/
 │       ├── Cargo.toml
 │       └── src/
 ├── releasenotes/                # reno release notes (notes/*.yaml, aggregated by tag)
-├── scripts/                     # maintenance scripts (e.g. regen-ch-client.sh)
+├── scripts/                     # installer + maintenance scripts (install.sh, make-boot-fixture.sh, regen-ch-client.sh, …)
 ├── bench/                       # benchmark fixtures / recipes for `umf bench`
 ├── tests/                       # CLI integration tests
 ├── Cargo.toml                   # workspace manifest + root binary package
 ├── Cargo.lock                   # committed (this repo ships a binary)
+├── Cross.toml                   # cross-rs config for the musl/aarch64 release builds
+├── Containerfile                # container image wrapping the released umf binary
+├── deny.toml                    # cargo-deny policy (licenses / advisories / bans)
 ├── rust-toolchain.toml          # pins stable + rustfmt + clippy
 ├── rustfmt.toml
 ├── README.md
+├── CHANGELOG.md                 # pointer to the reno-generated notes — don't hand-edit
+├── CONTRIBUTING.md
+├── SECURITY.md
 ├── .gitignore
 ├── .github/
 │   └── workflows/
 │       ├── rust.yml             # CI — build / test / clippy / fmt on push + PR to main
+│       ├── boot-smoke.yml       # CI — real-kernel boot-smoke: build → compile → QEMU/KVM boot → assert userspace
+│       ├── oci-conformance.yml  # CI — OCI image-spec conformance gate (JSON schema + skopeo/crane)
+│       ├── privileged.yml       # CI — privileged lane: rootful libcontainer RUN, NAT egress, VM boot
 │       ├── release.yml          # binary GitHub Release on `vX.Y.Z` tags
 │       └── deploy-docs.yml      # MkDocs publish on `spec-vX.Y[.Z]` tags
 └── .claude/
     └── CLAUDE.md                # this file
 ```
 
-Edit `docs/specification.md` for normative spec revisions; `docs/index.md` for pitch/overview changes; `docs/compatibility.md` for matrix or per-target notes; `docs/examples.md` for workflow recipes; `docs/quickstart.md` / `docs/cli.md` / `docs/architecture.md` for the reference-implementation (tool) docs. The `crates/` libraries and `src/` hold the reference implementation — touch those for behavior, not spec wording.
+Edit `docs/specification.md` for normative spec revisions; `docs/index.md` for pitch/overview changes; `docs/compatibility.md` for matrix or per-target notes; `docs/examples.md` for workflow recipes; `docs/quickstart.md` / `docs/cli.md` / `docs/architecture.md` / `docs/prerequisites.md` / `docs/troubleshooting.md` / `docs/known-limitations.md` for the reference-implementation (tool) docs. The `crates/` libraries and `src/` hold the reference implementation — touch those for behavior, not spec wording.
 
 ## Python tooling — uv-native (for the spec site)
 
