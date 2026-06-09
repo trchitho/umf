@@ -50,7 +50,7 @@ Build a recipe into a **plain, layered OCI image** — container and bootable al
 | `--tag <REF>` | Reference the image is registered under. **Required** — container and bootable both emit an OCI image. |
 | `--push` | Push to the registry implied by `--tag` after building. Works for bootable images too — they are ordinary OCI. |
 | `--insecure-registry` | Allow plain-HTTP push (local `registry:2`). |
-| `--username <NAME>` / `--password-stdin` | Registry credentials (else env vars → `~/.docker/config.json`). |
+| `--username <NAME>` / `--password-stdin` | Registry credentials (else env vars → `~/.docker/config.json`, including `credsStore`/`credHelpers` credential helpers). |
 | `--secret id=<id>,src=<path>` *or* `id=<id>,env=<NAME>` | BuildKit-style build secret, bind-mounted at `/run/secrets/<id>` for RUN steps that opt in via `RUN --mount=type=secret`. Never enters a layer. Repeatable. (Container builds.) |
 | `--platform <os/arch>` | Bootable-target preflight today (`qemu-system-<arch>` detection); cross-arch container builds are a follow-up. |
 | `--compression <gzip\|zstd>` | Layer codec for everything this build packages. `gzip` (default) interoperates everywhere; `zstd` emits the OCI 1.1 `tar+zstd` media type — smaller and faster to decode, but the consumer must understand it. Step-cache entries are keyed per codec, so switching repackages layers instead of reusing the other codec's. |

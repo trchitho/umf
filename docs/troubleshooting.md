@@ -76,21 +76,21 @@ error: ADD with a URL source is not yet supported — use a local path
 
 `http://` / `https://` sources are not wired yet. Pre-fetch the content with a separate tool into the build context and `ADD` it as a local path. See [Known limitations](known-limitations.md#add-url-remote-blob).
 
-## Registry push/pull ignores my `credsStore` / credential helper
+## Registry push/pull is anonymous although my credential helper has the login
 
-If `~/.docker/config.json` delegates credentials to a `credsStore` or a `credHelpers` entry, UMF logs a warning and falls through (it does not shell out to the helper yet):
+UMF shells out to Docker credential helpers: a per-registry `credHelpers` entry, then the global `credsStore`, by executing `docker-credential-<name> get`. When the configured helper can't deliver, UMF degrades to anonymous with one warning:
 
 ```
-credsStore not yet supported; falling back
+credential helper returned no credentials; falling back to anonymous
 ```
 
-Provide credentials by a supported channel instead:
+Checklist:
 
-- `--username <NAME>` with `--password-stdin`, or
-- `UMF_REGISTRY_USERNAME` / `UMF_REGISTRY_PASSWORD` environment variables, or
-- an **inline** `auth` entry in `~/.docker/config.json` (base64 `user:pass`), rather than a `credsStore`/`credHelpers` redirect.
+- the `docker-credential-<name>` binary is on `PATH` for the user running `umf` (a helper that fails to spawn logs *credential helper failed to spawn*);
+- the helper actually holds a login for that registry host (`echo <host> | docker-credential-<name> get`);
+- a configured helper is **authoritative** for its host — UMF deliberately does not fall back to a stale inline `auths` entry when the helper fails, same as `docker login` semantics.
 
-See [Known limitations](known-limitations.md#credsstore-credhelpers-registry-auth).
+Full precedence: `--username`/`--password-stdin` → `UMF_REGISTRY_USERNAME`/`UMF_REGISTRY_PASSWORD` → per-registry `credHelpers` → global `credsStore` → inline base64 `auth` entry.
 
 ## A `FROM` / base-image pull fails with "unauthenticated pull rate limit"
 

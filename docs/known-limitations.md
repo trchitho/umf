@@ -64,14 +64,6 @@ Use `--vmm=qemu` (the default) when you need port-forwards or auto-discovered fi
 
 `--platform=<os>/<arch>` selects the architecture for **component resolution** (base images, kernels) and for the bootable preflight (`qemu-system-<arch>` detection). Cross-arch **container `RUN` execution** (via `binfmt_misc` + qemu-user-static, as the spec's [Cross-Architecture Builds](specification.md#cross-architecture-builds) describes) is a follow-up: a `--platform` that differs from the host arch resolves the right images but does not yet emulate foreign-arch `RUN` steps. Same-arch builds are unaffected.
 
-## Registry auth
-
-### `credsStore` / `credHelpers` registry auth
-
-UMF does not yet shell out to Docker credential helpers. If `~/.docker/config.json` delegates to a `credsStore` or a per-registry `credHelpers` entry, UMF logs *credsStore not yet supported; falling back* (or *credential helper not yet supported; falling back*) and continues without those credentials.
-
-Supported credential channels: `--username` + `--password-stdin`, the `UMF_REGISTRY_USERNAME` / `UMF_REGISTRY_PASSWORD` environment variables, or an **inline** base64 `auth` entry in `~/.docker/config.json`.
-
 ## OCI layer encoding
 
 `umf build` emits gzip-compressed tar layers (`application/vnd.oci.image.layer.v1.tar+gzip`) by default and zstd (`…tar+zstd`, the OCI 1.1 media type) with `--compression zstd` ([#316](https://github.com/imagilux/umf/issues/316)). On the **read** side UMF transparently applies gzip-, zstd-, and uncompressed-tar layers; the build-staging unpacker is narrower and accepts gzip or plain tar only (a zstd/xz/bzip2-compressed staging archive is rejected: *staging unpacks gzip or plain tar only*). gzip layers interoperate with any OCI registry and with `docker` / `podman` / `skopeo`; zstd layers need OCI-1.1-aware consumers (current containerd / podman / skopeo read them, older Docker daemons do not).

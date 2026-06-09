@@ -141,15 +141,31 @@ fn config_file_auth_resolves_via_https_alias() {
 }
 
 #[test]
-fn config_file_auth_handles_unsupported_creds_store() {
+fn config_file_auth_degrades_when_the_store_helper_is_absent() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("config.json");
     let body = serde_json::json!({
-        "credsStore": "osxkeychain",
+        "credsStore": "umf-test-definitely-not-installed",
         "auths": {}
     });
     fs::write(&path, body.to_string()).unwrap();
-    // No inline auth + unsupported creds helper → fall through to None
+    // A configured store whose helper binary is missing degrades to
+    // anonymous (None at this layer) instead of erroring the resolve.
+    assert!(config_file_auth_at(Some(path), Some("registry.example.com")).is_none());
+}
+
+#[test]
+fn config_file_auth_helper_outranks_inline_and_degrades_on_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("config.json");
+    // Per-host helper configured (binary absent) *and* an inline entry:
+    // the helper is authoritative, so its failure must NOT fall back to
+    // the stale inline secret.
+    let body = serde_json::json!({
+        "credHelpers": { "registry.example.com": "umf-test-definitely-not-installed" },
+        "auths": { "registry.example.com": { "auth": "dXNlcjpwYXNz" } }
+    });
+    fs::write(&path, body.to_string()).unwrap();
     assert!(config_file_auth_at(Some(path), Some("registry.example.com")).is_none());
 }
 
@@ -184,4 +200,82 @@ fn credential_override_debug_redacts_password() {
         rendered.contains("alice"),
         "username is not secret and should remain for diagnostics"
     );
+}
+
+// ── Credential-helper protocol ──────────────────────────────────────────────
+//
+// The reply evaluation is a pure function (`helper_reply_auth`), so every
+// acceptance/rejection branch is tested in-process — no fixture scripts, no
+// shell. Process plumbing is covered by one `cat` pipe smoke test (a real
+// exec, still no shell) plus the absent-binary degrade tests above.
+
+#[test]
+fn helper_names_are_validated() {
+    for good in [
+        "desktop",
+        "ecr-login",
+        "osxkeychain",
+        "wincred.v2",
+        "pass_1",
+    ] {
+        assert!(helper_name_is_valid(good), "{good:?} must be accepted");
+    }
+    for bad in ["", "../evil", "a/b", "a b", "ab\u{0}c", "café"] {
+        assert!(!helper_name_is_valid(bad), "{bad:?} must be rejected");
+    }
+}
+
+#[test]
+fn helper_reply_maps_to_basic_auth() {
+    let reply =
+        br#"{"ServerURL":"registry.example.com","Username":"helper-user","Secret":"helper-pass"}"#;
+    match helper_reply_auth(true, "registry.example.com", reply) {
+        Some(RegistryAuth::Basic(u, p)) => {
+            assert_eq!(u, "helper-user");
+            assert_eq!(p, "helper-pass");
+        }
+        other => panic!("expected Basic, got {other:?}"),
+    }
+}
+
+#[test]
+fn helper_token_username_maps_to_bearer() {
+    let reply = br#"{"Username":"<token>","Secret":"id-token"}"#;
+    match helper_reply_auth(true, "registry.example.com", reply) {
+        Some(RegistryAuth::Bearer(t)) => assert_eq!(t, "id-token"),
+        other => panic!("expected Bearer, got {other:?}"),
+    }
+}
+
+#[test]
+fn helper_miss_and_garbage_degrade_to_none() {
+    // Exit != 0 — the standard "credentials not found" miss; the reply
+    // text is irrelevant.
+    assert!(helper_reply_auth(false, "h", b"credentials not found in native keychain").is_none());
+
+    // Exit 0 but a non-JSON reply.
+    assert!(helper_reply_auth(true, "h", b"not-json").is_none());
+
+    // Exit 0 but empty username/secret.
+    assert!(helper_reply_auth(true, "h", br#"{"Username":"","Secret":""}"#).is_none());
+    assert!(helper_reply_auth(true, "h", br#"{"Username":"u","Secret":""}"#).is_none());
+}
+
+#[test]
+fn helper_oversized_reply_is_rejected() {
+    // One byte past the cap — even valid JSON must be refused.
+    let mut reply = br#"{"Username":"u","Secret":"s","Pad":""#.to_vec();
+    reply.resize(MAX_HELPER_REPLY_BYTES as usize, b'a');
+    reply.extend_from_slice(br#""}"#);
+    assert!(reply.len() as u64 > MAX_HELPER_REPLY_BYTES);
+    assert!(helper_reply_auth(true, "h", &reply).is_none());
+}
+
+/// One real exec to cover the pipe lifecycle (spawn → stdin write + close →
+/// bounded stdout read → wait): `cat` echoes the host back, which is not
+/// JSON, so the outcome is a deterministic `None`. No shell involved.
+#[cfg(unix)]
+#[test]
+fn helper_pipe_plumbing_round_trips_through_cat() {
+    assert!(helper_auth_via(Command::new("cat"), "registry.example.com").is_none());
 }
