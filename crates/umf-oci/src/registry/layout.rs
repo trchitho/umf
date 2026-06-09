@@ -21,12 +21,15 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use oci_client::manifest::{ImageIndexEntry, OciImageIndex};
+use oci_client::manifest::{
+    ImageIndexEntry, OCI_IMAGE_MEDIA_TYPE, OciImageIndex, OciImageManifest,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use tempfile::NamedTempFile;
 
 use crate::registry::error::RegistryError;
+use crate::registry::referrers::ReferrerDescriptor;
 
 /// The supported OCI image layout version.
 ///
@@ -305,6 +308,69 @@ impl ImageLayout {
             self.write_index(&index)?;
         }
         Ok(removed)
+    }
+
+    /// Insert `entry` into `index.json` **without** a ref-name annotation.
+    ///
+    /// Untagged entries make digest-addressed manifests — referrer artifacts,
+    /// chiefly — reachability roots for [`Self::prune_blobs`] and
+    /// discoverable by [`Self::list_referrers`], without surfacing in
+    /// [`Self::list_refs`] (and therefore `umf images`). Replaces an existing
+    /// *untagged* entry with the same digest; tagged entries are never
+    /// touched.
+    pub fn upsert_untagged(&self, entry: ImageIndexEntry) -> Result<(), RegistryError> {
+        let mut index = self.read_index()?;
+        index
+            .manifests
+            .retain(|e| !(ref_name_of(e).is_none() && e.digest == entry.digest));
+        index.manifests.push(entry);
+        self.write_index(&index)
+    }
+
+    /// List the referrers of `subject_digest` recorded in this layout: every
+    /// image manifest in `index.json` — tagged or untagged — whose `subject`
+    /// descriptor points at `subject_digest`, optionally filtered by
+    /// `artifact_type`.
+    ///
+    /// Descriptors carry the referrer's `artifactType` and annotations — the
+    /// same shape a registry's referrers API returns, so a local listing and
+    /// a remote one are interchangeable. An entry whose manifest blob is
+    /// missing or unparseable is skipped, mirroring the prune walk's
+    /// tolerance: the index is the root set, not a guarantee of blob health.
+    pub fn list_referrers(
+        &self,
+        subject_digest: &str,
+        artifact_type: Option<&str>,
+    ) -> Result<Vec<ReferrerDescriptor>, RegistryError> {
+        let index = self.read_index()?;
+        let mut referrers = Vec::new();
+        for entry in &index.manifests {
+            if entry.media_type != OCI_IMAGE_MEDIA_TYPE {
+                continue;
+            }
+            let Ok(bytes) = self.read_blob(&entry.digest) else {
+                continue;
+            };
+            let Ok(manifest) = serde_json::from_slice::<OciImageManifest>(&bytes) else {
+                continue;
+            };
+            if manifest.subject.as_ref().map(|s| s.digest.as_str()) != Some(subject_digest) {
+                continue;
+            }
+            if let Some(filter) = artifact_type
+                && manifest.artifact_type.as_deref() != Some(filter)
+            {
+                continue;
+            }
+            referrers.push(ReferrerDescriptor {
+                media_type: entry.media_type.clone(),
+                digest: entry.digest.clone(),
+                size: entry.size,
+                artifact_type: manifest.artifact_type,
+                annotations: manifest.annotations,
+            });
+        }
+        Ok(referrers)
     }
 
     /// Walk every manifest currently in the index, recurse through

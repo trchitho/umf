@@ -73,9 +73,12 @@ pub fn subject_from_entry(entry: &ImageIndexEntry) -> OciDescriptor {
 /// Emit an OCI 1.1 artifact manifest into `layout`.
 ///
 /// Writes the empty-JSON config blob, every `blobs[]` entry, and the manifest
-/// itself, then registers the manifest in `index.json` when `ref_name` is
-/// `Some` (referrer artifacts are usually addressed by digest only — pass
-/// `None` to leave the layout's ref table untouched).
+/// itself, then registers the manifest in `index.json`: under `ref_name` when
+/// given, as an **untagged** entry otherwise (referrer artifacts are usually
+/// digest-addressed). Untagged entries keep the artifact reachable for
+/// [`ImageLayout::prune_blobs`] and listable via
+/// [`ImageLayout::list_referrers`] without surfacing in the ref table that
+/// `umf images` displays.
 ///
 /// `subject` is the manifest this artifact refers to (`None` for a standalone
 /// artifact); build it from an emitted image with [`subject_from_entry`].
@@ -139,7 +142,8 @@ pub fn emit_artifact_manifest(
     let manifest_digest = sha256_digest(&manifest_bytes);
     layout.write_blob_with_digest(&manifest_bytes, &manifest_digest)?;
 
-    // 4. Register under the ref name only when asked.
+    // 4. Register in index.json — tagged when asked, untagged otherwise —
+    //    so the artifact is a prune root and locally listable either way.
     let entry = ImageIndexEntry {
         media_type: OCI_IMAGE_MEDIA_TYPE.to_string(),
         digest: manifest_digest,
@@ -147,8 +151,9 @@ pub fn emit_artifact_manifest(
         platform: None,
         annotations: None,
     };
-    if let Some(name) = ref_name {
-        layout.upsert_ref(name, entry.clone())?;
+    match ref_name {
+        Some(name) => layout.upsert_ref(name, entry.clone())?,
+        None => layout.upsert_untagged(entry.clone())?,
     }
     Ok(entry)
 }

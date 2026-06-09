@@ -42,7 +42,7 @@ use umf_oci::image::{
     ArtifactBlob, ContainerConfig, ImageConfig, LayerSource, emit_artifact_manifest, emit_image,
     subject_from_entry,
 };
-use umf_oci::registry::ImageLayout;
+use umf_oci::registry::{ImageLayout, ReferrersIndex};
 
 // ── Vendored schemas ─────────────────────────────────────────────────────────
 
@@ -313,6 +313,47 @@ fn emitted_artifact_manifest_matches_image_spec() {
     let index_bytes = std::fs::read(dir.path().join("index.json")).expect("read index.json");
     let index: Value = serde_json::from_slice(&index_bytes).expect("index.json is JSON");
     assert_valid(&index_v, &index, "index.json with an artifact ref");
+}
+
+#[test]
+fn referrers_fallback_index_matches_image_index_schema() {
+    // OCI-4b: the `<algo>-<hex>` fallback tag holds an ordinary image index
+    // whose descriptors additionally carry `artifactType`. Build one from the
+    // layout's local referrers listing — the same descriptors the client
+    // pushes — and hold it to the index schema.
+    let index_v = validator_for(INDEX_SCHEMA);
+
+    let dir = TempDir::new().expect("layout tempdir");
+    let layout = ImageLayout::init(dir.path()).expect("init layout");
+    let subject = emit_container(&layout, "example.invalid/app:1");
+    let artifact = emit_artifact_manifest(
+        &layout,
+        "application/spdx+json",
+        Some(&subject_from_entry(&subject)),
+        &[],
+        None,
+        None,
+    )
+    .expect("emit artifact");
+
+    let mut fallback = ReferrersIndex::empty();
+    for descriptor in layout
+        .list_referrers(&subject.digest, None)
+        .expect("local referrers listing")
+    {
+        fallback.upsert(descriptor);
+    }
+    assert_eq!(fallback.manifests.len(), 1);
+    assert_eq!(fallback.manifests[0].digest, artifact.digest);
+
+    let doc = serde_json::to_value(&fallback).expect("serialize fallback index");
+    assert_valid(&index_v, &doc, "referrers fallback index");
+    assert_eq!(
+        doc.pointer("/manifests/0/artifactType")
+            .and_then(Value::as_str),
+        Some("application/spdx+json"),
+        "fallback descriptors carry artifactType on the wire",
+    );
 }
 
 #[test]

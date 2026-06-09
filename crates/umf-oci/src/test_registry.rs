@@ -15,6 +15,9 @@
 //! - `HEAD/GET /v2/<name>/manifests/<ref>` → manifest fetch + headers.
 //! - `PUT /v2/<name>/manifests/<ref>` → publish manifest.
 //! - `HEAD/GET /v2/<name>/blobs/<digest>` → blob fetch.
+//! - `GET /v2/<name>/referrers/<digest>` → OCI 1.1 referrers listing
+//!   (disable with [`TestRegistry::start_without_referrers_api`] to test
+//!   the fallback tag schema).
 //! - `POST /v2/<name>/blobs/uploads/` → start upload (returns
 //!   `Location: /v2/<name>/blobs/uploads/<uuid>`).
 //! - `PATCH /v2/<name>/blobs/uploads/<uuid>` → append chunk.
@@ -53,13 +56,13 @@
 // expect-on-infallible-builder shape is the idiomatic axum response.
 #![allow(clippy::expect_used)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Path as AxumPath, Query, RawQuery, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{any, get};
@@ -89,7 +92,22 @@ impl TestRegistry {
     /// # Errors
     /// Filesystem / socket errors during listener bind.
     pub async fn start() -> std::io::Result<Self> {
-        let state = Arc::new(Mutex::new(RegistryState::default()));
+        Self::start_inner(true).await
+    }
+
+    /// Like [`Self::start`], but with the OCI 1.1 referrers API disabled:
+    /// `GET /v2/<name>/referrers/<digest>` answers 404 like a registry that
+    /// predates the endpoint, so clients exercise the `<algo>-<hex>`
+    /// fallback tag schema instead.
+    pub async fn start_without_referrers_api() -> std::io::Result<Self> {
+        Self::start_inner(false).await
+    }
+
+    async fn start_inner(referrers_api: bool) -> std::io::Result<Self> {
+        let state = Arc::new(Mutex::new(RegistryState {
+            referrers_api,
+            ..RegistryState::default()
+        }));
         let app = router(state);
 
         let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
@@ -151,6 +169,10 @@ impl Drop for TestRegistry {
 /// `Location`.
 #[derive(Debug, Default)]
 struct RegistryState {
+    /// Serve `GET /v2/<name>/referrers/<digest>` (the OCI 1.1 referrers
+    /// API). When `false` the route answers 404 like a registry that
+    /// predates the endpoint, forcing clients onto the fallback tag schema.
+    referrers_api: bool,
     blobs: BTreeMap<String, Bytes>,
     /// `(repo, reference)` → manifest digest. Reference is either a
     /// tag (`latest`) or a digest (`sha256:...`).
@@ -192,6 +214,7 @@ async fn dispatch(
     method: Method,
     AxumPath(tail): AxumPath<String>,
     Query(query): Query<PutBlobQuery>,
+    RawQuery(raw_query): RawQuery,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -202,7 +225,7 @@ async fn dispatch(
     // terminator index; everything before is the repo.
     let term_idx = segments
         .iter()
-        .position(|s| *s == "manifests" || *s == "blobs");
+        .position(|s| *s == "manifests" || *s == "blobs" || *s == "referrers");
     let Some(term_idx) = term_idx else {
         debug!("test_registry: no terminator, 404");
         return not_found();
@@ -217,6 +240,12 @@ async fn dispatch(
         (Method::GET, ["manifests", reference]) => get_manifest(state, &repo, reference).await,
         (Method::PUT, ["manifests", reference]) => {
             put_manifest(state, &repo, reference, &headers, body).await
+        }
+
+        // ── Referrers (OCI 1.1) ──────────────────────────────────────
+        (Method::GET, ["referrers", digest]) => {
+            let artifact_type = query_param(raw_query.as_deref(), "artifactType");
+            get_referrers(state, &repo, digest, artifact_type.as_deref()).await
         }
 
         // ── Blobs ────────────────────────────────────────────────────
@@ -316,6 +345,125 @@ async fn put_manifest(
         .header("Docker-Content-Digest", digest)
         .body(Body::empty())
         .expect("response builder")
+}
+
+// ── Referrers endpoint (OCI 1.1) ────────────────────────────────────────────
+
+/// Extract `key` from a raw query string with RFC 3986 semantics:
+/// percent-decode only — a literal `+` stays a plus. Form-urlencoded
+/// parsing (axum's `Query`) would turn `+` into a space, corrupting media
+/// types like `application/spdx+json`, which `oci-client` 0.16 sends
+/// unescaped in `?artifactType=`.
+fn query_param(raw: Option<&str>, key: &str) -> Option<String> {
+    raw?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == key).then(|| percent_decode(v))
+    })
+}
+
+/// Minimal `%XX` decoder (RFC 3986); malformed escapes pass through verbatim.
+fn percent_decode(v: &str) -> String {
+    let bytes = v.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%' && i + 2 < bytes.len())
+            .then(|| {
+                let hi = char::from(bytes[i + 1]).to_digit(16)?;
+                let lo = char::from(bytes[i + 2]).to_digit(16)?;
+                Some((hi << 4 | lo) as u8)
+            })
+            .flatten();
+        match decoded {
+            Some(byte) => {
+                out.push(byte);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `GET /v2/<name>/referrers/<digest>` — scan every manifest known to the
+/// repo for a `subject` pointing at `subject_digest` and answer with an
+/// image index whose descriptors carry each referrer's `artifactType` and
+/// annotations, per the distribution spec. Filtering by `?artifactType=` is
+/// honoured and advertised via `OCI-Filters-Applied`.
+async fn get_referrers(
+    state: Shared,
+    repo: &str,
+    subject_digest: &str,
+    artifact_type: Option<&str>,
+) -> Response {
+    let s = state.lock().await;
+    if !s.referrers_api {
+        return not_found();
+    }
+    // Every manifest digest recorded for this repo (tag- and digest-pushed),
+    // deduped; BTreeSet gives the response a deterministic order.
+    let digests: BTreeSet<String> = s
+        .tags
+        .iter()
+        .filter(|((r, _), _)| r == repo)
+        .map(|(_, digest)| digest.clone())
+        .collect();
+
+    let mut manifests = Vec::new();
+    for digest in digests {
+        let Some(bytes) = s.blobs.get(&digest) else {
+            continue;
+        };
+        let Ok(doc) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            continue;
+        };
+        if doc.pointer("/subject/digest").and_then(|v| v.as_str()) != Some(subject_digest) {
+            continue;
+        }
+        let manifest_artifact_type = doc.get("artifactType").and_then(|v| v.as_str());
+        if let Some(filter) = artifact_type
+            && manifest_artifact_type != Some(filter)
+        {
+            continue;
+        }
+        let mut descriptor = serde_json::json!({
+            "mediaType": doc
+                .get("mediaType")
+                .and_then(|v| v.as_str())
+                .unwrap_or("application/vnd.oci.image.manifest.v1+json"),
+            "digest": digest,
+            "size": bytes.len(),
+        });
+        if let Some(at) = manifest_artifact_type {
+            descriptor["artifactType"] = at.into();
+        }
+        if let Some(annotations) = doc.get("annotations") {
+            descriptor["annotations"] = annotations.clone();
+        }
+        manifests.push(descriptor);
+    }
+    drop(s);
+
+    let body = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.index.v1+json",
+        "manifests": manifests,
+    });
+    let bytes = serde_json::to_vec(&body).expect("serialize referrers index");
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(
+            header::CONTENT_TYPE,
+            "application/vnd.oci.image.index.v1+json",
+        )
+        .header(header::CONTENT_LENGTH, bytes.len());
+    if artifact_type.is_some() {
+        response = response.header("OCI-Filters-Applied", "artifactType");
+    }
+    response.body(Body::from(bytes)).expect("response builder")
 }
 
 fn manifest_content_type(bytes: &[u8]) -> &'static str {

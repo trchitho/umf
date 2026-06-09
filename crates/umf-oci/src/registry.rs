@@ -18,11 +18,13 @@ pub mod auth;
 pub mod client;
 pub mod error;
 pub mod layout;
+pub mod referrers;
 
 pub use auth::{CredentialOverride, resolve_auth_for};
 pub use client::RegistryClient;
 pub use error::RegistryError;
 pub use layout::{IMAGE_LAYOUT_VERSION, ImageLayout, REF_NAME_ANNOTATION, sha256_digest};
+pub use referrers::{ReferrerDescriptor, ReferrersIndex, fallback_tag};
 
 pub use oci_client::Reference;
 pub use oci_client::secrets::RegistryAuth;

@@ -172,11 +172,11 @@ fn malformed_media_types_are_rejected() {
 }
 
 #[test]
-fn untagged_emission_leaves_index_refs_untouched() {
+fn untagged_emission_registers_an_untagged_index_entry() {
     let dir = tempdir().expect("layout tempdir");
     let layout = ImageLayout::init(dir.path()).expect("init");
 
-    emit_artifact_manifest(
+    let entry = emit_artifact_manifest(
         &layout,
         "application/vnd.example.marker.v1",
         None,
@@ -185,6 +185,16 @@ fn untagged_emission_leaves_index_refs_untouched() {
         None,
     )
     .expect("emit untagged artifact");
+    // Re-emitting the identical artifact must not duplicate the entry.
+    emit_artifact_manifest(
+        &layout,
+        "application/vnd.example.marker.v1",
+        None,
+        &[],
+        None,
+        None,
+    )
+    .expect("re-emit untagged artifact");
 
     let index: serde_json::Value = serde_json::from_slice(
         &std::fs::read(dir.path().join("index.json")).expect("read index.json"),
@@ -194,8 +204,25 @@ fn untagged_emission_leaves_index_refs_untouched() {
         .get("manifests")
         .and_then(serde_json::Value::as_array)
         .expect("manifests array");
+    assert_eq!(
+        manifests.len(),
+        1,
+        "untagged emission registers exactly one entry (deduped by digest)",
+    );
+    assert_eq!(
+        manifests[0]
+            .get("digest")
+            .and_then(serde_json::Value::as_str),
+        Some(entry.digest.as_str()),
+    );
     assert!(
-        manifests.is_empty(),
-        "no ref registered for a `ref_name: None` emission",
+        manifests[0]
+            .pointer("/annotations/org.opencontainers.image.ref.name")
+            .is_none(),
+        "untagged entry carries no ref-name annotation",
+    );
+    assert!(
+        layout.list_refs().expect("list refs").is_empty(),
+        "untagged artifacts stay out of the ref table",
     );
 }

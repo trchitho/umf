@@ -32,6 +32,7 @@ use tracing::{debug, info};
 
 use crate::registry::error::RegistryError;
 use crate::registry::layout::{ImageLayout, REF_NAME_ANNOTATION, sha256_digest};
+use crate::registry::referrers::{ReferrerDescriptor, ReferrersIndex, fallback_tag};
 
 /// Media types accepted when pulling a manifest by reference.
 ///
@@ -212,6 +213,169 @@ impl RegistryClient {
             .await?;
 
         self.push_manifest_tree(reference, layout, &entry).await
+    }
+
+    /// List the referrers of `subject` — a **digest-pinned** reference —
+    /// trying the OCI 1.1 referrers API first and falling back to the
+    /// `<algo>-<hex>` tag schema when the registry does not serve it
+    /// (OCI-4b).
+    ///
+    /// With `artifact_type` set, the API path filters server-side and the
+    /// fallback path client-side, per spec. Descriptors from the fallback
+    /// path always carry the referrer's `artifactType`; an *unfiltered*
+    /// listing served by the API path leaves it `None` — `oci-client` 0.16's
+    /// typed index drops the per-descriptor field — while a filtered one
+    /// backfills it from the filter (every match carries it by definition).
+    #[tracing::instrument(
+        level = "info",
+        name = "umf.oci.list_referrers",
+        skip(self, auth),
+        fields(subject = %subject)
+    )]
+    pub async fn list_referrers(
+        &self,
+        subject: &Reference,
+        auth: &RegistryAuth,
+        artifact_type: Option<&str>,
+    ) -> Result<Vec<ReferrerDescriptor>, RegistryError> {
+        let digest = subject.digest().ok_or_else(|| {
+            RegistryError::MalformedDigest(format!(
+                "{subject}: a referrers listing needs a digest-pinned reference"
+            ))
+        })?;
+        self.inner
+            .auth(subject, auth, oci_client::RegistryOperation::Pull)
+            .await?;
+        match self.inner.pull_referrers(subject, artifact_type).await {
+            Ok(index) => Ok(index
+                .manifests
+                .into_iter()
+                .map(|e| ReferrerDescriptor {
+                    media_type: e.media_type,
+                    digest: e.digest,
+                    size: e.size,
+                    artifact_type: artifact_type.map(str::to_string),
+                    annotations: e.annotations,
+                })
+                .collect()),
+            Err(e) if is_not_found(&e) => {
+                debug!("referrers API absent, reading the fallback tag");
+                let index = self.pull_fallback_index(subject, auth, digest).await?;
+                Ok(index.filtered(artifact_type))
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Push the referrer `artifact` — an entry returned by
+    /// [`crate::image::emit_artifact_manifest`], whose manifest must carry a
+    /// `subject` — into `repository`'s repo, digest-addressed, and make it
+    /// listable (OCI-4b).
+    ///
+    /// A registry serving the OCI 1.1 referrers API indexes subject-bearing
+    /// manifests on push, so the push alone suffices there. When the API is
+    /// absent the spec puts the burden on the client: the `<algo>-<hex>`
+    /// fallback tag is read-modified-written here. That read-modify-write is
+    /// last-writer-wins under concurrent pushers — a spec-acknowledged
+    /// limitation of the fallback schema.
+    ///
+    /// The subject itself is not pushed; pushing the referrer before (or
+    /// without) its subject is legal per spec.
+    #[tracing::instrument(
+        level = "info",
+        name = "umf.oci.push_referrer",
+        skip(self, layout, auth),
+        fields(repository = %repository, artifact = %artifact.digest)
+    )]
+    pub async fn push_referrer(
+        &self,
+        repository: &Reference,
+        artifact: &ImageIndexEntry,
+        layout: &ImageLayout,
+        auth: &RegistryAuth,
+    ) -> Result<(), RegistryError> {
+        let manifest_bytes = layout.read_blob(&artifact.digest)?;
+        let manifest: OciImageManifest = serde_json::from_slice(&manifest_bytes)?;
+        let Some(subject) = manifest.subject.as_ref() else {
+            return Err(RegistryError::InvalidLayout(format!(
+                "manifest {} carries no subject — not a referrer",
+                artifact.digest
+            )));
+        };
+
+        let artifact_ref = Reference::with_digest(
+            repository.registry().to_string(),
+            repository.repository().to_string(),
+            artifact.digest.clone(),
+        );
+        self.inner
+            .auth(&artifact_ref, auth, oci_client::RegistryOperation::Push)
+            .await?;
+        self.push_manifest_tree(&artifact_ref, layout, artifact)
+            .await?;
+
+        // Probe for the referrers API; absent → maintain the fallback tag.
+        let subject_ref = Reference::with_digest(
+            repository.registry().to_string(),
+            repository.repository().to_string(),
+            subject.digest.clone(),
+        );
+        match self.inner.pull_referrers(&subject_ref, None).await {
+            // API present: the registry indexed the subject-bearing push.
+            Ok(_) => Ok(()),
+            Err(e) if is_not_found(&e) => {
+                debug!("referrers API absent, maintaining the fallback tag");
+                let mut index = self
+                    .pull_fallback_index(&subject_ref, auth, &subject.digest)
+                    .await?;
+                index.upsert(ReferrerDescriptor {
+                    media_type: artifact.media_type.clone(),
+                    digest: artifact.digest.clone(),
+                    size: artifact.size,
+                    artifact_type: manifest.artifact_type.clone(),
+                    annotations: manifest.annotations.clone(),
+                });
+                let fallback_ref = Reference::with_tag(
+                    repository.registry().to_string(),
+                    repository.repository().to_string(),
+                    fallback_tag(&subject.digest)?,
+                );
+                let body = serde_json::to_vec(&index)?;
+                self.inner
+                    .push_manifest_raw(
+                        &fallback_ref,
+                        body,
+                        HeaderValue::from_static(OCI_IMAGE_INDEX_MEDIA_TYPE),
+                    )
+                    .await?;
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Read the fallback referrers tag for `digest`, treating a missing tag
+    /// as the empty index — the state every fallback maintenance starts from.
+    async fn pull_fallback_index(
+        &self,
+        subject: &Reference,
+        auth: &RegistryAuth,
+        digest: &str,
+    ) -> Result<ReferrersIndex, RegistryError> {
+        let fallback_ref = Reference::with_tag(
+            subject.registry().to_string(),
+            subject.repository().to_string(),
+            fallback_tag(digest)?,
+        );
+        match self
+            .inner
+            .pull_manifest_raw(&fallback_ref, auth, &[OCI_IMAGE_INDEX_MEDIA_TYPE])
+            .await
+        {
+            Ok((bytes, _digest)) => Ok(serde_json::from_slice(&bytes)?),
+            Err(e) if is_not_found(&e) => Ok(ReferrersIndex::empty()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     fn pull_manifest_tree<'a>(
@@ -493,6 +657,17 @@ pub fn ref_annotated_entry(ref_name: &str, mut entry: ImageIndexEntry) -> ImageI
     let annotations = entry.annotations.get_or_insert_with(Default::default);
     annotations.insert(REF_NAME_ANNOTATION.to_string(), ref_name.to_string());
     entry
+}
+
+/// `true` for the transport errors a registry answers with when an endpoint
+/// or manifest is absent — the referrers-API probe and the fallback-tag read
+/// both branch to "not supported / not yet created" on these.
+fn is_not_found(err: &oci_client::errors::OciDistributionError) -> bool {
+    use oci_client::errors::OciDistributionError as E;
+    matches!(
+        err,
+        E::ServerError { code: 404, .. } | E::ImageManifestNotFoundError(_)
+    )
 }
 
 #[cfg(test)]

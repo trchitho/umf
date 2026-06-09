@@ -387,3 +387,131 @@ fn prune_blobs_tolerates_referenced_absent_manifest() {
     assert_eq!(removed, 0);
     assert_eq!(bytes, 0);
 }
+
+#[test]
+fn upsert_untagged_dedupes_by_digest_and_spares_tagged_entries() {
+    let dir = tempdir().expect("tempdir");
+    let layout = ImageLayout::init(dir.path()).expect("init layout");
+
+    let entry = |digest: &str| ImageIndexEntry {
+        media_type: OCI_IMAGE_MEDIA_TYPE.to_string(),
+        digest: digest.to_string(),
+        size: 7,
+        platform: None,
+        annotations: None,
+    };
+
+    // A tagged entry and an untagged entry may share a digest.
+    layout
+        .upsert_ref("example.invalid/app:1", entry("sha256:aaaa"))
+        .expect("upsert tagged");
+    layout
+        .upsert_untagged(entry("sha256:aaaa"))
+        .expect("upsert untagged");
+    // Re-upserting the same untagged digest replaces, never duplicates.
+    layout
+        .upsert_untagged(entry("sha256:aaaa"))
+        .expect("re-upsert untagged");
+    layout
+        .upsert_untagged(entry("sha256:bbbb"))
+        .expect("upsert second untagged");
+
+    let index = layout.read_index().expect("read index");
+    assert_eq!(index.manifests.len(), 3, "tagged + two distinct untagged");
+    assert_eq!(
+        layout.list_refs().expect("list refs").len(),
+        1,
+        "untagged entries stay out of the ref listing",
+    );
+}
+
+#[test]
+fn list_referrers_matches_subject_and_filters_by_artifact_type() {
+    use bytes::Bytes;
+
+    use crate::image::{
+        ArtifactBlob, ImageConfig, emit_artifact_manifest, emit_image, subject_from_entry,
+    };
+
+    let dir = tempdir().expect("tempdir");
+    let layout = ImageLayout::init(dir.path()).expect("init layout");
+
+    let subject = emit_image(
+        &layout,
+        &[],
+        &ImageConfig::default(),
+        "example.invalid/app:1",
+    )
+    .expect("emit subject");
+    let other = emit_image(
+        &layout,
+        &[],
+        &ImageConfig {
+            architecture: "arm64".to_string(),
+            ..ImageConfig::default()
+        },
+        "example.invalid/other:1",
+    )
+    .expect("emit unrelated image");
+
+    let blob = ArtifactBlob {
+        media_type: "application/spdx+json".to_string(),
+        data: Bytes::from_static(b"{}"),
+        annotations: None,
+    };
+    let sbom = emit_artifact_manifest(
+        &layout,
+        "application/spdx+json",
+        Some(&subject_from_entry(&subject)),
+        std::slice::from_ref(&blob),
+        None,
+        None,
+    )
+    .expect("emit sbom artifact");
+    let signature = emit_artifact_manifest(
+        &layout,
+        "application/vnd.example.signature.v1",
+        Some(&subject_from_entry(&subject)),
+        &[],
+        None,
+        None,
+    )
+    .expect("emit signature artifact");
+    // A referrer of a *different* subject must never show up.
+    emit_artifact_manifest(
+        &layout,
+        "application/spdx+json",
+        Some(&subject_from_entry(&other)),
+        &[],
+        None,
+        None,
+    )
+    .expect("emit unrelated artifact");
+
+    let all = layout
+        .list_referrers(&subject.digest, None)
+        .expect("list referrers");
+    let mut digests: Vec<&str> = all.iter().map(|d| d.digest.as_str()).collect();
+    digests.sort_unstable();
+    let mut expected = [sbom.digest.as_str(), signature.digest.as_str()];
+    expected.sort_unstable();
+    assert_eq!(digests, expected);
+
+    let filtered = layout
+        .list_referrers(&subject.digest, Some("application/spdx+json"))
+        .expect("filtered listing");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].digest, sbom.digest);
+    assert_eq!(
+        filtered[0].artifact_type.as_deref(),
+        Some("application/spdx+json"),
+        "descriptors carry the referrer's artifactType",
+    );
+
+    assert!(
+        layout
+            .list_referrers(&subject.digest, Some("application/never"))
+            .expect("empty filtered listing")
+            .is_empty()
+    );
+}

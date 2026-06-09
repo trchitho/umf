@@ -1,0 +1,19 @@
+---
+features:
+  - |
+    OCI 1.1 **referrers** are now listable and pushable (OCI-4b, completing
+    issue 287 together with the artifact-manifest emission of 4a).
+    ``RegistryClient::list_referrers`` tries the referrers API
+    (``GET /v2/<name>/referrers/<digest>``) and transparently falls back to
+    the spec's ``<algo>-<hex>`` tag schema on registries that predate the
+    endpoint; ``RegistryClient::push_referrer`` pushes a subject-bearing
+    artifact digest-addressed and, when the API is absent, read-modify-writes
+    the fallback tag (digest-sorted, so the maintained index is deterministic
+    for a given referrer set). ``ImageLayout::list_referrers`` serves the
+    same descriptor shape — ``artifactType`` and annotations included — from
+    a local layout without network, and artifact manifests emitted without a
+    ref name now register as **untagged** ``index.json`` entries, making them
+    prune-safe roots discoverable by the local listing. The in-process test
+    registry serves the referrers API (with an opt-out for exercising the
+    fallback), and the conformance gate validates the fallback index
+    document against the image-index schema.
