@@ -442,3 +442,24 @@ fn unsupported_media_type_is_rejected() {
         other => panic!("expected UnsupportedLayerMediaType, got {other:?}"),
     }
 }
+
+#[test]
+fn from_scratch_stages_an_empty_bundle() {
+    let bundle = Bundle::from_scratch(&BundleOptions::default()).expect("scratch bundle stages");
+
+    // Empty rootfs, doubling as the single base lower — the same shape the
+    // unpack path produces, so overlay stacking works unchanged.
+    assert!(bundle.rootfs().is_dir());
+    assert_eq!(
+        std::fs::read_dir(bundle.rootfs()).unwrap().count(),
+        0,
+        "scratch rootfs starts empty",
+    );
+    assert_eq!(bundle.base_lowers().len(), 1);
+    assert_eq!(bundle.base_lowers()[0], bundle.rootfs());
+
+    // A runtime spec was written, same as for an image-backed bundle.
+    assert!(bundle.path().join("config.json").is_file());
+    assert!(bundle.image_entrypoint().is_empty());
+    assert!(bundle.image_cmd().is_empty());
+}

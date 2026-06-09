@@ -70,7 +70,7 @@ mod state;
 mod units;
 mod util;
 
-use base_image::{pull_into_layout, resolve_base_image};
+use base_image::{pull_into_layout, resolve_base_image, scratch_base_image};
 use cache::StepCache;
 use directives::{BuildCtx, StepFlow, apply_directive, classify_directive, describe_directive};
 use secrets::resolve_secrets;
@@ -121,11 +121,6 @@ pub enum EngineBuildError {
     /// [`build`] for multi-stage recipes.
     #[error("`build_single_stage` got a multi-stage AST — call `build` for multi-stage recipes")]
     MultiStageNotSupported,
-
-    /// `FROM scratch` is not handled by the engine yet — there's
-    /// nothing to unpack.
-    #[error("FROM scratch is not supported yet — use a non-scratch base image")]
-    FromScratchNotSupported,
 
     /// `ADD <oci-ref>` (an external OCI image as a source) on the container
     /// target. Supported only for the bootable target so far, where it supplies
@@ -293,7 +288,6 @@ pub enum EngineBuildError {
 ///
 /// # Errors
 /// See [`EngineBuildError`]. Common cases:
-/// - [`EngineBuildError::FromScratchNotSupported`] — `FROM scratch` not yet handled.
 /// - [`EngineBuildError::AddFromUnknownStage`] / [`EngineBuildError::AddFromForwardReference`] / [`EngineBuildError::AddFromSelf`]
 ///   — invalid cross-stage `ADD --from`.
 /// - [`EngineBuildError::MissingSecret`] — RUN referenced a secret id not supplied via `options.secrets`.
@@ -472,13 +466,20 @@ async fn build_one_stage(
     stage_total: usize,
 ) -> Result<ImageIndexEntry, EngineBuildError> {
     let layout = ctx.layout;
+    let scratch = matches!(stage.from.source, FromSource::Scratch);
     let from_ref_str = match &stage.from.source {
-        FromSource::Scratch => return Err(EngineBuildError::FromScratchNotSupported),
+        FromSource::Scratch => "scratch".to_string(),
         FromSource::Reference(spanned) => spanned.value.as_str().to_string(),
     };
 
     info!(from = %from_ref_str, stage_ref = %stage_ref, "engine build: stage starting");
-    let canonical_from = pull_into_layout(layout, &from_ref_str).await?;
+    // `scratch` is a keyword, not a reference — there is no image to pull
+    // or to resolve from the layout.
+    let canonical_from = if scratch {
+        from_ref_str.clone()
+    } else {
+        pull_into_layout(layout, &from_ref_str).await?
+    };
 
     let bundle_opts = BundleOptions {
         hostname: "umf-build".to_string(),
@@ -498,8 +499,17 @@ async fn build_one_stage(
     // the next identical build is an all-hit fast path. At most one rebuild.
     let mut lookup_cache = true;
     let mut state = loop {
-        let base = resolve_base_image(layout, &canonical_from, ctx.architecture)?;
-        let mut bundle = Bundle::from_image(layout, &canonical_from, &bundle_opts)?;
+        let (base, mut bundle) = if scratch {
+            (
+                scratch_base_image(ctx.architecture),
+                Bundle::from_scratch(&bundle_opts)?,
+            )
+        } else {
+            (
+                resolve_base_image(layout, &canonical_from, ctx.architecture)?,
+                Bundle::from_image(layout, &canonical_from, &bundle_opts)?,
+            )
+        };
         let mut state = BuildState::new(base, ctx.compression);
         let mut rebuild_without_cache = false;
         let mut step_n: u32 = 0;

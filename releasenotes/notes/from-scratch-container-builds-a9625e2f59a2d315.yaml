@@ -1,0 +1,11 @@
+---
+features:
+  - |
+    ``FROM scratch`` container builds are accepted (issue 284): the engine
+    stages an empty bundle — no image pulled, no base layers — and user
+    layers stack on top, enabling the classic static-appliance shape
+    (``FROM scratch`` + ``ADD`` a binary + ``ENTRYPOINT``) and multi-stage
+    recipes whose final stage is ``scratch``. A ``RUN`` against the
+    still-empty filesystem fails at exec exactly as docker's does; a
+    ``RUN`` after an ``ADD`` sees the added files through the overlay.
+    The ``FromScratchNotSupported`` error is gone.

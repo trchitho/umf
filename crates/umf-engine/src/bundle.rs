@@ -311,6 +311,39 @@ impl Bundle {
         })
     }
 
+    /// Stage a bundle for a `FROM scratch` build: an empty rootfs with no
+    /// base image involved.
+    ///
+    /// The single empty rootfs directory doubles as the one base lower —
+    /// the same shape [`Self::from_image`]'s unpack path produces — so
+    /// overlay stacking and RUN execution work unchanged: a RUN against
+    /// the still-empty filesystem fails at exec exactly like docker's
+    /// `FROM scratch` does, while a RUN after an `ADD` sees the added
+    /// files through the overlay.
+    pub fn from_scratch(options: &BundleOptions) -> Result<Self, EngineError> {
+        let tempdir = TempDir::new()?;
+        let path = tempdir.path().to_path_buf();
+        let rootfs = path.join("rootfs");
+        fs::create_dir_all(&rootfs)?;
+
+        let image_config = ImageConfigDoc::default();
+        let spec = build_runtime_spec(&rootfs, &image_config, options)?;
+        let config_path = path.join("config.json");
+        let config_json = serde_json::to_vec_pretty(&spec).map_err(EngineError::SerialiseSpec)?;
+        fs::write(&config_path, &config_json)?;
+
+        Ok(Self {
+            _tempdir: tempdir,
+            path,
+            rootfs: rootfs.clone(),
+            spec,
+            image_entrypoint: image_config.config.entrypoint.clone(),
+            image_cmd: image_config.config.cmd.clone(),
+            base_lowers: vec![rootfs],
+            _erofs: None,
+        })
+    }
+
     /// Encode every base layer to erofs (idempotent, cached) and mount
     /// the images read-only as a stacked lower set, **top → bottom**
     /// (newest layer first — the order overlayfs expects).

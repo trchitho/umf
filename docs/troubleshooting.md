@@ -51,13 +51,9 @@ UMF is UEFI-only and needs an OVMF/EDK II firmware blob to boot a compiled disk.
 - Or point at it explicitly: `umf run --firmware /path/to/OVMF.fd <ref>`.
 - The **Cloud Hypervisor** backend never auto-discovers firmware: `--vmm=ch` **requires** `--firmware PATH` (it cannot boot a raw disk without a firmware payload).
 
-## `FROM scratch` is not supported yet
+## A `RUN` in a `FROM scratch` build fails with "no such file or directory"
 
-```
-error: FROM scratch is not supported yet — use a non-scratch base image
-```
-
-The container engine does not yet build from an empty base. Start from a minimal base image (`FROM alpine:3.21`, `FROM debian:bookworm`, …) instead. This is a known implementation gap, not a DSL restriction (see [Known limitations](known-limitations.md#from-scratch-on-a-container-build)).
+`FROM scratch` starts from a genuinely empty filesystem, so the first `RUN` has no shell — or any binary — to execute, and fails at exec the same way docker's does. `ADD` the tooling first (a static busybox, your compiled binary) and a subsequent `RUN` sees it through the overlay; or keep scratch stages to `ADD` + metadata, the static-appliance shape they're made for.
 
 ## `ADD <image>` rejected on a container build
 

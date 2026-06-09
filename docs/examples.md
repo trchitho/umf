@@ -29,7 +29,7 @@ LABEL org.imagilux.umf.kernel.config=default
 
 The `org.imagilux.umf.type=kernel` label is what makes the result a kernel artifact — downstream bootable builds use it to validate `FROM` (see [L0 Introspection](specification.md#l0-introspection)).
 
-Operators who don't want to trust a pre-published build env can inline every step on a minimal base instead (toolchain `ADD`, source fetch, compile, install) — the build is still an ordinary container build, just longer. Both shapes produce the same kernel artifact. (A fully self-contained `FROM scratch` producer is planned but not yet accepted by the engine — start from a minimal base image for now.)
+Operators who don't want to trust a pre-published build env can inline every step on a minimal base instead (toolchain `ADD`, source fetch, compile, install) — the build is still an ordinary container build, just longer. Both shapes produce the same kernel artifact. (A fully self-contained `FROM scratch` producer also works — the engine accepts an empty base; remember the first `RUN` only has what you `ADD`ed before it.)
 
 Build and publish:
 

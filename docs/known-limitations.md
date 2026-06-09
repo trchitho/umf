@@ -10,13 +10,6 @@ A few of these are gaps between the **normative spec** (which describes the inte
 
 ## Build inputs
 
-### `FROM scratch` on a container build
-
-The container engine cannot yet build from an empty base. `FROM scratch` errors with *FROM scratch is not supported yet*.
-
-- **Spec vs. impl.** The [Specification](specification.md#from) lists `scratch` as a valid container starting point (and the multi-stage example ends on `FROM scratch`). The engine does not implement it yet.
-- **Workaround.** Start from a minimal base image (`FROM alpine:3.21`, `FROM debian:bookworm`).
-
 ### `ADD <oci-ref>` on a container build
 
 A bare `ADD <oci-ref> /` (an external OCI image as a source) lays down a base userland only in a **bootable** build. On a container build it errors with *ADD … (an OCI image source) is not yet supported on the container target*.

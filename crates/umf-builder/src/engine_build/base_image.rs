@@ -53,6 +53,19 @@ pub(crate) async fn pull_into_layout(
     Ok(canonical)
 }
 
+/// The `FROM scratch` base: no layers, an empty config stamped with the
+/// target architecture. No image is read — `scratch` is a keyword, not a
+/// reference.
+pub(crate) fn scratch_base_image(architecture: Architecture) -> BaseImage {
+    BaseImage {
+        layers: Vec::new(),
+        config: ImageConfig {
+            architecture: architecture.oci_arch_string().to_string(),
+            ..ImageConfig::default()
+        },
+    }
+}
+
 pub(crate) fn resolve_base_image(
     layout: &ImageLayout,
     ref_name: &str,

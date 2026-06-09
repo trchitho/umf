@@ -109,22 +109,57 @@ ADD --from=builder /work/output /usr/local/bin/app
 }
 
 #[tokio::test]
-async fn from_scratch_is_rejected() {
-    let src = "FROM scratch\nLABEL k=v\n";
+async fn from_scratch_builds_an_image_from_nothing() {
+    // The classic static-appliance shape: an empty base, files ADDed in,
+    // metadata on top. No base image is pulled, no container is entered
+    // (ADD synthesizes its upper directly), so this runs unprivileged.
+    let context = TempDir::new().unwrap();
+    std::fs::write(context.path().join("hello.txt"), b"hi from scratch\n").unwrap();
+
+    let src = "FROM scratch\nADD hello.txt /hello.txt\nLABEL org.example.k=v\nENTRYPOINT [\"/hello.txt\"]\n";
     let ast = parse(src).expect("parse");
     let layout_dir = TempDir::new().unwrap();
     let layout = ImageLayout::init(layout_dir.path()).unwrap();
-    let err = build_single_stage(
+    let entry = build_single_stage(
         &layout,
-        std::path::Path::new("."),
+        context.path(),
         &ast,
-        "example.invalid/x:1",
+        "example.invalid/scratch-app:1",
         &EngineBuildOptions::default(),
     )
     .await
-    .unwrap_err();
-    assert!(
-        matches!(err, EngineBuildError::FromScratchNotSupported),
-        "expected FromScratchNotSupported, got {err:?}",
+    .expect("FROM scratch build succeeds");
+
+    // One layer: the ADD. Config carries the label + entrypoint and the
+    // container umf type.
+    let manifest: oci_client::manifest::OciImageManifest =
+        serde_json::from_slice(&layout.read_blob(&entry.digest).unwrap()).unwrap();
+    assert_eq!(manifest.layers.len(), 1, "exactly the ADD layer");
+    let config: serde_json::Value =
+        serde_json::from_slice(&layout.read_blob(&manifest.config.digest).unwrap()).unwrap();
+    assert_eq!(
+        config
+            .pointer("/config/Labels/org.example.k")
+            .and_then(|v| v.as_str()),
+        Some("v"),
+    );
+    assert_eq!(
+        config
+            .pointer("/config/Labels/org.imagilux.umf.type")
+            .and_then(|v| v.as_str()),
+        Some("container"),
+    );
+    assert_eq!(
+        config
+            .pointer("/config/Entrypoint/0")
+            .and_then(|v| v.as_str()),
+        Some("/hello.txt"),
+    );
+    assert_eq!(
+        config
+            .pointer("/rootfs/diff_ids")
+            .and_then(|v| v.as_array())
+            .map(Vec::len),
+        Some(1),
     );
 }
